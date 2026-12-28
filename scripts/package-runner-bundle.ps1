@@ -672,6 +672,20 @@ $items.Add([PSCustomObject]@{
     IsPeX64    = $false
 })
 
+$items.Add([PSCustomObject]@{
+    RelPath    = 'licenses/s21carloader.txt'
+    SourcePath = Join-Path $RepoRoot 'docs/licenses/s21carloader.txt'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+
+$items.Add([PSCustomObject]@{
+    RelPath    = 'licenses/vicerpf-core.txt'
+    SourcePath = Join-Path $RepoRoot 'docs/licenses/vicerpf-core.txt'
+    Bytes      = $null
+    IsPeX64    = $false
+})
+
 if ($includeLuauBool) {
     $luauLicenseCandidates = @(
         (Join-Path $BuildRoot '_deps/vise_luau-src/LICENSE.txt'),

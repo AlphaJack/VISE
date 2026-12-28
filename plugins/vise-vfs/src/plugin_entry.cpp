@@ -6,6 +6,7 @@
 #include "runtime_shutdown.hpp"
 #include "stream_hook.hpp"
 #include "stream_index.hpp"
+#include "table_merge.hpp"
 #include "vfs_config.hpp"
 #include "vfs_index.hpp"
 #include "xml_patch_store.hpp"
@@ -53,6 +54,7 @@ extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs
 #  include "native_probe_1021.hpp"
 #  include "../../runner_paths.hpp"
 #  include <fstream>
+#  include "../../runner_paths.hpp"
 #endif
 
 #include <algorithm>
@@ -61,8 +63,10 @@ extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -258,11 +262,19 @@ struct VfsRuntime {
     std::filesystem::path packages_dir;
     std::vector<std::filesystem::path> pkg_stream_roots{};
     std::vector<vise_vfs::xml_presets::PresetRoot> pkg_patch_roots{};
-    // Byte-range overrides (packages/<id>/ranges/). Title thread only.
+    // The game folder, found as vise-textures finds it; byte ranges and table merges
+    // both read the title's files from it. Title thread only.
     std::filesystem::path title_root{};
+    // Byte-range overrides (packages/<id>/ranges/). Title thread only.
     std::shared_ptr<const vise_vfs::byte_ranges::Snapshot> ranges{};
     std::string last_range_hooks{};
     uint32_t range_hook_tries = 0u;
+    // Merged shared tables (packages/<id>/tables/), written to mods/.vise_cache/tables/
+    // and served as the first package stream root. Title thread only.
+    bool tables_served = false;
+    // The stock entries the merge read from the game folder, kept across Rescans.
+    bool stock_source_logged = false;
+    std::map<std::string, std::pair<std::vector<std::uint8_t>, std::string>> stock_entries;
     vise_vfs::VfsConfig config{};
     vise_vfs::VfsIndex index{};
     vise_vfs::XmlPatchStore patch_store{};
@@ -805,6 +817,7 @@ struct PackageVfsRoots {
     std::vector<std::filesystem::path> stream;
     std::vector<vise_vfs::xml_presets::PresetRoot> patches;
     std::vector<vise_vfs::byte_ranges::PackageRanges> ranges;
+    std::vector<vise_vfs::table_merge::PackageTables> tables;
 };
 
 PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
@@ -834,6 +847,9 @@ PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
         if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "ranges"); !dir.empty()) {
             roots.ranges.push_back(vise_vfs::byte_ranges::PackageRanges{entry.id, std::move(dir)});
         }
+        if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "tables"); !dir.empty()) {
+            roots.tables.push_back(vise_vfs::table_merge::PackageTables{entry.id, std::move(dir)});
+        }
     }
     return roots;
 }
@@ -849,28 +865,26 @@ void on_range_log(const char* line, void* user) noexcept {
     }
 }
 
-// The folder the title's files are in, found as vise-textures finds it.
-std::filesystem::path find_title_root(VfsRuntime& rt) {
-#ifdef _WIN32
+// The folder the title's files are in, found as vise-textures finds it: the runner's
+// search on Windows, VISE_GAME_DIR elsewhere. Empty when not found.
+std::filesystem::path find_title_root(const VfsRuntime& rt, std::string& tried) {
     const auto has_title_data = [](const std::filesystem::path& folder) {
         std::error_code ec;
         return folder.is_absolute() && std::filesystem::is_directory(folder / "data" / "ttdb", ec);
     };
+#ifdef _WIN32
     wchar_t exe[MAX_PATH * 4u]{};
     const DWORD len = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
     const std::filesystem::path exe_dir =
         (len == 0u || len >= std::size(exe)) ? std::filesystem::path{} : std::filesystem::path(exe).parent_path();
-    std::string tried;
     std::filesystem::path root = vise::launcher::find_game_root(rt.base_dir, exe_dir, has_title_data, tried);
-    if (!has_title_data(root)) {
-        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] byte ranges: game folder not found; tried" + tried);
-        return {};
-    }
-    return root;
 #else
     (void)rt;
-    return {};
+    const char* env = std::getenv("VISE_GAME_DIR");
+    std::filesystem::path root = env != nullptr ? std::filesystem::path(env) : std::filesystem::path();
+    tried = " " + root.string();
 #endif
+    return has_title_data(root) ? root : std::filesystem::path{};
 }
 
 // Hooks the title's file reads and DirectStorage once ranges are loaded. Logs only
@@ -907,7 +921,11 @@ void scan_byte_ranges(VfsRuntime& rt, const std::vector<vise_vfs::byte_ranges::P
         return;
     }
     if (rt.title_root.empty()) {
-        rt.title_root = find_title_root(rt);
+        std::string tried;
+        rt.title_root = find_title_root(rt, tried);
+        if (rt.title_root.empty()) {
+            log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] byte ranges: game folder not found; tried" + tried);
+        }
     }
     br::LoadReport report;
     std::shared_ptr<const br::Snapshot> snap;
@@ -932,6 +950,106 @@ void scan_byte_ranges(VfsRuntime& rt, const std::vector<vise_vfs::byte_ranges::P
     vise_vfs::range_reads::set_ranges(rt.ranges);
     rt.range_hook_tries = 0u;
     install_range_hooks(rt);
+}
+
+bool has_title_exe(const std::filesystem::path& dir) {
+    std::error_code ec;
+    return dir.is_absolute() && std::filesystem::is_regular_file(dir / vise_vfs::rpf9::Title::kExeName, ec);
+}
+
+// Merges the packages' shared-table contributions into copies of the stock entries,
+// read from the title's own archives, and writes them to mods/.vise_cache/tables/.
+// Returns the package stream roots with that folder first when it serves anything, so
+// a merged table wins over a package's whole copy and loses to a loose mods/stream/ file.
+std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfsRoots& roots, const char* label) {
+    namespace tmg = vise_vfs::table_merge;
+    std::vector<std::filesystem::path> stream = roots.stream;
+    const std::filesystem::path out_dir = rt.mods_dir / ".vise_cache" / "tables";
+    std::vector<tmg::BuiltEntry> built;
+    tmg::LoadReport report;
+    if (rt.config.enable_table_merge && !roots.tables.empty()) {
+        if (rt.title_root.empty()) {
+            std::string tried;
+            rt.title_root = find_title_root(rt, tried);
+            if (rt.title_root.empty()) {
+                log_msg(rt.host, VISE_LOG_WARN,
+                        "[vise-vfs] table merge: game folder not found; set VISE_GAME_DIR to it; tried:" + tried);
+            }
+        }
+        if (!rt.title_root.empty() && !rt.stock_source_logged) {
+            rt.stock_source_logged = true;
+            if (has_title_exe(rt.title_root)) {
+                log_msg(rt.host, VISE_LOG_INFO,
+                        "[vise-vfs] table merge: stock entries from " + tmg::detail::path_utf8(rt.title_root));
+            } else {
+                log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] table merge: no game_scarlett_master.exe in " +
+                                                    tmg::detail::path_utf8(rt.title_root));
+            }
+        }
+        // The title's archives are opened only for entries not read before.
+        std::unique_ptr<vise_vfs::rpf9::Title> title;
+        const tmg::StockReader stock = [&rt, &title](const tmg::StockRef& ref, tmg::Bytes& loose, std::string& ext,
+                                                     std::string& why) {
+            const std::string key = ref.describe() + "/0x" + tmg::detail::hex64(ref.entry);
+            if (const auto it = rt.stock_entries.find(key); it != rt.stock_entries.end()) {
+                loose = it->second.first;
+                ext = it->second.second;
+                return true;
+            }
+            if (!has_title_exe(rt.title_root)) {
+                why = "game folder not found";
+                return false;
+            }
+            if (!title) {
+                title = std::make_unique<vise_vfs::rpf9::Title>(rt.title_root);
+            }
+            if (!tmg::title_reader(*title, tmg::kMaxFileBytes)(ref, loose, ext, why)) {
+                return false;
+            }
+            rt.stock_entries.emplace(key, std::make_pair(loose, ext));
+            return true;
+        };
+        try {
+            built = tmg::load(roots.tables, stock, report);
+        } catch (const std::exception& ex) {
+            log_msg(rt.host, VISE_LOG_WARN, std::string("[vise-vfs] table merge (") + label + "): failed (" +
+                                                ex.what() + "); no merged tables served");
+            built.clear();
+        }
+    }
+    std::string error;
+    bool published = false;
+    try {
+        published = tmg::publish(out_dir, built, error);
+    } catch (const std::exception& ex) {
+        error = ex.what();
+    }
+    if (!published) {
+        log_msg(rt.host, VISE_LOG_WARN, std::string("[vise-vfs] table merge (") + label +
+                                            "): cannot write mods/.vise_cache/tables (" + error +
+                                            "); no merged tables served");
+        built.clear();
+    }
+    const bool had = rt.tables_served;
+    rt.tables_served = !built.empty();
+    if (report.manifests > 0u || had) {
+        const bool problems = report.skipped > 0u || report.bad_manifests > 0u;
+        log_msg(rt.host, problems ? VISE_LOG_WARN : VISE_LOG_INFO, tmg::format_summary(report, label));
+        for (const std::string& line : report.built) {
+            log_msg(rt.host, VISE_LOG_INFO, "[vise-vfs] table merge: " + line);
+        }
+        for (const std::string& message : report.messages) {
+            log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] table merge: " + message);
+        }
+        if (report.dropped_messages > 0u) {
+            log_msg(rt.host, VISE_LOG_WARN,
+                    "[vise-vfs] table merge: " + std::to_string(report.dropped_messages) + " more line(s) not shown");
+        }
+    }
+    if (rt.tables_served) {
+        stream.insert(stream.begin(), out_dir);
+    }
+    return stream;
 }
 
 void scan_xml_patches(VfsRuntime& rt,
@@ -1699,7 +1817,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         rt->last_map_types_not_ready.clear();
         const auto pkg_roots = collect_package_vfs_roots(*rt);
         rt->pkg_patch_roots = pkg_roots.patches;
-        rt->pkg_stream_roots = pkg_roots.stream;
+        rt->pkg_stream_roots = merge_tables(*rt, pkg_roots, "hot-rescan");
         const auto st = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, pkg_roots.overrides);
         format_scan_summary(*rt, st, "hot-rescan");
@@ -1901,7 +2019,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 
         const auto pkg_roots = collect_package_vfs_roots(*rt);
         rt->pkg_patch_roots = pkg_roots.patches;
-        rt->pkg_stream_roots = pkg_roots.stream;
+        rt->pkg_stream_roots = merge_tables(*rt, pkg_roots, "initial scan");
 
         const auto scan_stats = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, pkg_roots.overrides);

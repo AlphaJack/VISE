@@ -6,6 +6,7 @@
 // loader that turns active packages into one immutable snapshot. Serving the
 // snapshot to the game's reads lives in `range_reads.cpp` (Win64 only).
 
+#include "package_paths.hpp"
 #include "xml_patch_engine.hpp"
 
 #include <vise/mod_package.hpp>
@@ -39,7 +40,7 @@ inline constexpr std::size_t kMaxRangesPerManifest = 4096u;
 inline constexpr std::uint64_t kMaxRangeBytes = 64ull << 20;
 inline constexpr std::uint64_t kMaxTotalBytes = 512ull << 20;
 inline constexpr std::size_t kMaxExpectBytes = 4096u;
-inline constexpr std::size_t kMaxPathBytes = kRageLocalMaxPathBytes;
+using package_paths::kMaxPathBytes;
 inline constexpr std::size_t kMaxMessages = 64u;
 
 using Sha256 = std::array<std::uint8_t, 32>;
@@ -186,6 +187,8 @@ private:
 
 // ---- paths ---------------------------------------------------------------------------------
 
+using package_paths::normalize_relative;
+
 inline char fold_char(char ch) noexcept {
     if (ch >= 'A' && ch <= 'Z') {
         return static_cast<char>(ch - 'A' + 'a');
@@ -200,63 +203,6 @@ inline char fold_char(char ch) noexcept {
         ch = fold_char(ch);
     }
     return out;
-}
-
-// A relative path inside a known root: `/` or `\` separators, no empty, `.` or `..`
-// segment, no drive, mount prefix or stream name (`:`), no control characters, at
-// most kMaxPathBytes bytes, valid UTF-8 (a Windows path cannot be built from anything
-// else). `out` uses `/` and keeps the author's case.
-[[nodiscard]] inline bool normalize_relative(std::string_view raw, std::string& out, std::string& error) {
-    out.clear();
-    if (raw.empty()) {
-        error = "empty path";
-        return false;
-    }
-    if (!vise::mod_package::detail::valid_utf8(raw)) {
-        error = "not valid UTF-8";
-        return false;
-    }
-    if (raw.size() > kMaxPathBytes) {
-        error = "path longer than 250 bytes";
-        return false;
-    }
-    if (raw.front() == '/' || raw.front() == '\\') {
-        error = "absolute path";
-        return false;
-    }
-    std::size_t start = 0u;
-    while (start <= raw.size()) {
-        std::size_t end = start;
-        while (end < raw.size() && raw[end] != '/' && raw[end] != '\\') {
-            ++end;
-        }
-        const std::string_view seg = raw.substr(start, end - start);
-        if (seg.empty()) {
-            error = "empty path segment";
-            return false;
-        }
-        if (seg == "." || seg == "..") {
-            error = "'.' or '..' segment";
-            return false;
-        }
-        for (const char ch : seg) {
-            const auto uc = static_cast<unsigned char>(ch);
-            if (uc < 0x20u || uc == 0x7Fu || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' ||
-                ch == '>' || ch == '|') {
-                error = "character not allowed in a path";
-                return false;
-            }
-        }
-        if (!out.empty()) {
-            out.push_back('/');
-        }
-        out.append(seg);
-        if (end == raw.size()) {
-            break;
-        }
-        start = end + 1u;
-    }
-    return true;
 }
 
 inline wchar_t fold_wchar(wchar_t ch) noexcept {
@@ -817,14 +763,9 @@ struct LoadReport {
 
 namespace detail {
 
-inline std::string path_utf8(const std::filesystem::path& p) {
-    const auto u8 = p.u8string();
-    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-}
-
-inline std::filesystem::path utf8_path(std::string_view utf8) {
-    return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
-}
+using package_paths::contained_data_file;
+using package_paths::path_utf8;
+using package_paths::utf8_path;
 
 inline std::wstring folded_wide(const std::filesystem::path& p) {
     try {
@@ -850,24 +791,6 @@ inline std::wstring folded_wide(const std::filesystem::path& p) {
     }
     size = static_cast<std::uint64_t>(n);
     return true;
-}
-
-// `data_path` (= `dir` / `rel`) has no symbolic link or reparse point on the way
-// down from `dir`, and once resolved it is still inside `dir`.
-[[nodiscard]] inline bool contained_data_file(const std::filesystem::path& dir, std::string_view rel,
-                                              const std::filesystem::path& data_path) {
-    if (vise::mod_package::is_link_or_reparse_point(dir)) {
-        return false;
-    }
-    std::filesystem::path walk = dir;
-    for (const auto& part : utf8_path(rel)) {
-        walk /= part;
-        if (vise::mod_package::is_link_or_reparse_point(walk)) {
-            return false;
-        }
-    }
-    std::string reason;
-    return vise::mod_package::contained_regular_file(data_path, dir, reason);
 }
 
 [[nodiscard]] inline bool read_at(const std::filesystem::path& p, std::uint64_t offset, std::size_t size,

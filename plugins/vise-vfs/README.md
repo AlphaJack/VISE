@@ -132,6 +132,81 @@ fffaaf03d8994415   # the badge
 ```
 
 The "holding" line counts the keys in sets the title granted (`256 of 300 ...; the rest when the texture-set pools have room` while some wait for room, then one more line when all are granted). It does not confirm that the mips are resident yet.
+### Shared tables (`packages/<id>/tables/`)
+
+An add-on vehicle needs rows in tables that every vehicle shares: the vehicle register (`lights_and_vehicleinfo`), the content list (`vehiclecontent`), and the models, walk, rig, rims and handling lists. These are binary (`RSC8`, `PSIN`, `RBF0`), so `.vpatch.json` patches skip them, and a whole copy in `stream/` lets only one package win. A package can instead ship its own rows, and `vise-vfs` merges every active package's rows into one copy of each table and serves it in place of the stock entry.
+
+```text
+packages/<id>/tables/
+  tables.json
+  mycar.s21reg
+  parts/models.s21psin
+  sheet.s21diff
+```
+
+```json
+{
+  "schema": "vise.table_merge.v1",
+  "description": "optional",
+  "vehicles": ["mycar"],
+  "register": "mycar.s21reg",
+  "parts": [
+    { "table": "models", "data": "parts/models.s21psin" },
+    { "table": "walk", "data": "parts/walk.bin", "note": "optional" }
+  ],
+  "diffs": [
+    { "entry": "0x0123456789abcdef", "file": "packs.rpf", "archive": "0x323df7ea46ec4c21", "data": "sheet.s21diff" },
+    { "entry": "handling", "data": "handling.s21diff" }
+  ]
+}
+```
+
+| Key | Meaning |
+| :--- | :--- |
+| `vehicles` | Names added to the content list: to its vehicles list, its lights list and its hash list (joaat of the lowercased name), each only where the name is not there yet. 1 to 15 printable ASCII characters, no space. |
+| `register` | A register fragment (`S21REG01`: blocks, records, fixups). Its records are added after the register's own, its blocks are laid out one block per type, and every pointer is rewritten. |
+| `parts` | Rows for one list each. `table` is `models`, `rims` or `handling` (a `S21PSIN1` append fragment: blocks, fixups, arrays grown at their block's end, arrays moved to it), `walk` (one 16-byte entry, name first; the list stays sorted and a name it has already is left alone), `rig` (bytes inserted before the `RBF0` end mark) or `tints` (see below). The same part from two packages is merged once. |
+| `diffs` | `S21DIFF1` files: the stock entry's size and FNV-1a, then the byte changes. `entry` is `0x` and 16 hex digits, or one of the table names below; `ext` (default `zmt`) is the entry's file extension. For an entry that is not a table, `file` is the title archive holding it (relative to the game folder, `.rpf`) and `archive` the key of the nested archive inside it, when it is in one (`0x` and 16 hex digits). A table's archive is known, so it takes neither. |
+| `note`, `description` | Optional text, ignored. |
+
+Paths are relative to `tables/`: `/` or `\`, no `:`, `.` or `..` segment, at most 250 bytes, not reached through a link. Each data file is at most 64 MiB; each list holds at most 256 items.
+
+The tables and the entries they replace (served as `0x<entry>.zmt`):
+
+| Name | Archive (nested archive) | Entry | Form |
+| :--- | :--- | :--- | :--- |
+| `register` | `packs.rpf` (`0x323df7ea46ec4c21`) | `0x6c515f365f7bdf08` | RSC8 resource |
+| `vehicles` | `packs.rpf` (`0x323df7ea46ec4c21`) | `0xfbdbcf412c1e487f` | plain `PSIN` |
+| `models` | `levels.rpf` (`0x3a60648d1eaddf1e`) | `0x92769c3150ab96c9` | plain `PSIN` |
+| `walk` | `navmeshes.rpf` (`0xf657f29853e656af`) | `0x9cb6b7b081fcd2d2` | RSC8 resource |
+| `rig` | `anim.rpf` | `0x27b40c11f3f04259` | plain `RBF0` |
+| `rims` | `levels.rpf` (`0xa82304007614c489`) | `0xa95e3468b8ac9fca` | plain `PSIN` |
+| `handling` | `data.rpf` | `0xffa84d3f6db63be3` | plain `PSIN` |
+| `tints` | `common.rpf` | `0x247939e0c7e03c72` | not served |
+
+Rules:
+
+- **Stock entries.** `vise-vfs` reads each stock entry from the player's own archives in the game folder, the one byte ranges use (with `data/ttdb`, found as the runners find it, `VISE_GAME_DIR` first), which must also hold `game_scarlett_master.exe` (logged once as `table merge: stock entries from <folder>`). It decrypts their tables of contents and the entries with the keys and cipher tables it finds in that `game_scarlett_master.exe` by their shape: no key, table or offset of the title is in VISE. Then it inflates the entry's zlib chunks and gives a resource its loose RSC8 header (`src/rpf9.hpp`). An entry read once is kept for later Rescans. The stock entry must be of the type `ext` names. Without the game folder, or when an entry cannot be read, every contribution to that entry is skipped with one log line.
+- **Order.** Per entry: the stock entry, then every diff in package order (`(load_order, id)`, then the order in `tables.json`), then the table's merge with every package's rows in that order. Two diffs that change the same bytes: the later one wins.
+- **Checked at load.** A diff whose stock entry has another size or FNV-1a (another game version) is skipped with one log line, as is a fragment, part or name the merge refuses. The other contributions still load. A `tables.json` that does not parse, has an unknown key or a bad path is rejected as a whole. An entry with nothing left to change is not served.
+- **Serving.** The merged entries are written to `mods/.vise_cache/tables/0x<16 hex>.<ext>` and served as the first package stream root, through the same path as `mods/stream/0x<16 hex>.zmt`. So a merged table wins over a package's whole copy in `stream/`, and a loose file of the same name in `mods/stream/` wins over the merged table (logged as a collision). The same limit applies: the stock entry mounts first and is replaced afterwards, so a table the game has already loaded is not replaced (`already loaded in memory`).
+- **Live Rescan** rebuilds every merged table and removes the ones no longer served. A table the game has already loaded keeps its old rows until the next start.
+- **Tints** are not served. The list is an untyped entry of `common.rpf` (218 zlib chunks in `1.0.2.1`), not a streaming entry, so no entry number reaches it. Serving it means serving a rebuilt `common.rpf`, and the TOC has to change with the entry: its chunk table is in the TOC, and new contents would have to compress to the same stored length in each of the 218 chunks. The executable holds only the decrypting direction of the TOC keys, so a rebuilt TOC is written in the clear. vicerpf-core notes that the title then loads the archive only with its archive signature check off. s21carloader switches that check off in memory. `vise-vfs` does neither, so tints parts are skipped with one log line. #611's byte ranges would not change that: the bytes to splice in are the same rebuilt TOC.
+
+One summary line per scan, the merged tables, then one line per skip (at most 64). From the loader test (`tests/table_merge_tests.cpp`, packages `aaa`, `bbb` and `ccc`):
+
+```text
+[vise-vfs] table merge (initial scan): 4 entries merged, 8 contribution(s) applied, 5 skipped, from 3 manifest(s), 1 manifest(s) rejected
+[vise-vfs] table merge: register 0x6c515f365f7bdf08.zmt: 2 records -> 4
+[vise-vfs] table merge: register 0x6c515f365f7bdf08.zmt: served from aaa, bbb (65552 bytes)
+[vise-vfs] table merge: vehicles 0xfbdbcf412c1e487f.zmt: 1 vehicles -> 3
+[vise-vfs] table merge: bbb diffs[2] 0x00000000000000ab: in y.rpf, not x.rpf as given before; skipped
+[vise-vfs] table merge: ccc: tables/tables.json: unknown key 'extra'
+[vise-vfs] table merge: bbb diffs[1] 0x00000000000000ab (old.s21diff): not the expected game entry (other game version?); skipped
+[vise-vfs] table merge: bbb parts[0] handling (bad.s21psin): the array is not at its block's end; skipped
+```
+
+The file formats and the merges are those of the builder of s21carloader by S21 (`S21DIFF1`, `S21REG01`, `S21PSIN1`; MIT, see [its notice](../../docs/licenses/s21carloader.txt)), ported to C++ in `src/table_merge.hpp`. Reading the title's archives is a port of the reading half of vicerpf-core 0.2.1 by Ethan Aldrich, as bundled with that builder (MIT, see [its notice](../../docs/licenses/vicerpf-core.txt)), in `src/rpf9.hpp`. A car made for s21carloader has the same files: its `register`, its `parts` (same table names) and its name go in `register`, `parts` and `vehicles`. Its grafts and `S21PTCH1` patches are not covered: a graft is a new archive entry (some are built from a stock entry with `S21DIFF1` and a `like` / `from` entry), and such a diff does not belong in `diffs`, which replaces the stock entry it names. A new entry goes in `stream/`.
 
 ## Configuration (`vise-vfs.ini`)
 
@@ -148,6 +223,7 @@ log_first_hits = true
 allow_rpf_overrides = true
 max_files = 65536
 enable_byte_ranges = true
+enable_table_merge = true
 ```
 
 ## In-Game Controls (`vise-menu.asi`)
