@@ -1068,7 +1068,7 @@ public:
             if (e.name != name) {
                 continue;
             }
-            if (e.ty == std::optional<std::uint8_t>(11u)) {
+            if (e.ty == std::optional<std::uint8_t>(std::uint8_t{11u})) {
                 return &e;
             }
             if (any == nullptr) {

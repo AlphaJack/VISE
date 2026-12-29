@@ -516,11 +516,11 @@ void test_psin_append() {
     // The vehicles list (block 5 +64) is not at its block's end: refused.
     check(throws([&] { (void)tmg::vc::psin_append(file, {make_psin_fragment(false)}); }),
           "an array not at its block's end is refused");
-    Bytes far = make_psin_fragment(true);
-    put32(far, 60u, 16u);  // the fixup's target offset: the end of the 16-byte part
-    check(throws([&] { (void)tmg::vc::psin_append(file, {far}); }), "a fixup to past its part is refused");
-    put32(far, 60u, 15u);
-    check(!throws([&] { (void)tmg::vc::psin_append(file, {far}); }), "a fixup to the part's last byte passes");
+    Bytes past = make_psin_fragment(true);
+    put32(past, 60u, 16u);  // the fixup's target offset: the end of the 16-byte part
+    check(throws([&] { (void)tmg::vc::psin_append(file, {past}); }), "a fixup to past its part is refused");
+    put32(past, 60u, 15u);
+    check(!throws([&] { (void)tmg::vc::psin_append(file, {past}); }), "a fixup to the part's last byte passes");
     check(throws([&] { (void)tmg::vc::psin_append(file, {text("S21PSIN0........................")}); }),
           "not a PSIN fragment");
 }
@@ -752,8 +752,9 @@ void test_load() {
               was_asked(tmg::StockRef{"x.rpf", 0u, 0xABu}),
           "stock entries read where the tables and the diffs say, tints not read");
     check(report.applied == 8u, "applied: 2 diffs, 2 fragments, 3 vehicle names, 1 part");
-    const std::string line = tmg::format_summary(report, "initial scan");
-    check(line.find("4 entries merged") != std::string::npos && line.find("1 manifest(s) rejected") != std::string::npos,
+    const std::string summary = tmg::format_summary(report, "initial scan");
+    check(summary.find("4 entries merged") != std::string::npos &&
+              summary.find("1 manifest(s) rejected") != std::string::npos,
           "summary line");
 
     // No stock entry: every contribution to that entry is skipped with one message.
