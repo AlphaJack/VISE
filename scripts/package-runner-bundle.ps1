@@ -729,7 +729,10 @@ $preservedUserFiles = @(
     'plugins/locales/'
 )
 $features = @(
-    'packages'
+    'packages',
+    'byte_ranges',
+    'addon_by_key',
+    'needs'
 )
 $bundledPluginsJson = if ($bundledPlugins.Count -gt 0) {
     '[' + (($bundledPlugins | ForEach-Object { '"' + $_ + '"' }) -join ', ') + ']'
