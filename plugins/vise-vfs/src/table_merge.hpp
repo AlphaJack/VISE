@@ -803,9 +803,12 @@ inline void check_fragment(View reg, View f) {
     const auto inside = [&fr](std::size_t block, std::uint64_t at) {
         return at < std::max<std::size_t>(fr.types[block].second.size(), 1u);
     };
+    // merge() relocates a pointer once per fixup: a second fixup of it would point it elsewhere.
+    std::set<std::pair<std::uint32_t, std::uint32_t>> seen;
     for (const auto& [bt, bo] : fr.fix) {
         ensure(bt < fr.types.size() && static_cast<std::size_t>(bo) + 8u <= fr.types[bt].second.size(),
                "a fixup outside the fragment");
+        ensure(seen.emplace(bt, bo).second, "a fixup given twice");
         const std::uint64_t v = u64(fr.types[bt].second, bo);
         ensure((v & 0xfffffu) >= 1u && (v & 0xfffffu) <= fr.types.size(), "a reference outside the fragment");
         ensure(inside(static_cast<std::size_t>(v & 0xfffffu) - 1u, v >> 20u), "a reference outside its block");

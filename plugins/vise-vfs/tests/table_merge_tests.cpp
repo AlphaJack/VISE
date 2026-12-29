@@ -293,6 +293,11 @@ void test_register_merge() {
     Bytes far_rec = make_fragment("CAR1DATA--------");
     put32(far_rec, far_rec.size() - 12u, 16u);
     check(throws([&] { tmg::reg::check_fragment(reg, far_rec); }), "a record past its block's end is refused");
+    Bytes twice = make_fragment("CAR1DATA--------");
+    put32(twice, 16u, 2u);
+    put32(twice, twice.size(), 0u);  // fixup: block 0, offset 8, again
+    put32(twice, twice.size(), 8u);
+    check(throws([&] { tmg::reg::check_fragment(reg, twice); }), "a fixup given twice is refused");
     Bytes odd = reg;
     odd.resize(65536u + 16u);
     check(throws([&] { (void)tmg::reg::merge(odd, {}); }), "a register not a multiple of 64 KiB is refused");
