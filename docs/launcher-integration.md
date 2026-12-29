@@ -106,7 +106,7 @@ Package support is advertised by the bundle manifest, not by the version string:
   | `addon_by_key` | vise-vfs registers `stream/**/addon/0x<16 hex>.<ext>` under that 64-bit key |
   | `needs` | vise-vfs reads `<file>.needs` beside a loose `.zft`, `.zdr` or `.zdd` |
 
-  A tool that writes a package for one of these checks the entry, not the version: a runtime without it ignores the files, so the tool writes the older form (for example whole files in `stream/` in place of `ranges/`).
+  A tool that writes a package for one of these checks the entry, not the version: a runtime without it ignores the files. Where an older form serves the same content (a whole loose file in `stream/` or `overrides/` for an entry of an archive), the tool writes that; otherwise it refuses the install and asks for a runtime that lists the entry. Byte ranges over an archive itself (`.rpf`) have no older form: `stream/` does not accept `.rpf` files.
 - Unknown `features` entries must be ignored; the list is additive across releases, and old consumers that do not read it keep working.
 
 ---
