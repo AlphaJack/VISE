@@ -516,6 +516,11 @@ void test_psin_append() {
     // The vehicles list (block 5 +64) is not at its block's end: refused.
     check(throws([&] { (void)tmg::vc::psin_append(file, {make_psin_fragment(false)}); }),
           "an array not at its block's end is refused");
+    Bytes far = make_psin_fragment(true);
+    put32(far, 60u, 16u);  // the fixup's target offset: the end of the 16-byte part
+    check(throws([&] { (void)tmg::vc::psin_append(file, {far}); }), "a fixup to past its part is refused");
+    put32(far, 60u, 15u);
+    check(!throws([&] { (void)tmg::vc::psin_append(file, {far}); }), "a fixup to the part's last byte passes");
     check(throws([&] { (void)tmg::vc::psin_append(file, {text("S21PSIN0........................")}); }),
           "not a PSIN fragment");
 }

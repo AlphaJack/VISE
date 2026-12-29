@@ -1146,14 +1146,17 @@ inline void psin_fragment(Psin& p, View f) {
         parts.emplace_back(blk, slice(f, at, n));
         at += n;
     }
-    std::unordered_map<std::size_t, std::size_t> base;
+    // Where each given block's part starts, and how long it is.
+    std::unordered_map<std::size_t, std::pair<std::size_t, std::size_t>> base;
     for (const auto& part : parts) {
-        base[part.first] = p.blocks[part.first].size();
+        base[part.first] = {p.blocks[part.first].size(), part.second.size()};
     }
     const auto r = [&base](std::size_t tb, std::size_t to) -> std::uint64_t {
         const auto it = base.find(tb);
         ensure(it != base.end(), "fixup to a block not given");
-        return (static_cast<std::uint64_t>(tb) + 1u) | (static_cast<std::uint64_t>(it->second + to) << 20u);
+        // The same bound check_fragment() puts on a register reference.
+        ensure(to < std::max<std::size_t>(it->second.second, 1u), "fixup to past the part given");
+        return (static_cast<std::uint64_t>(tb) + 1u) | (static_cast<std::uint64_t>(it->second.first + to) << 20u);
     };
     for (std::size_t i = 0; i < nf; ++i) {
         const std::size_t blk = rd(f, at);
