@@ -1,3 +1,4 @@
+#include "stream_index.hpp"
 #include "table_merge.hpp"
 
 #include <algorithm>
@@ -837,6 +838,43 @@ void test_load() {
     std::filesystem::remove_all(root, ec);
 }
 
+// The served table and a package's copy of it by name are one asset: the table wins,
+// a loose copy wins over the table.
+void test_served_over_named_copy() {
+    static_assert(vise_vfs::stem_hash64("vehiclecontent") == 0xfbdbcf412c1e487full);
+    static_assert(vise_vfs::stem_hash64("lights_and_vehicleinfo") == 0x6c515f365f7bdf08ull);
+    const auto root = make_root("served");
+    const auto loose = root / "mods" / "stream";
+    const auto cache = root / "mods" / ".vise_cache" / "tables";
+    const auto pkg = root / "packages" / "aaa" / "stream";
+    std::filesystem::create_directories(loose);
+    write_text(cache / "0xfbdbcf412c1e487f.zmt", "MERGED");
+    write_text(pkg / "vehiclecontent.zmt", "WHOLE COPY");
+    write_text(pkg / "other.zmt", "OTHER");
+    const auto kept = [base = std::filesystem::weakly_canonical(root)](const vise_vfs::StreamIndex& index) {
+        std::vector<std::string> out;
+        for (const auto& e : index.snapshot_entries()) {
+            out.push_back(std::filesystem::path(e.local_utf8_path).lexically_relative(base).generic_string());
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    vise_vfs::StreamIndex index;
+    const auto st = index.scan(loose, 65536u, {cache, pkg});
+    check(st.skipped_stem_collisions == 1u &&
+              kept(index) == std::vector<std::string>{"mods/.vise_cache/tables/0xfbdbcf412c1e487f.zmt",
+                                                      "packages/aaa/stream/other.zmt"},
+          "the merged table wins over a package's copy by name");
+    write_text(loose / "vehiclecontent.zmt", "LOOSE");
+    const auto st2 = index.scan(loose, 65536u, {cache, pkg});
+    check(st2.skipped_stem_collisions == 2u &&
+              kept(index) == std::vector<std::string>{"mods/stream/vehiclecontent.zmt",
+                                                      "packages/aaa/stream/other.zmt"},
+          "a loose copy by name wins over the merged table");
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -850,6 +888,7 @@ int main() {
     test_loose_rsc8();
     test_manifest();
     test_load();
+    test_served_over_named_copy();
     std::printf("vise_vfs_table_merge_tests: %d passed, %d failed\n", g_passes, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
