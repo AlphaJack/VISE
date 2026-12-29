@@ -790,15 +790,28 @@ inline void check_fragment(View reg, View f) {
     const Schemas s = schemas(reg);
     const Fragment fr = fragment(f);
     for (const auto& t : fr.types) {
-        if (!s.contains(t.first) && t.first >= 0x100u) {
+        const auto it = s.find(t.first);
+        if (it == s.end() && t.first >= 0x100u) {
             fail("type " + hex32(t.first) + " unknown to this register");
         }
+        // unify() would find this only with every fragment merged, and refuse them all.
+        if (it != s.end()) {
+            ensure(it->second.size != 0u && t.second.size() % it->second.size == 0u, "block not whole structs");
+        }
     }
+    // A reference merge() cannot follow stays in the register as it is: refuse it here.
+    const auto inside = [&fr](std::size_t block, std::uint64_t at) {
+        return at < std::max<std::size_t>(fr.types[block].second.size(), 1u);
+    };
     for (const auto& [bt, bo] : fr.fix) {
         ensure(bt < fr.types.size() && static_cast<std::size_t>(bo) + 8u <= fr.types[bt].second.size(),
                "a fixup outside the fragment");
         const std::uint64_t v = u64(fr.types[bt].second, bo);
         ensure((v & 0xfffffu) >= 1u && (v & 0xfffffu) <= fr.types.size(), "a reference outside the fragment");
+        ensure(inside(static_cast<std::size_t>(v & 0xfffffu) - 1u, v >> 20u), "a reference outside its block");
+    }
+    for (const auto& [ti, at] : fr.recs) {
+        ensure(ti < fr.types.size() && inside(ti, at), "a record outside the fragment");
     }
 }
 

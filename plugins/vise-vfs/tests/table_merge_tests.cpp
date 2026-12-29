@@ -270,6 +270,23 @@ void test_register_merge() {
     Bytes bad_fix = make_fragment("CAR1DATA--------");
     put32(bad_fix, bad_fix.size() - 4u, 12u);
     check(throws([&] { tmg::reg::check_fragment(reg, bad_fix); }), "a fixup outside the fragment is refused");
+    check(!throws([&] { tmg::reg::check_fragment(reg, make_fragment("CAR1DATA--------")); }), "a good fragment passes");
+    Bytes partial = make_fragment("CAR1DATA--------");
+    put32(partial, 28u, 20u);
+    partial.insert(partial.begin() + 48, 16u, std::uint8_t{0u});  // 4 bytes and the padding to 16
+    check(throws([&] { tmg::reg::check_fragment(reg, partial); }), "a block of part of a struct is refused");
+    Bytes far_ref = make_fragment("CAR1DATA--------");
+    put64(far_ref, 40u, 2u | (16ull << 20u));
+    check(throws([&] { tmg::reg::check_fragment(reg, far_ref); }), "a reference past its block's end is refused");
+    put64(far_ref, 40u, 2u | (8ull << 20u));
+    check(!throws([&] { tmg::reg::check_fragment(reg, far_ref); }), "a reference inside its block passes");
+    Bytes far_block = make_fragment("CAR1DATA--------");
+    put32(far_block, far_block.size() - 16u, 9u);
+    check(throws([&] { tmg::reg::check_fragment(reg, far_block); }),
+          "a record in a block the fragment lacks is refused");
+    Bytes far_rec = make_fragment("CAR1DATA--------");
+    put32(far_rec, far_rec.size() - 12u, 16u);
+    check(throws([&] { tmg::reg::check_fragment(reg, far_rec); }), "a record past its block's end is refused");
     Bytes odd = reg;
     odd.resize(65536u + 16u);
     check(throws([&] { (void)tmg::reg::merge(odd, {}); }), "a register not a multiple of 64 KiB is refused");
