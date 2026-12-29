@@ -1840,6 +1840,7 @@ struct Contribution {
     std::string label;  // "<id> diffs[2] (sheet.s21diff)"
     std::string package;
     Bytes bytes;
+    StockRef ref;  // a diff's stock entry
 };
 
 struct Target {
@@ -1872,6 +1873,19 @@ struct Target {
 
 inline std::string StockRef::describe() const {
     return nested != 0u ? file + "/0x" + detail::hex64(nested) : file;
+}
+
+// Whether `a` and `b` name one stock entry. The title's folder is case-insensitive on
+// Windows, so `X.rpf` and `x.rpf` are one archive there.
+[[nodiscard]] inline bool same_stock(const StockRef& a, const StockRef& b) noexcept {
+#ifdef _WIN32
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    return a.nested == b.nested && a.entry == b.entry &&
+           std::equal(a.file.begin(), a.file.end(), b.file.begin(), b.file.end(),
+                      [&lower](char x, char y) { return lower(x) == lower(y); });
+#else
+    return a == b;
+#endif
 }
 
 // Reads `tables/tables.json` of every package in `packages` (package order, lowest first)
@@ -1933,7 +1947,7 @@ inline std::string StockRef::describe() const {
             const std::string where = pkg.id + " register";
             if (read_item(where, m.reg, b)) {
                 target_for(*find_table(Kind::Register))
-                    .fragments.push_back(Contribution{where + " (" + m.reg + ")", pkg.id, std::move(b)});
+                    .fragments.push_back(Contribution{where + " (" + m.reg + ")", pkg.id, std::move(b), {}});
             }
         }
         for (const PartDecl& part : m.parts) {
@@ -1948,7 +1962,7 @@ inline std::string StockRef::describe() const {
             const bool seen = std::any_of(t.parts.begin(), t.parts.end(),
                                           [&b](const Contribution& c) { return c.bytes == b; });
             if (!seen) {
-                t.parts.push_back(Contribution{where + " (" + part.data + ")", pkg.id, std::move(b)});
+                t.parts.push_back(Contribution{where + " (" + part.data + ")", pkg.id, std::move(b), {}});
             }
         }
         for (const DiffDecl& diff : m.diffs) {
@@ -1964,24 +1978,14 @@ inline std::string StockRef::describe() const {
                 continue;
             }
             Target& t = info != nullptr ? target_for(*info) : targets[diff.entry];
-            if (info == nullptr) {
-                const StockRef ref{diff.file, diff.nested, diff.entry};
-                if (t.located && !(t.ref == ref)) {
-                    ++report.skipped;
-                    report.note(where + ": in " + ref.describe() + ", not " + t.ref.describe() +
-                                " as given before; skipped");
-                    continue;
-                }
-                t.ref = ref;
-                t.located = true;
-            }
             if (!t.ext.empty() && t.ext != diff.ext) {
                 ++report.skipped;
                 report.note(where + ": ." + diff.ext + " differs from ." + t.ext + " given before; skipped");
                 continue;
             }
             t.ext = diff.ext;
-            t.diffs.push_back(Contribution{where + " (" + diff.data + ")", pkg.id, std::move(b)});
+            t.diffs.push_back(Contribution{where + " (" + diff.data + ")", pkg.id, std::move(b),
+                                           StockRef{diff.file, diff.nested, diff.entry}});
         }
     }
 
@@ -1990,8 +1994,9 @@ inline std::string StockRef::describe() const {
         const TableInfo* info = find_table_entry(entry);
         const std::string name = "0x" + hex64(entry) + "." + t.ext;
         const std::string label = info != nullptr ? std::string(info->name) + " " + name : name;
-        const std::size_t contributions = t.diffs.size() + t.fragments.size() + t.parts.size() + t.vehicles.size();
         const auto skip_all = [&](const std::string& why) {
+            const std::size_t contributions =
+                t.diffs.size() + t.fragments.size() + t.parts.size() + t.vehicles.size();
             report.skipped += contributions;
             report.note(label + ": " + why + "; " + std::to_string(contributions) + " contribution(s) skipped");
         };
@@ -2005,7 +2010,45 @@ inline std::string StockRef::describe() const {
         Bytes file;
         std::string why;
         std::string stock_ext;
-        if (!stock_reader || !stock_reader(t.ref, file, stock_ext, why)) {
+        if (!t.located) {
+            // The first place whose stock entry reads is the entry's, so a wrong place
+            // given first does not hide a right one given later.
+            std::vector<std::pair<StockRef, std::string>> unread;
+            for (const Contribution& d : t.diffs) {
+                const auto tried = [&d](const auto& u) { return same_stock(u.first, d.ref); };
+                if (std::any_of(unread.begin(), unread.end(), tried)) {
+                    continue;
+                }
+                std::string w;
+                if (stock_reader && stock_reader(d.ref, file, stock_ext, w)) {
+                    t.ref = d.ref;
+                    t.located = true;
+                    break;
+                }
+                unread.emplace_back(d.ref, w.empty() ? std::string("no title archives") : w);
+            }
+            if (!t.located) {
+                skip_all("cannot read the stock entry from " + unread.front().first.describe() + " (" +
+                         unread.front().second + ")");
+                continue;
+            }
+            std::vector<Contribution> here;
+            for (Contribution& d : t.diffs) {
+                if (same_stock(d.ref, t.ref)) {
+                    here.push_back(std::move(d));
+                    continue;
+                }
+                ++report.skipped;
+                const auto u = std::find_if(unread.begin(), unread.end(),
+                                            [&d](const auto& x) { return same_stock(x.first, d.ref); });
+                report.note(d.label + ": " +
+                            (u != unread.end()
+                                 ? "cannot read the stock entry from " + d.ref.describe() + " (" + u->second + ")"
+                                 : "in " + d.ref.describe() + ", not " + t.ref.describe() + " as given before") +
+                            "; skipped");
+            }
+            t.diffs = std::move(here);
+        } else if (!stock_reader || !stock_reader(t.ref, file, stock_ext, why)) {
             skip_all("cannot read the stock entry from " + t.ref.describe() + " (" +
                      (why.empty() ? std::string("no title archives") : why) + ")");
             continue;

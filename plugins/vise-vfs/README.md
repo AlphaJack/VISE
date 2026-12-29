@@ -166,7 +166,7 @@ packages/<id>/tables/
 | `vehicles` | Names added to the content list: to its vehicles list, its lights list and its hash list (joaat of the lowercased name), each only where the name is not there yet. 1 to 15 printable ASCII characters, no space. |
 | `register` | A register fragment (`S21REG01`: blocks, records, fixups). Its records are added after the register's own, its blocks are laid out one block per type, and every pointer is rewritten. |
 | `parts` | Rows for one list each. `table` is `models`, `rims` or `handling` (a `S21PSIN1` append fragment: blocks, fixups, arrays grown at their block's end, arrays moved to it), `walk` (one 16-byte entry, name first; the list stays sorted and a name it has already is left alone), `rig` (bytes inserted before the `RBF0` end mark) or `tints` (see below). The same part from two packages is merged once. |
-| `diffs` | `S21DIFF1` files: the stock entry's size and FNV-1a, then the byte changes. `entry` is `0x` and 16 hex digits, or one of the table names below; `ext` (default `zmt`) is the entry's file extension. For an entry that is not a table, `file` is the title archive holding it (relative to the game folder, `.rpf`) and `archive` the key of the nested archive inside it, when it is in one (`0x` and 16 hex digits). A table's archive is known, so it takes neither. |
+| `diffs` | `S21DIFF1` files: the stock entry's size and FNV-1a, then the byte changes. `entry` is `0x` and 16 hex digits, or one of the table names below; `ext` (default `zmt`) is the entry's file extension. For an entry that is not a table, `file` is the title archive holding it (relative to the game folder, `.rpf`) and `archive` the key of the nested archive inside it, when it is in one (`0x` and 16 hex digits). A table's archive is known, so it takes neither. Diffs of one entry that name different places: the first place whose stock entry reads is used and the others are skipped (archive names compare without case on Windows). |
 | `note`, `description` | Optional text, ignored. |
 
 Paths are relative to `tables/`: `/` or `\`, no `:`, `.` or `..` segment, at most 250 bytes, not reached through a link. Each data file is at most 64 MiB; each list holds at most 256 items.
@@ -200,8 +200,8 @@ One summary line per scan, the merged tables, then one line per skip (at most 64
 [vise-vfs] table merge: register 0x6c515f365f7bdf08.zmt: 2 records -> 4
 [vise-vfs] table merge: register 0x6c515f365f7bdf08.zmt: served from aaa, bbb (65552 bytes)
 [vise-vfs] table merge: vehicles 0xfbdbcf412c1e487f.zmt: 1 vehicles -> 3
-[vise-vfs] table merge: bbb diffs[2] 0x00000000000000ab: in y.rpf, not x.rpf as given before; skipped
 [vise-vfs] table merge: ccc: tables/tables.json: unknown key 'extra'
+[vise-vfs] table merge: bbb diffs[2] 0x00000000000000ab (sheet.s21diff): in y.rpf, not x.rpf as given before; skipped
 [vise-vfs] table merge: bbb diffs[1] 0x00000000000000ab (old.s21diff): not the expected game entry (other game version?); skipped
 [vise-vfs] table merge: bbb parts[0] handling (bad.s21psin): the array is not at its block's end; skipped
 ```

@@ -761,6 +761,29 @@ void test_load() {
     const auto typed_built = tmg::load(order, other_type, typed);
     check(typed_built.size() == 3u && !typed.messages.empty(), "a stock entry of another type is not merged");
 
+    // A diff in an archive the title lacks, given first, does not hide the right one.
+    const auto d = root / "packages" / "ddd" / "tables";
+    write_text(d / "tables.json", R"({"schema":"vise.table_merge.v1",
+        "diffs":[{"entry":"0x00000000000000ab","file":"nope.rpf","data":"a.s21diff"},
+                 {"entry":"0x00000000000000ab","file":"x.rpf","data":"a.s21diff"},
+                 {"entry":"0x00000000000000ab","file":"X.rpf","data":"b.s21diff"}]})");
+    write_file(d / "a.s21diff", make_diff(sheet, {{0u, text("A")}}));
+    write_file(d / "b.s21diff", make_diff(sheet, {{15u, text("B")}}));
+    tmg::LoadReport placed;
+    const auto placed_built = tmg::load({{"ddd", d}}, reader, placed);
+#ifdef _WIN32
+    check(placed_built.size() == 1u && placed.applied == 2u && placed.skipped == 1u &&
+              std::string(placed_built[0].bytes.begin(), placed_built[0].bytes.end()) == "AHEET-STOCK-012B",
+          "a wrong archive given first is skipped alone, X.rpf is x.rpf");
+#else
+    check(placed_built.size() == 1u && placed.applied == 1u && placed.skipped == 2u &&
+              std::string(placed_built[0].bytes.begin(), placed_built[0].bytes.end()) == "AHEET-STOCK-0123",
+          "a wrong archive given first is skipped alone, X.rpf is not x.rpf");
+#endif
+    for (const std::string& line : placed.messages) {
+        std::printf("  note: %s\n", line.c_str());
+    }
+
     // Publish, then publish less: the stale file goes.
     const auto out = root / "mods" / ".vise_cache" / "tables";
     std::string error;
