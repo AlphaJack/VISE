@@ -2230,7 +2230,8 @@ inline std::string StockRef::describe() const {
 
 // Writes `built` to `out_dir` as `0x<16 hex>.<ext>` (through a sibling `.tmp`, then a
 // rename) and removes every other `0x<16 hex>.<ext>` file there, so a Rescan that serves
-// less leaves nothing stale. Returns false with `error` set when the folder is unusable.
+// less leaves nothing stale. Returns false with `error` set when the folder is unusable,
+// a stale file stays (the whole folder is served) or an entry is not written in full.
 [[nodiscard]] inline bool publish(const std::filesystem::path& out_dir, const std::vector<BuiltEntry>& built,
                                   std::string& error) {
     using namespace detail;
@@ -2245,7 +2246,12 @@ inline std::string StockRef::describe() const {
         keep.insert(b.file_name());
     }
     if (std::filesystem::is_directory(out_dir, ec)) {
-        for (const auto& item : std::filesystem::directory_iterator(out_dir, ec)) {
+        std::filesystem::directory_iterator items(out_dir, ec);
+        if (ec) {
+            error = "cannot list " + path_utf8(out_dir);
+            return false;
+        }
+        for (const auto& item : items) {
             const std::string leaf = path_utf8(item.path().filename());
             const auto dot = leaf.find('.');
             std::uint64_t n = 0u;
@@ -2253,6 +2259,10 @@ inline std::string StockRef::describe() const {
             if (ours && keep.count(leaf) == 0u) {
                 std::error_code rm;
                 std::filesystem::remove(item.path(), rm);
+                if (rm) {
+                    error = "cannot remove the stale " + path_utf8(item.path());
+                    return false;
+                }
             }
         }
     }
@@ -2276,6 +2286,7 @@ inline std::string StockRef::describe() const {
         {
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char*>(b.bytes.data()), static_cast<std::streamsize>(b.bytes.size()));
+            out.close();  // what is still buffered fails here, not unseen in the destructor
             if (!out) {
                 std::error_code rm;
                 std::filesystem::remove(tmp, rm);

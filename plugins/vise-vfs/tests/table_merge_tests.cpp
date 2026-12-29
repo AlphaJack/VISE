@@ -1,6 +1,7 @@
 #include "table_merge.hpp"
 
 #include <algorithm>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -11,6 +12,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 namespace tmg = vise_vfs::table_merge;
 using tmg::Bytes;
@@ -800,6 +805,33 @@ void test_load() {
     check(tmg::publish(out, {}, error) && std::filesystem::exists(out / "keep.txt") &&
               !std::filesystem::exists(out / sheet_out->file_name()),
           "publishing nothing clears the entries");
+#ifndef _WIN32
+    // A write whose tail fails only when the stream is flushed: a 10-byte file size limit
+    // under the 16 buffered bytes.
+    rlimit was{};
+    if (getrlimit(RLIMIT_FSIZE, &was) == 0) {
+        const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+        rlimit small = was;
+        small.rlim_cur = 10u;
+        if (setrlimit(RLIMIT_FSIZE, &small) == 0) {
+            error.clear();
+            const bool written = tmg::publish(out, {*sheet_out}, error);
+            setrlimit(RLIMIT_FSIZE, &was);
+            check(!written && !error.empty() && !std::filesystem::exists(out / sheet_out->file_name()),
+                  "an entry not written in full is not published");
+        }
+        std::signal(SIGXFSZ, old_handler);
+    }
+    // A stale entry that cannot be removed: the folder is not served.
+    const auto stale = out / "0x00000000000000cd.zmt";
+    write_text(stale, "STALE");
+    std::filesystem::permissions(out, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    error.clear();
+    const bool cleared = tmg::publish(out, {}, error);
+    std::filesystem::permissions(out, std::filesystem::perms::owner_all);
+    check(std::filesystem::exists(stale) ? !cleared && !error.empty() : cleared,
+          "a stale entry that stays fails the publish");
+#endif
 
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
