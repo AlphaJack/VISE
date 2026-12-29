@@ -800,6 +800,25 @@ void test_load() {
         std::printf("  note: %s\n", line.c_str());
     }
 
+    // The extension comes from the stock entry: diffs given first with another one, in an
+    // archive the title lacks or in the right one, do not hide the .zmt diff after them.
+    const auto e = root / "packages" / "eee" / "tables";
+    write_text(e / "tables.json", R"({"schema":"vise.table_merge.v1",
+        "diffs":[{"entry":"0x00000000000000ab","file":"nope.rpf","ext":"ztd","data":"a.s21diff"},
+                 {"entry":"0x00000000000000ab","file":"x.rpf","ext":"ztd","data":"a.s21diff"},
+                 {"entry":"0x00000000000000ab","file":"x.rpf","ext":"zmt","data":"b.s21diff"}]})");
+    write_file(e / "a.s21diff", make_diff(sheet, {{0u, text("A")}}));
+    write_file(e / "b.s21diff", make_diff(sheet, {{15u, text("B")}}));
+    tmg::LoadReport typed_late;
+    const auto typed_late_built = tmg::load({{"eee", e}}, reader, typed_late);
+    check(typed_late_built.size() == 1u && typed_late.applied == 1u && typed_late.skipped == 2u &&
+              typed_late_built[0].file_name() == "0x00000000000000ab.zmt" &&
+              std::string(typed_late_built[0].bytes.begin(), typed_late_built[0].bytes.end()) == "SHEET-STOCK-012B",
+          "a .ztd diff given first does not hide a .zmt one");
+    for (const std::string& line : typed_late.messages) {
+        std::printf("  note: %s\n", line.c_str());
+    }
+
     // Publish, then publish less: the stale file goes.
     const auto out = root / "mods" / ".vise_cache" / "tables";
     std::string error;

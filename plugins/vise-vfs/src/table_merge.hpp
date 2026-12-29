@@ -1846,7 +1846,8 @@ struct Contribution {
     std::string label;  // "<id> diffs[2] (sheet.s21diff)"
     std::string package;
     Bytes bytes;
-    StockRef ref;  // a diff's stock entry
+    StockRef ref;     // a diff's stock entry
+    std::string ext;  // a diff's extension, as its manifest gives it
 };
 
 struct Target {
@@ -1953,7 +1954,7 @@ inline std::string StockRef::describe() const {
             const std::string where = pkg.id + " register";
             if (read_item(where, m.reg, b)) {
                 target_for(*find_table(Kind::Register))
-                    .fragments.push_back(Contribution{where + " (" + m.reg + ")", pkg.id, std::move(b), {}});
+                    .fragments.push_back(Contribution{where + " (" + m.reg + ")", pkg.id, std::move(b), {}, {}});
             }
         }
         for (const PartDecl& part : m.parts) {
@@ -1968,7 +1969,7 @@ inline std::string StockRef::describe() const {
             const bool seen = std::any_of(t.parts.begin(), t.parts.end(),
                                           [&b](const Contribution& c) { return c.bytes == b; });
             if (!seen) {
-                t.parts.push_back(Contribution{where + " (" + part.data + ")", pkg.id, std::move(b), {}});
+                t.parts.push_back(Contribution{where + " (" + part.data + ")", pkg.id, std::move(b), {}, {}});
             }
         }
         for (const DiffDecl& diff : m.diffs) {
@@ -1983,23 +1984,22 @@ inline std::string StockRef::describe() const {
                 report.note(where + ": the " + std::string(info->name) + " table is a .zmt entry; skipped");
                 continue;
             }
+            // An entry that is not a table takes its extension from its stock entry, once read.
             Target& t = info != nullptr ? target_for(*info) : targets[diff.entry];
-            if (!t.ext.empty() && t.ext != diff.ext) {
-                ++report.skipped;
-                report.note(where + ": ." + diff.ext + " differs from ." + t.ext + " given before; skipped");
-                continue;
-            }
-            t.ext = diff.ext;
             t.diffs.push_back(Contribution{where + " (" + diff.data + ")", pkg.id, std::move(b),
-                                           StockRef{diff.file, diff.nested, diff.entry}});
+                                           StockRef{diff.file, diff.nested, diff.entry}, diff.ext});
         }
     }
 
     std::vector<BuiltEntry> built;
     for (auto& [entry, t] : targets) {
         const TableInfo* info = find_table_entry(entry);
-        const std::string name = "0x" + hex64(entry) + "." + t.ext;
-        const std::string label = info != nullptr ? std::string(info->name) + " " + name : name;
+        // Until its stock entry reads, an entry that is not a table has no extension.
+        const auto label_of = [&entry, info](const std::string& ext) {
+            const std::string name = "0x" + hex64(entry) + (ext.empty() ? std::string() : "." + ext);
+            return info != nullptr ? std::string(info->name) + " " + name : name;
+        };
+        std::string label = label_of(t.ext);
         const auto skip_all = [&](const std::string& why) {
             const std::size_t contributions =
                 t.diffs.size() + t.fragments.size() + t.parts.size() + t.vehicles.size();
@@ -2038,13 +2038,21 @@ inline std::string StockRef::describe() const {
                          unread.front().second + ")");
                 continue;
             }
+            t.ext = stock_ext;
+            label = label_of(t.ext);
             std::vector<Contribution> here;
             for (Contribution& d : t.diffs) {
-                if (same_stock(d.ref, t.ref)) {
+                if (same_stock(d.ref, t.ref) && d.ext == t.ext) {
                     here.push_back(std::move(d));
                     continue;
                 }
                 ++report.skipped;
+                if (same_stock(d.ref, t.ref)) {
+                    report.note(d.label + ": the stock entry in " + t.ref.describe() + " is " +
+                                (t.ext.empty() ? std::string("of a type with no extension") : "a ." + t.ext) +
+                                " entry, not ." + d.ext + "; skipped");
+                    continue;
+                }
                 const auto u = std::find_if(unread.begin(), unread.end(),
                                             [&d](const auto& x) { return same_stock(x.first, d.ref); });
                 report.note(d.label + ": " +
@@ -2054,6 +2062,9 @@ inline std::string StockRef::describe() const {
                             "; skipped");
             }
             t.diffs = std::move(here);
+            if (t.diffs.empty()) {
+                continue;  // each diff has its note
+            }
         } else if (!stock_reader || !stock_reader(t.ref, file, stock_ext, why)) {
             skip_all("cannot read the stock entry from " + t.ref.describe() + " (" +
                      (why.empty() ? std::string("no title archives") : why) + ")");
