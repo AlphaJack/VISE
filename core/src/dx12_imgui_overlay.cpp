@@ -6316,14 +6316,26 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers1(IDXGISwapChain3* swap_ch
         SrwExclusiveLock lock(g_overlay_hook_lock);
         if (generation == g_overlay_generation && g_active_overlay) {
             g_overlay_resizing.store(false, std::memory_order_release);
-            if (is_dxgi_device_lost(hr))
-                lost_overlay = g_active_overlay;
-            else if (SUCCEEDED(hr))
+            if (is_dxgi_device_lost(hr)) {
+                // The loss is handled outside the lock. A lease makes uninstall()
+                // wait for that, so the overlay cannot be destroyed under it. No
+                // other detour holds one while g_overlay_resizing is set; if one
+                // does, the next Present finds the lost device itself.
+                uint32_t expected = 0u;
+                if (g_overlay_active_detours.compare_exchange_strong(
+                        expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    g_overlay_detour_tid.store(GetCurrentThreadId(), std::memory_order_release);
+                    lost_overlay = g_active_overlay;
+                }
+            } else if (SUCCEEDED(hr)) {
                 g_active_overlay->on_after_resize_succeeded();
+            }
         }
     }
-    if (lost_overlay != nullptr)
+    if (lost_overlay != nullptr) {
         lost_overlay->handle_device_lost(hr);
+        leave_overlay_detour();
+    }
     return hr;
 }
 
@@ -6380,14 +6392,26 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers(IDXGISwapChain* swap_chai
         SrwExclusiveLock lock(g_overlay_hook_lock);
         if (generation == g_overlay_generation && g_active_overlay) {
             g_overlay_resizing.store(false, std::memory_order_release);
-            if (is_dxgi_device_lost(hr))
-                lost_overlay = g_active_overlay;
-            else if (SUCCEEDED(hr))
+            if (is_dxgi_device_lost(hr)) {
+                // The loss is handled outside the lock. A lease makes uninstall()
+                // wait for that, so the overlay cannot be destroyed under it. No
+                // other detour holds one while g_overlay_resizing is set; if one
+                // does, the next Present finds the lost device itself.
+                uint32_t expected = 0u;
+                if (g_overlay_active_detours.compare_exchange_strong(
+                        expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    g_overlay_detour_tid.store(GetCurrentThreadId(), std::memory_order_release);
+                    lost_overlay = g_active_overlay;
+                }
+            } else if (SUCCEEDED(hr)) {
                 g_active_overlay->on_after_resize_succeeded();
+            }
         }
     }
-    if (lost_overlay != nullptr)
+    if (lost_overlay != nullptr) {
         lost_overlay->handle_device_lost(hr);
+        leave_overlay_detour();
+    }
     return hr;
 }
 
