@@ -532,6 +532,12 @@ VISE_PLUGIN_EXPORT bool VISE_CALL vise_menu_dx12_install_pending() noexcept {
     return g_runtime && g_runtime->overlay.dx12_install_pending();
 }
 
+// vise_core asks once every plugin is loaded. True when VISE_MENU_OVERLAY=dx12 put the menu
+// on the shared DX12 functions: vise_core then keeps its own hook next to frame generation.
+VISE_PLUGIN_EXPORT bool VISE_CALL vise_menu_dx12_required() noexcept {
+    return g_runtime && g_runtime->overlay.dx12_required();
+}
+
 VISE_PLUGIN_EXPORT const vise_menu_ext_v1* VISE_CALL vise_menu_get_ext_v1(void) {
     return vise_menu::global_plugin_menu_ext_v1();
 }

@@ -35,6 +35,10 @@ public:
         return using_dx12() ? dx12_.is_running() : d3d11_.is_running();
     }
     [[nodiscard]] bool dx12_install_pending() const noexcept { return dx12_.install_pending(); }
+    // True when the user put the menu on the shared DX12 functions (VISE_MENU_OVERLAY=dx12).
+    // vise_core then keeps its own hook next to frame generation: this backend does not
+    // draw the external HUD, so plugin HUDs would have no place to go.
+    [[nodiscard]] bool dx12_required() const noexcept { return using_dx12() && dx12_required_; }
     [[nodiscard]] const char* backend() const noexcept {
         return using_dx12() ? "DX12" : "D3D11";
     }
@@ -52,6 +56,7 @@ private:
     std::atomic<bool> dx12_fallback_{false};
     const char* backend_reason_ = nullptr;
     bool using_dx12_ = false;
+    bool dx12_required_ = false;
     bool started_ = false;
 };
 

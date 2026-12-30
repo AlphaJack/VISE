@@ -742,10 +742,11 @@ OverlayDx12::~OverlayDx12() {
 }
 
 bool OverlayDx12::start(MenuUi* ui,
+                        Dx12HookPolicy policy,
                         std::function<HudState()> hud_provider,
                         std::function<void()> on_quick_waypoint,
                         std::function<void()> on_worker_exit,
-                        std::function<void()> on_install_failed) {
+                        std::function<void(std::uint32_t)> on_install_failed) {
     if (!ui || installer_.joinable() || running_.load(std::memory_order_acquire)) {
         return false;
     }
@@ -827,6 +828,7 @@ bool OverlayDx12::start(MenuUi* ui,
     cfg.enable_insert_toggle = false;
     cfg.enable_f2_toggle = false;
     cfg.use_default_window = has_status_toggle;
+    cfg.in_process_overlay_required = dx12_overlay_required(policy);
 
     if (has_status_toggle) {
         const char* key = key_buf;
@@ -863,13 +865,14 @@ bool OverlayDx12::start(MenuUi* ui,
                                       std::stop_token stop) {
             OverlayBootWait boot = OverlayBootWait::capture();
             bool installed = false;
+            HRESULT hr = E_FAIL;
             try {
                 while (!stop.stop_requested()) {
                     if (!boot.settled() || !vise::core::dx12_overlay_ready()) {
                         Sleep(50);
                         continue;
                     }
-                    const HRESULT hr = overlay_->install_auto_hook(cfg);
+                    hr = overlay_->install_auto_hook(cfg);
                     if (SUCCEEDED(hr)) {
                         running_.store(true, std::memory_order_release);
                         installed = true;
@@ -898,7 +901,7 @@ bool OverlayDx12::start(MenuUi* ui,
             discard();
             if (!stop.stop_requested() && failed) {
                 try {
-                    failed();
+                    failed(static_cast<std::uint32_t>(hr));
                 } catch (...) {
                 }
             }

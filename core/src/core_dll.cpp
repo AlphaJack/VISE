@@ -12818,6 +12818,9 @@ private:
                 const auto menu_install_pending =
                     manager.find_loaded_symbol<bool (VISE_CALL*)() noexcept>(
                         "vise_menu_dx12_install_pending", "vise-menu.asi");
+                const auto menu_dx12_required =
+                    manager.find_loaded_symbol<bool (VISE_CALL*)() noexcept>(
+                        "vise_menu_dx12_required", "vise-menu.asi");
 
                 vise::core::Dx12ImGuiOverlay::Config overlay_cfg{};
                 overlay_cfg.prefer_warp = false;
@@ -12828,7 +12831,10 @@ private:
                 overlay_cfg.in_process_overlay_required =
                     vise::core::frame_gen_pause_overlay_required(core.pause_entry_count(), vise_menu_loaded) ||
                     vise::core::frame_gen_overlay_required(manager.has_vicehook_plugins(),
-                        core.hud_count(), vicehook_hud_callbacks, core.ui_count());
+                        core.hud_count(), vicehook_hud_callbacks, core.ui_count()) ||
+                    // A menu forced in process patches the shared functions anyway, and it
+                    // does not draw the external HUD that a skipped hook would hand it.
+                    (menu_dx12_required != nullptr && menu_dx12_required());
                 if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
                     overlay_cfg.in_process_overlay_required &&
                     vise::core::frame_gen_stack_detected(
