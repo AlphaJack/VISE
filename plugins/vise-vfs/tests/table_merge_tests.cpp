@@ -829,8 +829,8 @@ void test_load() {
     const auto out = root / "mods" / ".vise_cache" / "tables";
     std::vector<tmg::BuiltEntry> streamed;
     std::vector<tmg::BuiltEntry> opened;
-    for (const tmg::BuiltEntry& b : built) {
-        (b.by_path() ? opened : streamed).push_back(b);
+    for (const tmg::BuiltEntry& one : built) {
+        (one.by_path() ? opened : streamed).push_back(one);
     }
     std::string error;
     const auto paths = root / "mods" / ".vise_cache" / "table-paths";
