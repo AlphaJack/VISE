@@ -3647,6 +3647,8 @@ void test_menu_i18n_prefix_fallback() {
         ru << R"({"Active":"Активно"})";
         std::ofstream ja(locales_dir / "ja-JP.json", std::ios::binary);
         ja << R"({"Active":"有効"})";
+        std::ofstream vi(locales_dir / "vi.json", std::ios::binary);
+        vi << R"({"Play on this NPC":"Phát trên NPC này"})";
     }
     i18n.refresh_locales();
     CHECK(i18n.translate("BODYGUARDS (12)") == "护卫 (12)");
@@ -3663,6 +3665,7 @@ void test_menu_i18n_prefix_fallback() {
     CHECK(i18n.translate("Time 12") == "时间 12");
     CHECK(i18n.translate_in("ru-RU", "Active: 3 mods") == "Активно: 3 mods");
     CHECK(i18n.translate_in("ja-JP", "Active: 3 mods") == "有効：3 mods");
+    CHECK(i18n.translate_in("vi", "Play on this NPC | Key: dance") == "Phát trên NPC này | Key: dance");
     CHECK(i18n.set_language("es-ES"));
     CHECK(i18n.translate("Active: 3 mods") == "Activos: 3 mods");
     CHECK(i18n.translate("Active:3 mods") == "Activos:3 mods");

@@ -3681,9 +3681,14 @@ std::string MenuI18n::translate_locked(const std::string& code, std::string_view
                 return std::string(hit.empty() ? part : hit);
             };
             for (V prefix : {"Enter: Play | Right/F7/X: Toggle Favorite | Key: ",
-                             "Enter: Play | Right/F7/X: Unfavorite | Key: ",
-                             "Play on this NPC | Key: "}) {
+                             "Enter: Play | Right/F7/X: Unfavorite | Key: "}) {
                 if (key.starts_with(prefix)) return tr(prefix) + std::string(key.substr(prefix.size()));
+            }
+            constexpr V play_npc = "Play on this NPC | Key: ";
+            if (key.starts_with(play_npc)) {
+                if (const auto hit = lookup_override(play_npc); !hit.empty()) {
+                    return std::string(hit) + std::string(key.substr(play_npc.size()));
+                }
             }
             constexpr V spawn = "Enter to spawn ";
             constexpr V npc_role = " as an NPC";
