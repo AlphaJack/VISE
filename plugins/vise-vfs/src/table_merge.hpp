@@ -1928,7 +1928,8 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
         push32(f, type);
         push32(f, static_cast<std::uint32_t>(data->size()));
         append(f, *data);
-        pad(f, 16u);
+        // fragment() pads each block's data to 16 from its own start.
+        f.resize(f.size() + (16u - data->size() % 16u) % 16u, 0u);
     }
     for (const auto& [block, at] : records) {
         push32(f, block);
