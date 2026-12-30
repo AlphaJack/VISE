@@ -3870,6 +3870,19 @@ void test_community_locale_packs() {
           "dog | Enter 키로 경호원 소환: 'Dog' [0x01].");
     CHECK(i18n.translate("Enter: Play | Right/F7/X: Toggle Favorite | Key: dance") ==
           "Enter: 재생 | 오른쪽/F7/X: 즐겨찾기 전환 | 키: dance");
+    CHECK(i18n.translate("Play on this NPC | Key: dance") == "이 NPC에게 재생 | 키: dance");
+    CHECK(i18n.translate("Enter to spawn 'Vice City Cop' as an NPC [0x1234].") ==
+          "Enter 키로 NPC 소환: 'Vice City Cop' [0x1234]");
+    CHECK(i18n.translate("Verified model 'a_c_alligator' [0x1234] - Enter to spawn NPC.") ==
+          "확인된 모델 'a_c_alligator' [0x1234] - Enter 키로 NPC를 소환합니다.");
+    CHECK(i18n.translate("Found 12 preset(s) for Coquette D10 (Wrapped 1) (3 unlisted / standout)") ==
+          "Coquette D10 (Wrapped 1) 프리셋 12개를 찾았습니다 (목록에 없음: 3)");
+    CHECK(i18n.translate("Found 12 live preset(s) (3 unlisted / standout)") ==
+          "실시간 프리셋 12개를 찾았습니다 (목록에 없음: 3)");
+    CHECK(i18n.translate("ALL LIVE PRESETS (2 / 2)") == "실시간 프리셋 전체 (2 / 2)");
+    CHECK(i18n.translate("UNLISTED FOR X (3 / 12)") == "목록에 없는 프리셋: X (3 / 12)");
+    CHECK(i18n.translate("Spawned NPCs") == "소환한 NPC");
+    CHECK(i18n.translate("TRACKED NPCS (3)") == "관리 중인 NPC (3)");
     CHECK(i18n.translate("Animals | Enter to morph [0x1234].") == "동물 | Enter 키로 변신 [0x1234].");
     CHECK(i18n.translate("model_id | Choose a factory preset.") == "model_id | 출고 사양을 선택합니다.");
     CHECK(i18n.translate("Vice City \u2014 (1, 2, 3) [0x1234] via safe ground-sweep teleport.") ==
