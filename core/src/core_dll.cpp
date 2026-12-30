@@ -12796,6 +12796,9 @@ private:
                 }
             } overlay_teardown{overlay, luau_set_ui_bridge, luau_ui_bound};
             std::jthread overlay_install;
+            const auto menu_core_keeps_hook =
+                manager.find_loaded_symbol<void (VISE_CALL*)(int) noexcept>(
+                    "vise_menu_core_keeps_dx12_hook", "vise-menu.asi");
             if (config.enable_overlay) {
                 luau_set_ui_bridge = manager.find_loaded_symbol<vise_luau_set_ui_bridge_fn>(
                     "vise_luau_set_ui_bridge", "vise-luau.asi");
@@ -12825,10 +12828,14 @@ private:
                     // A menu forced in process patches the shared functions anyway, and it
                     // does not draw the external HUD that a skipped hook would hand it.
                     (menu_dx12_required != nullptr && menu_dx12_required());
-                if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
-                    overlay_cfg.in_process_overlay_required &&
-                    vise::core::frame_gen_stack_detected(
-                        vise::core::query_frame_gen_signals(overlay_cfg.frame_gen_compat))) {
+                auto frame_gen = vise::core::query_frame_gen_signals(overlay_cfg.frame_gen_compat);
+                frame_gen.in_process_overlay_required = overlay_cfg.in_process_overlay_required;
+                const bool keeps_hook = vise::core::frame_gen_overlay_keeps_hook(frame_gen);
+                // VISE Menu picked no backend yet on a frame generation host. It waits for this
+                // before it installs, and the installer below waits for the menu.
+                if (menu_core_keeps_hook != nullptr)
+                    menu_core_keeps_hook(keeps_hook ? 1 : 0);
+                if (keeps_hook) {
                     log(VISE_LOG_INFO,
                         "Frame generation stack detected while in-process overlay consumers are active; "
                         "keeping DX12 overlay enabled (set frame_gen_compat = safe in vise.ini to "
@@ -13133,6 +13140,8 @@ private:
                     log(VISE_LOG_WARN, "failed to spawn DX12 ImGui overlay installer");
                 }
             } else {
+                if (menu_core_keeps_hook != nullptr)
+                    menu_core_keeps_hook(0);
                 vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::disabled);
                 log(VISE_LOG_INFO, "DX12 ImGui overlay disabled by config (enable_overlay=false)");
             }

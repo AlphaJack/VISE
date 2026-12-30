@@ -245,6 +245,14 @@ inline constexpr std::size_t frame_gen_slot_count = 5u;
     return signals.module_loaded || signals.module_beside_host || signals.host_is_vodka_runner;
 }
 
+// automatic keeps the shared hook although a frame generation stack is there,
+// because an in-process overlay needs it. vise_core tells VISE Menu this answer.
+[[nodiscard]] constexpr bool frame_gen_overlay_keeps_hook(FrameGenSignals signals) noexcept
+{
+    return signals.mode == FrameGenCompatMode::automatic && frame_gen_stack_detected(signals) &&
+           signals.in_process_overlay_required;
+}
+
 [[nodiscard]] constexpr FrameGenInstallDecision decide_frame_gen_install(FrameGenSignals signals) noexcept
 {
     // The user asked for the shared vtables. ViceHook plugins stay visible and

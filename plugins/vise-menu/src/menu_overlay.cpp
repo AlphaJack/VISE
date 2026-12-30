@@ -1,6 +1,7 @@
 #include "menu_overlay.hpp"
 
 #include <vise.hpp>
+#include <vise/dx12_hook_discovery.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -12,6 +13,7 @@
 
 #include <cstring>
 #include <filesystem>
+#include <string>
 #include <utility>
 
 namespace vise_menu {
@@ -93,6 +95,23 @@ OverlayPreference read_overlay_preference() noexcept {
     return OverlayPreference::Auto;
 }
 
+bool frame_gen_host_follows_core() noexcept {
+    // vise.ini wins over the mode given here, as it does for the overlay itself.
+    const auto mode = vise::core::resolve_frame_gen_mode(vise::core::FrameGenCompatMode::automatic);
+    return menu_follows_core_hook(vise::core::query_frame_gen_signals(mode));
+}
+
+const char* window_reason(Dx12StartOutcome outcome) noexcept {
+    switch (outcome) {
+    case Dx12StartOutcome::core_keeps_no_hook:
+        return "vise_core keeps no DX12 hook next to frame generation";
+    case Dx12StartOutcome::core_did_not_answer:
+        return "vise_core did not say whether it keeps its DX12 hook";
+    default:
+        return "DX12 fallback";
+    }
+}
+
 } // namespace
 
 bool MenuOverlay::start(MenuUi* ui,
@@ -124,15 +143,22 @@ bool MenuOverlay::start(MenuUi* ui,
     } else if (reshade) {
         prefer_dx12 = true;
         primary_reason = "ReShade detected";
+    } else if (frame_gen_host_follows_core()) {
+        prefer_dx12 = true;
+        dx12_policy = Dx12HookPolicy::follow_core;
+        primary_reason = "frame generation host; vise_core's DX12 hook decides";
     }
 
-    auto start_dx12 = [&](const char* reason, std::function<void(std::uint32_t)> on_install_failed) {
+    const auto start_dx12 = [&](const char* reason,
+                                std::function<void(Dx12StartOutcome, std::uint32_t)> on_outcome) {
         if (!dx12_.start(ui, dx12_policy, hud_provider, on_quick_waypoint, on_worker_exit,
-                         std::move(on_install_failed))) {
+                         std::move(on_outcome))) {
             return false;
         }
         using_dx12_ = true;
+        // Not follow_core: that menu takes its answer from vise_core, not the other way round.
         dx12_required_ = dx12_policy == Dx12HookPolicy::required;
+        follows_core_ = dx12_policy == Dx12HookPolicy::follow_core;
         backend_reason_ = reason;
         return true;
     };
@@ -141,23 +167,51 @@ bool MenuOverlay::start(MenuUi* ui,
             return false;
         }
         using_dx12_ = false;
+        follows_core_ = false;
         backend_reason_ = reason;
         return true;
     };
 
-    const auto report_dx12_failure = [host](std::uint32_t hr) {
-        vise::Host(host).log(VISE_LOG_WARN, dx12_install_failure_text(hr));
+    // Both run on the DX12 installer thread.
+    const auto report_dx12_failure = [host](Dx12StartOutcome outcome, std::uint32_t hr) {
+        if (outcome == Dx12StartOutcome::install_failed) {
+            vise::Host(host).log(VISE_LOG_WARN, dx12_install_failure_text(hr));
+        } else if (outcome == Dx12StartOutcome::no_present_serviced) {
+            vise::Host(host).log(VISE_LOG_WARN,
+                                 "vise-menu: DX12 overlay removed; its hook serviced no present in time");
+        }
     };
-    const auto fallback_to_d3d11 = [this, ui, hud_provider, on_quick_waypoint, on_worker_exit,
-                                    host, report_dx12_failure](std::uint32_t hr) {
-        report_dx12_failure(hr);
-        if (d3d11_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit, host)) {
-            dx12_fallback_.store(true, std::memory_order_release);
-            vise::Host(host).log(VISE_LOG_INFO, "vise-menu: started D3D11 overlay fallback");
+    const auto settle_backend = [this, ui, hud_provider, on_quick_waypoint, on_worker_exit, host,
+                                 follows_core = dx12_policy == Dx12HookPolicy::follow_core,
+                                 report_dx12_failure](Dx12StartOutcome outcome, std::uint32_t hr) {
+        const vise::Host api(host);
+        if (outcome == Dx12StartOutcome::in_process) {
+            if (follows_core) {
+                api.log(VISE_LOG_INFO,
+                        "vise-menu: drawing in process (DX12); vise_core keeps its DX12 hook next to "
+                        "frame generation");
+            }
+            return;
+        }
+        report_dx12_failure(outcome, hr);
+        if (!d3d11_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit, host)) {
+            api.log(VISE_LOG_WARN, "vise-menu: D3D11 overlay fallback failed to start");
+            // The removed hook may have drawn, and nothing takes over from it.
+            if (outcome == Dx12StartOutcome::no_present_serviced && on_worker_exit) {
+                on_worker_exit();
+            }
+            return;
+        }
+        const char* const reason = window_reason(outcome);
+        fallback_reason_.store(reason, std::memory_order_release);
+        if (outcome == Dx12StartOutcome::core_keeps_no_hook || outcome == Dx12StartOutcome::core_did_not_answer) {
+            api.log(VISE_LOG_INFO, std::string("vise-menu: drawing in the D3D11 window; ") + reason);
+        } else {
+            api.log(VISE_LOG_INFO, "vise-menu: started D3D11 overlay fallback");
         }
     };
     const bool ok = prefer_dx12
-                        ? (start_dx12(primary_reason, fallback_to_d3d11) || start_d3d11("DX12 fallback"))
+                        ? (start_dx12(primary_reason, settle_backend) || start_d3d11("DX12 fallback"))
                         : (start_d3d11(primary_reason) || start_dx12("D3D11 fallback", report_dx12_failure));
     started_ = ok;
     return ok;
@@ -169,7 +223,7 @@ void MenuOverlay::stop() {
     }
     dx12_.stop();
     d3d11_.stop();
-    dx12_fallback_.store(false, std::memory_order_release);
+    fallback_reason_.store(nullptr, std::memory_order_release);
     dx12_required_ = false;
     backend_reason_ = nullptr;
     started_ = false;

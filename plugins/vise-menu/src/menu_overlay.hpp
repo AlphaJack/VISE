@@ -16,7 +16,11 @@ namespace vise_menu {
 //   * ReShade present on Windows: the in-process DX12 overlay, so VISE Menu
 //     never spins up a separate D3D11 device/swapchain/HWND for ReShade's
 //     dxgi/d3d11 proxy to intercept or occlude.
-//   * Native Windows (no ReShade): the trusted D3D11 overlay, as before.
+//   * Native Windows next to a frame generation stack, frame_gen_compat = auto:
+//     the DX12 overlay if vise_core keeps its own DX12 hook there and the menu's
+//     hook services a present, else the D3D11 overlay. The D3D11 window covers
+//     the game, which costs DLSS-G its frame pacing (#701).
+//   * Native Windows otherwise: the trusted D3D11 overlay, as before.
 //   * VISE_MENU_OVERLAY=dx12 or d3d11 overrides the automatic choice.
 // Each is the other's fallback if it fails to start.
 class MenuOverlay {
@@ -39,24 +43,33 @@ public:
     // vise_core then keeps its own hook next to frame generation: this backend does not
     // draw the external HUD, so plugin HUDs would have no place to go.
     [[nodiscard]] bool dx12_required() const noexcept { return using_dx12() && dx12_required_; }
+    // Whether vise_core keeps its own DX12 hook next to frame generation.
+    void note_core_dx12_hook(bool keeps) noexcept { dx12_.note_core_hook(keeps); }
     [[nodiscard]] const char* backend() const noexcept {
-        return using_dx12() ? "DX12" : "D3D11";
+        if (!using_dx12()) {
+            return "D3D11";
+        }
+        return follows_core_ && !dx12_.is_running() ? "DX12 or D3D11" : "DX12";
     }
     [[nodiscard]] const char* backend_reason() const noexcept {
-        return dx12_fallback_.load(std::memory_order_acquire) ? "DX12 fallback" : backend_reason_;
+        const char* const fallback = fallback_reason_.load(std::memory_order_acquire);
+        return fallback != nullptr ? fallback : backend_reason_;
     }
 
 private:
     [[nodiscard]] bool using_dx12() const noexcept {
-        return using_dx12_ && !dx12_fallback_.load(std::memory_order_acquire);
+        return using_dx12_ && fallback_reason_.load(std::memory_order_acquire) == nullptr;
     }
 
     OverlayDx12 dx12_;
     OverlayD3D11 d3d11_;
-    std::atomic<bool> dx12_fallback_{false};
+    // Set by the DX12 installer thread once the D3D11 overlay has taken over.
+    std::atomic<const char*> fallback_reason_{nullptr};
+    // Written by start() and stop() only, on the plugin's init and shutdown thread.
     const char* backend_reason_ = nullptr;
     bool using_dx12_ = false;
     bool dx12_required_ = false;
+    bool follows_core_ = false;
     bool started_ = false;
 };
 
