@@ -1403,21 +1403,8 @@ std::string_view core_language_from_game_hash(uint32_t raw) noexcept
 std::string detect_os_language()
 {
 #ifdef _WIN32
-    wchar_t locale_buf[LOCALE_NAME_MAX_LENGTH]{};
-    const int written = GetUserDefaultLocaleName(locale_buf, LOCALE_NAME_MAX_LENGTH);
-    if (written > 1) {
-        std::string ascii;
-        ascii.reserve(static_cast<std::size_t>(written - 1));
-        for (int i = 0; i < written - 1 && locale_buf[i] != L'\0'; ++i) {
-            const uint32_t wc = static_cast<uint32_t>(locale_buf[i]);
-            if (wc < 0x80u)
-                ascii.push_back(static_cast<char>(wc));
-        }
-        const std::string_view normalized = normalize_core_language(ascii);
-        if (!normalized.empty())
-            return std::string(normalized);
-    }
-
+    // Prefer the Windows Display UI language over the regional format so users
+    // with e.g. Chinese Windows UI and US date/number format get zh-CN cleanly.
     const LANGID lang_id = GetUserDefaultUILanguage();
     const WORD primary = PRIMARYLANGID(lang_id);
     const WORD sub = SUBLANGID(lang_id);
@@ -1439,8 +1426,24 @@ std::string detect_os_language()
     case LANG_TURKISH:    return "tr";
     case LANG_VIETNAMESE: return "vi";
     case LANG_ARABIC:     return "ar";
-    default:              return {};
+    default:              break;
     }
+
+    wchar_t locale_buf[LOCALE_NAME_MAX_LENGTH]{};
+    const int written = GetUserDefaultLocaleName(locale_buf, LOCALE_NAME_MAX_LENGTH);
+    if (written > 1) {
+        std::string ascii;
+        ascii.reserve(static_cast<std::size_t>(written - 1));
+        for (int i = 0; i < written - 1 && locale_buf[i] != L'\0'; ++i) {
+            const uint32_t wc = static_cast<uint32_t>(locale_buf[i]);
+            if (wc < 0x80u)
+                ascii.push_back(static_cast<char>(wc));
+        }
+        const std::string_view normalized = normalize_core_language(ascii);
+        if (!normalized.empty())
+            return std::string(normalized);
+    }
+    return {};
 #else
     constexpr const char* kVars[] = {"LC_ALL", "LC_MESSAGES", "LANG"};
     for (const char* var : kVars) {
