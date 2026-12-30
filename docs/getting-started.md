@@ -115,6 +115,15 @@ Remove existing `UI.mods_key` assignments from scripts that should use the share
 | **Freecam Look / Roll / Level** | `I J K L` / `Q E` / `R` | — |
 | **Horn Boost (in vehicle)** | `E` (when enabled) | — |
 
+### Reset the Start Modes of Toggles
+
+A toggle that is ON or SAVE is applied a few seconds after every game start. To undo that:
+
+- **In the menu:** open **Settings -> At Start**. Change a toggle with Left / Right, or select **Reset All** to give every toggle its default back.
+- **When the game does not start properly:** close the game and open `vise-menu-settings.json` in a text editor. It is next to `vise-menu.asi` (or in `%LOCALAPPDATA%\VISE\`). Make a copy of it first.
+  - To reset everything, replace the whole `"start_states"` list with `"start_states": []`.
+  - To turn off one toggle, set its `"state"` to `"OFF"`. If it is not in the list, add it, for example `{"row": "self/god_mode", "state": "OFF"}`. God Mode, Super Jump and 17 other toggles are SAVE by default, so a reset alone does not turn them off.
+
 ### What's Inside `vise-menu.asi`
 
 - **Self, 6-Star Wanted, 6-Zone Armour, Ped Flags & Protagonist (`Jason <-> Lucia`)**: Safe Path A protagonist switching (`PLAYER::_CHANGE_PLAYER_TO_PED` with live switch-in-progress guard), **6-Star Wanted (`0..6`, Ped-handle ABI)** + Never Wanted, **real 6-zone body armour**, verified `1.0.2.1` **`ePedScriptConfigFlags`** (`6=Seatbelt`, `51=PreventAutoShuffle`, `209=NoCriticalHits`, `211=NeverDrown`, `540=InfiniteStamina`), **Wallet / Bank / Stash cash** (`PATHSET_PLAYER_CURRENCY*`), God Mode, Noclip, Invisible, Low/Zero Gravity, Super Jump, Fast Run, and Bodyguards/Companions.
