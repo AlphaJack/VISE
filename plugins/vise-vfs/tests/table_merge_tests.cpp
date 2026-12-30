@@ -829,8 +829,8 @@ void test_load() {
     const auto out = root / "mods" / ".vise_cache" / "tables";
     std::vector<tmg::BuiltEntry> streamed;
     std::vector<tmg::BuiltEntry> opened;
-    for (const tmg::BuiltEntry& e : built) {
-        (e.by_path() ? opened : streamed).push_back(e);
+    for (const tmg::BuiltEntry& b : built) {
+        (b.by_path() ? opened : streamed).push_back(b);
     }
     std::string error;
     const auto paths = root / "mods" / ".vise_cache" / "table-paths";
@@ -840,6 +840,26 @@ void test_load() {
     check(tmg::publish(paths, {}, error) &&
               !std::filesystem::exists(paths / "platform" / "data" / "vehiclehandling.zmt"),
           "publishing nothing removes it");
+#ifndef _WIN32
+    // A linked folder under the cache: the stale file behind it is not removed.
+    {
+        const auto outside = root / "outside";
+        write_text(outside / "vehiclehandling.zmt", "NOT OURS");
+        std::error_code lec;
+        std::filesystem::remove_all(paths / "platform" / "data", lec);
+        std::filesystem::create_directories(paths / "platform", lec);
+        std::filesystem::create_directory_symlink(outside, paths / "platform" / "data", lec);
+        if (!lec) {
+            error.clear();
+            check(!tmg::publish(paths, {}, error) && !error.empty() &&
+                      std::filesystem::exists(outside / "vehiclehandling.zmt"),
+                  "a stale path table behind a linked folder is not removed");
+            check(!tmg::publish(paths, opened, error) && read_file(outside / "vehiclehandling.zmt") == text("NOT OURS"),
+                  "nor written through it");
+            std::filesystem::remove(paths / "platform" / "data", lec);
+        }
+    }
+#endif
     check(tmg::publish(out, streamed, error), "publish writes the entries");
     check(read_file(out / sheet_out->file_name()) == sheet_out->bytes, "published bytes");
     write_text(out / "keep.txt", "not ours");

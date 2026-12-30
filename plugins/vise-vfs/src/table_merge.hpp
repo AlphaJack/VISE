@@ -2281,6 +2281,17 @@ inline std::string StockRef::describe() const {
     for (const BuiltEntry& b : built) {
         keep.insert(b.file_name());
     }
+    // A folder between `out_dir` and `file` that is a link: nothing is written or removed
+    // through it.
+    const auto linked_parent = [&out_dir](const std::filesystem::path& file) -> std::optional<std::filesystem::path> {
+        for (std::filesystem::path p = file.parent_path(); p != out_dir && !p.empty() && p != p.parent_path();
+             p = p.parent_path()) {
+            if (vise::mod_package::is_link_or_reparse_point(p)) {
+                return p;
+            }
+        }
+        return std::nullopt;
+    };
     if (std::filesystem::is_directory(out_dir, ec)) {
         std::filesystem::directory_iterator items(out_dir, ec);
         if (ec) {
@@ -2308,6 +2319,10 @@ inline std::string StockRef::describe() const {
                 continue;
             }
             const std::filesystem::path stale = out_dir / utf8_path(name);
+            if (const auto link = linked_parent(stale)) {
+                error = path_utf8(*link) + " is a link";
+                return false;
+            }
             std::error_code rm;
             if (std::filesystem::is_regular_file(std::filesystem::symlink_status(stale, rm))) {
                 std::filesystem::remove(stale, rm);
@@ -2330,12 +2345,9 @@ inline std::string StockRef::describe() const {
     for (const BuiltEntry& b : built) {
         const std::filesystem::path final_path = out_dir / utf8_path(b.file_name());
         if (final_path.parent_path() != out_dir) {
-            for (std::filesystem::path p = final_path.parent_path();
-                 p != out_dir && !p.empty() && p != p.parent_path(); p = p.parent_path()) {
-                if (vise::mod_package::is_link_or_reparse_point(p)) {
-                    error = path_utf8(p) + " is a link";
-                    return false;
-                }
+            if (const auto link = linked_parent(final_path)) {
+                error = path_utf8(*link) + " is a link";
+                return false;
             }
             std::filesystem::create_directories(final_path.parent_path(), ec);
             if (ec) {
