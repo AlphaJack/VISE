@@ -948,7 +948,7 @@ void give_donor_texture_list(StreamIndex& index, const DeferredDonor& d, StreamL
             (void)seh_query_collection_asset(g_stream_hook.fn_get_collection, g_stream_hook.game_base, handle,
                                              &unused, false, &collection);
             if (collection == nullptr) {
-                why = "its archive entry has no texture list";
+                why = "its archive entry could not be read";
             }
         }
         if (why != nullptr) {
@@ -1219,6 +1219,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                 g_stock_handles[matched_raw_idx].store(saved, std::memory_order_release);
                 seh_register_stock_dependencies(game_base, assigned_str_idx, handle, stock_collection);
             }
+            index->cancel_texture_donor(matched_path);
             index->mark_entry_state_if_generation(
                 matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, assigned_str_idx);
             index->record_mount_intercept();

@@ -1256,6 +1256,13 @@ public:
         return out;
     }
 
+    // The stream file now replaces a stock asset (mount intercept): it keeps that
+    // asset's list, and a donor still waiting for it is dropped.
+    void cancel_texture_donor(const std::string& stream_path) {
+        std::unique_lock lock(mutex_);
+        std::erase_if(deferred_donors_, [&](const DeferredDonor& d) { return d.stream_path == stream_path; });
+    }
+
     [[nodiscard]] bool has_deferred_donors() const {
         std::shared_lock lock(mutex_);
         return !deferred_donors_.empty();
@@ -1982,6 +1989,7 @@ public:
                 if (has_stock_texture_list(matched_type_id) && stock_collection != nullptr) {
                     backend_->preserve_stock_texture_list(out_str_index, handle, stock_collection);
                 }
+                index_->cancel_texture_donor(matched_path);
                 index_->mark_entry_state_if_generation(
                     matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, out_str_index);
                 index_->record_mount_intercept();
@@ -2199,7 +2207,7 @@ private:
         } else if (handle = backend_->object_handle(slot); (handle >> 16u) == 0u) {
             why = "it is not an archive entry (a loose file replaces it?)";
         } else if (collection = backend_->stock_texture_collection(handle); collection == nullptr) {
-            why = "its archive entry has no texture list";
+            why = "its archive entry could not be read";
         }
         if (why != nullptr) {
             const std::string detail = "texture list of '" + donor->label + "' not taken: " + why;

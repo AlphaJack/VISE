@@ -1123,6 +1123,29 @@ void test_like_donor_texture_list() {
               "and its list is taken once it is");
     }
     {
+        // The model's own stock entry mounts while its donor waits: it keeps that list.
+        StreamIndex index;
+        MockStreamBackend backend;
+        setup(index, backend, true);
+        StreamRouter router(&index, &backend);
+        check(router.sync_pending().addons_registered == 1u && index.has_deferred_donors(), "the donor waits");
+        constexpr uint32_t stock = 0x00050031u;
+        int stock_token = 0;
+        backend.rpf_assets[stock] = StreamAssetMeta{kFragmentType, 0x31u, 0x32ULL, true, 0x2Fu};
+        backend.texture_lists[stock] = &stock_token;
+        uint32_t slot = kInvalidStrIndex;
+        check(router.on_register_streaming_file(stock, slot) && !index.has_deferred_donors(),
+              "a mount intercept drops the waiting donor");
+        backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, like_joaat("blista"))] = {true, 9u, 700u,
+                                                                                                  false};
+        backend.handles_by_slot[700u] = donor_handle;
+        (void)router.sync_pending();
+        check(backend.preserved_texture_lists.size() == 1u &&
+                  backend.preserved_texture_lists[0].stock_handle == stock &&
+                  backend.preserved_texture_lists[0].collection == &stock_token,
+              "the replacement keeps its stock list, not the donor's");
+    }
+    {
         // A donor that never comes: one line after kDonorTries syncs.
         StreamIndex index;
         MockStreamBackend backend;
