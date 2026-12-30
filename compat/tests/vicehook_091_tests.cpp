@@ -695,5 +695,128 @@ int test_vicehook_091()
         std::filesystem::remove_all(dll_dir / L"mods" / L"Kerosene", ec);
     }
 
+    // ViceHook flowRun("active 50000"), flowRun("finished 50000"), flowRun("ctl"), and
+    // flowRun("guid <HEX>") compatibility for Mission & Moments Replay.
+    {
+        struct StoryFlowMock {
+            uint64_t controller = 0x263ED4B30ull;
+            uint64_t runner = 0x263ED5100ull;
+            uint64_t context = 0x263ED6200ull;
+            uint64_t api = 0x263ED4001ull;
+            bool valid = true;
+            bool running = true;
+            bool busy = false;
+            uint8_t b57 = 0;
+            uint8_t b58 = 1;
+            std::vector<uint32_t> active{0x5C26B547u, 0x92396B93u};
+            std::vector<uint32_t> finished{0x8584206Eu};
+
+            static vise_status_t VISE_CALL ctl_info(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                auto& s = *static_cast<StoryFlowMock*>(u);
+                if (ctx.arg_count == 1 && ctx.arg_u64(0) == 1u) {
+                    ctx.set_return_u64(s.api);
+                    return VISE_OK;
+                }
+                ctx.set_return_u64(s.controller, 0);
+                ctx.set_return_u64(s.runner, 1);
+                ctx.set_return_u64(s.context, 2);
+                ctx.set_return_u64(vise::story::pack_flow_ctl_flags(
+                    s.valid, !s.busy && s.running, s.busy, s.b57, s.b58, s.running), 3);
+                return VISE_OK;
+            }
+            static vise_status_t VISE_CALL active_count(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                ctx.set_return_u64(static_cast<StoryFlowMock*>(u)->active.size());
+                return VISE_OK;
+            }
+            static vise_status_t VISE_CALL active_node(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                auto& v = static_cast<StoryFlowMock*>(u)->active;
+                const auto i = static_cast<size_t>(ctx.arg_u64(0));
+                ctx.set_return_u64(i < v.size() ? v[i] : 0u);
+                return VISE_OK;
+            }
+            static vise_status_t VISE_CALL finished_count(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                ctx.set_return_u64(static_cast<StoryFlowMock*>(u)->finished.size());
+                return VISE_OK;
+            }
+            static vise_status_t VISE_CALL finished_node(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                auto& v = static_cast<StoryFlowMock*>(u)->finished;
+                const auto i = static_cast<size_t>(ctx.arg_u64(0));
+                ctx.set_return_u64(i < v.size() ? v[i] : 0u);
+                return VISE_OK;
+            }
+        } mock;
+
+        vise::core::NativeRegistry flow_natives;
+        CHECK(flow_natives.register_native(vise::story::flow_controller_info_hash, &StoryFlowMock::ctl_info, &mock) == VISE_OK);
+        CHECK(flow_natives.register_native(vise::story::flow_active_count_hash, &StoryFlowMock::active_count, &mock) == VISE_OK);
+        CHECK(flow_natives.register_native(vise::story::flow_active_node_hash, &StoryFlowMock::active_node, &mock) == VISE_OK);
+        CHECK(flow_natives.register_native(vise::story::flow_finished_count_hash, &StoryFlowMock::finished_count, &mock) == VISE_OK);
+        CHECK(flow_natives.register_native(vise::story::flow_finished_node_hash, &StoryFlowMock::finished_node, &mock) == VISE_OK);
+
+        vise::offline::Core flow_core(nullptr, nullptr, true);
+        flow_core.set_native_registry(&flow_natives);
+        flow_core.set_target_image(reinterpret_cast<uintptr_t>(image.data()), image.size(), 1794606036, "1.0.2.1");
+        vise_vh_compat_services_v1 flow_svc{};
+        flow_svc.size = sizeof(flow_svc);
+        vise::compat::ViceHookHostAttachment flow_att(flow_core);
+        CHECK(flow_att.attach_from_path(file, &flow_svc));
+
+        static StoryFlowMock* s_mock = nullptr;
+        static int s_flow_rc = -1;
+        s_mock = &mock;
+        s_flow_rc = -1;
+        const HMODULE fake_replay = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x8888u));
+        scriptRegister(fake_replay, []() {
+            auto& m = *s_mock;
+            char out[512]{};
+            int rc = 0;
+            do {
+                if (flowRun("active 50000", out, sizeof(out)) != 1) { rc = 1; break; }
+                const std::string_view active_sv(out);
+                if (active_sv.find("runner 0x263ED5100  state 0x263ED6200\n") != 0u ||
+                    active_sv.find("5C26B547 92396B93") == std::string_view::npos) { rc = 2; break; }
+
+                if (flowRun("finished 50000", out, sizeof(out)) != 1) { rc = 3; break; }
+                const std::string_view fin_sv(out);
+                if (fin_sv.find("runner 0x263ED5100  state 0x263ED6200\n") != 0u ||
+                    fin_sv.find("8584206E") == std::string_view::npos) { rc = 4; break; }
+
+                if (flowRun("ctl", out, sizeof(out)) != 1) { rc = 5; break; }
+                const std::string_view ctl_sv(out);
+                if (ctl_sv.find("controller 0x263ED4B30") != 0u ||
+                    ctl_sv.find("  busy 0") == std::string_view::npos ||
+                    ctl_sv.find("IsRunning true") == std::string_view::npos ||
+                    ctl_sv.find("api 0x263ED4001") == std::string_view::npos) { rc = 6; break; }
+
+                m.busy = true;
+                if (flowRun("ctl", out, sizeof(out)) != 1) { rc = 7; break; }
+                const std::string_view busy_sv(out);
+                if (busy_sv.find("  busy 1") == std::string_view::npos ||
+                    busy_sv.find("IsRunning false") == std::string_view::npos) { rc = 8; break; }
+
+                m.busy = false;
+                if (flowRun("guid 5C26B547", out, sizeof(out)) != 1) { rc = 9; break; }
+                const std::string_view guid_sv(out);
+                if (guid_sv.find("guid 0x5C26B547") != 0u ||
+                    guid_sv.find("active 1") == std::string_view::npos ||
+                    guid_sv.find("Prologue") == std::string_view::npos) { rc = 10; break; }
+
+                m.valid = false;
+                if (flowRun("active 50000", out, sizeof(out)) != 0 ||
+                    flowRun("ctl", out, sizeof(out)) != 0) { rc = 11; break; }
+            } while (false);
+            s_flow_rc = rc;
+            for (;;) WAIT(0);
+        });
+        for (int tick = 0; tick < 5 && s_flow_rc < 0; ++tick)
+            CHECK(flow_core.dispatch(0.016) == VISE_OK);
+        if (s_flow_rc != 0)
+            std::fprintf(stderr, "MissionReplay flowRun check failed at step rc=%d\n", s_flow_rc);
+        CHECK(s_flow_rc == 0);
+        scriptUnregister(fake_replay);
+        s_mock = nullptr;
+        flow_att.detach();
+    }
+
     return 0;
 }
