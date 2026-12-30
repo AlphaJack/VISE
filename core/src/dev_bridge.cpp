@@ -1045,6 +1045,9 @@ bool convert_and_downscale_dxgi_rows_to_rgba8(const uint8_t* src,
         return false;
 
     auto decode_px = [&](uint32_t sx, uint32_t sy, uint32_t& r, uint32_t& g, uint32_t& b) noexcept {
+        r = 0u;
+        g = 0u;
+        b = 0u;
         const uint8_t* row = src + static_cast<std::size_t>(sy) * static_cast<std::size_t>(row_pitch);
         switch (format) {
         case DevBridgePixelFormat::rgba8_unorm: {
@@ -1095,7 +1098,10 @@ bool convert_and_downscale_dxgi_rows_to_rgba8(const uint8_t* src,
             const float fx1 = (static_cast<float>(dx) + 0.75f) * scale_x;
             const uint32_t sx0 = std::min(max_sx, static_cast<uint32_t>(fx0));
             const uint32_t sx1 = std::min(max_sx, static_cast<uint32_t>(fx1));
-            uint32_t r0, g0, b0, r1, g1, b1, r2, g2, b2, r3, g3, b3;
+            uint32_t r0 = 0u, g0 = 0u, b0 = 0u;
+            uint32_t r1 = 0u, g1 = 0u, b1 = 0u;
+            uint32_t r2 = 0u, g2 = 0u, b2 = 0u;
+            uint32_t r3 = 0u, g3 = 0u, b3 = 0u;
             decode_px(sx0, sy0, r0, g0, b0);
             decode_px(sx1, sy0, r1, g1, b1);
             decode_px(sx0, sy1, r2, g2, b2);
