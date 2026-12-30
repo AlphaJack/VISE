@@ -282,7 +282,21 @@ vise::offline::Core* g_active_core = nullptr;
 std::atomic<bool> g_external_menu_open{false};
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 std::mutex g_active_overlay_mutex{};
+std::condition_variable g_active_overlay_cv{};
 vise::core::Dx12ImGuiOverlay* g_active_dx12_overlay = nullptr;
+bool g_active_overlay_stopping = false;
+uint32_t g_active_overlay_in_flight_captures = 0u;
+
+vise::core::Dx12OverlayCaptureBarrier active_overlay_capture_barrier() noexcept
+{
+    return vise::core::Dx12OverlayCaptureBarrier{
+        &g_active_overlay_mutex,
+        &g_active_overlay_cv,
+        &g_active_dx12_overlay,
+        &g_active_overlay_stopping,
+        &g_active_overlay_in_flight_captures,
+    };
+}
 // Set for the whole runtime session when vise.ini has enable_overlay=false.
 // ViceHook draw calls read this before taking g_active_overlay_mutex.
 std::atomic<bool> g_vicehook_overlay_blocked{false};
@@ -9064,12 +9078,10 @@ private:
                 db_cb.capture_screenshot = [](uint32_t timeout_ms) {
                     vise::core::DevBridgeScreenshot out{};
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
-                    vise::core::Dx12ImGuiOverlay* active_overlay = nullptr;
-                    {
-                        std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
-                        active_overlay = g_active_dx12_overlay;
-                    }
-                    if (active_overlay == nullptr || !active_overlay->installed()) {
+                    vise::core::ScopedActiveOverlayCapture capture_guard(
+                        active_overlay_capture_barrier());
+                    vise::core::Dx12ImGuiOverlay* active_overlay = capture_guard.get();
+                    if (active_overlay == nullptr) {
                         out.error = "DX12 overlay is not installed";
                         return out;
                     }
@@ -12791,11 +12803,9 @@ private:
 
                 void reset() {
                     external_hud_host().detach();
+                    active_overlay_capture_barrier().begin_teardown_and_drain(
+                        overlay, "DX12 overlay shutting down");
                     if (overlay.installed()) {
-                        {
-                            std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
-                            g_active_dx12_overlay = nullptr;
-                        }
                         overlay.uninstall();
                     }
                     overlay.set_hud_active_fn(nullptr, nullptr);
@@ -13063,10 +13073,7 @@ private:
                                         log(VISE_LOG_WARN,
                                             "DX12 wrapper detected: probe entry points differ. "
                                             "Using verified live slots. Private vtables may limit overlay coverage.");
-                                    {
-                                        std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
-                                        g_active_dx12_overlay = &overlay;
-                                    }
+                                    active_overlay_capture_barrier().publish(&overlay);
                                     vise::core::external_hud_buffer().set_mode(
                                         vise::core::ExternalHudMode::dx12_active);
                                     log(VISE_LOG_INFO,
@@ -13841,6 +13848,123 @@ VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
     std::lock_guard<std::mutex> lk(g_active_core_mutex);
     if (g_active_core != nullptr)
         g_active_core->set_menu_open(is_open);
+}
+
+VISE_CORE_API int VISE_CALL vise_core_capture_game_frame_v1(
+    uint32_t timeout_ms,
+    int32_t pre_overlay,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    uint8_t** out_rgba,
+    uint32_t* out_rgba_bytes)
+{
+    if (out_width == nullptr || out_height == nullptr ||
+        out_rgba == nullptr || out_rgba_bytes == nullptr) {
+        return 0;
+    }
+    *out_width = 0u;
+    *out_height = 0u;
+    *out_rgba = nullptr;
+    *out_rgba_bytes = 0u;
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    try {
+        vise::core::ScopedActiveOverlayCapture capture_guard(
+            active_overlay_capture_barrier());
+        vise::core::Dx12ImGuiOverlay* active_overlay = capture_guard.get();
+        if (active_overlay == nullptr) {
+            return 0;
+        }
+        auto shot = active_overlay->capture_backbuffer(timeout_ms, pre_overlay != 0);
+        if (!shot.ok || shot.width == 0u || shot.height == 0u || shot.rgba.empty() ||
+            shot.rgba.size() > static_cast<std::size_t>(UINT32_MAX)) {
+            return 0;
+        }
+        const std::size_t bytes = shot.rgba.size();
+        auto* buf = new (std::nothrow) uint8_t[bytes];
+        if (buf == nullptr) {
+            return 0;
+        }
+        std::memcpy(buf, shot.rgba.data(), bytes);
+        *out_width = shot.width;
+        *out_height = shot.height;
+        *out_rgba = buf;
+        *out_rgba_bytes = static_cast<uint32_t>(bytes);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+#else
+    (void)timeout_ms;
+    (void)pre_overlay;
+    return 0;
+#endif
+}
+
+VISE_CORE_API int VISE_CALL vise_core_capture_game_frame_scaled_v1(
+    uint32_t timeout_ms,
+    int32_t pre_overlay,
+    float u0,
+    float v0,
+    float u1,
+    float v1,
+    uint32_t dst_width,
+    uint32_t dst_height,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    uint8_t** out_rgba,
+    uint32_t* out_rgba_bytes)
+{
+    if (out_width == nullptr || out_height == nullptr ||
+        out_rgba == nullptr || out_rgba_bytes == nullptr ||
+        dst_width < 8u || dst_height < 8u || dst_width > 2048u || dst_height > 2048u) {
+        return 0;
+    }
+    *out_width = 0u;
+    *out_height = 0u;
+    *out_rgba = nullptr;
+    *out_rgba_bytes = 0u;
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    try {
+        vise::core::ScopedActiveOverlayCapture capture_guard(
+            active_overlay_capture_barrier());
+        vise::core::Dx12ImGuiOverlay* active_overlay = capture_guard.get();
+        if (active_overlay == nullptr) {
+            return 0;
+        }
+        auto shot = active_overlay->capture_backbuffer_scaled(
+            timeout_ms, pre_overlay != 0, u0, v0, u1, v1, dst_width, dst_height);
+        if (!shot.ok || shot.width == 0u || shot.height == 0u || shot.rgba.empty() ||
+            shot.rgba.size() > static_cast<std::size_t>(UINT32_MAX)) {
+            return 0;
+        }
+        const std::size_t bytes = shot.rgba.size();
+        auto* buf = new (std::nothrow) uint8_t[bytes];
+        if (buf == nullptr) {
+            return 0;
+        }
+        std::memcpy(buf, shot.rgba.data(), bytes);
+        *out_width = shot.width;
+        *out_height = shot.height;
+        *out_rgba = buf;
+        *out_rgba_bytes = static_cast<uint32_t>(bytes);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+#else
+    (void)timeout_ms;
+    (void)pre_overlay;
+    (void)u0;
+    (void)v0;
+    (void)u1;
+    (void)v1;
+    return 0;
+#endif
+}
+
+VISE_CORE_API void VISE_CALL vise_core_free_capture_v1(uint8_t* ptr)
+{
+    delete[] ptr;
 }
 
 VISE_CORE_API int VISE_CALL vise_core_read_external_hud_image_v1(vise_external_hud_image_v1_t* image)
