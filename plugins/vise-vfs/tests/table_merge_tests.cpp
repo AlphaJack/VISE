@@ -1336,21 +1336,30 @@ void test_load_clones() {
                  {"table":"register","from":"other","as":"golf2"},
                  {"table":"register","from":"nope","as":"golf3"},
                  {"table":"walk","from":"akane","as":"golfgti"}]})");
+    // A package's own walk entry keeps its name: a clone of that name is skipped.
+    const auto c = root / "packages" / "ccc" / "tables";
+    write_text(c / "tables.json", R"({"schema":"vise.table_merge.v1",
+        "parts":[{"table":"walk","data":"w.bin"}],
+        "clone":[{"table":"walk","from":"akane","as":"golf4"}]})");
+    Bytes own(16u, std::uint8_t{0});
+    put64(own, 0u, key64("golf4"));
+    write_file(c / "w.bin", own);
     tmg::LoadReport report;
-    const auto built = tmg::load({{"aaa", a}, {"bbb", b}}, reader, report);
+    const auto built = tmg::load({{"aaa", a}, {"bbb", b}, {"ccc", c}}, reader, report);
     for (const std::string& line : report.messages) {
         std::printf("  note: %s\n", line.c_str());
     }
     check(built.size() == 2u, "register and walk list served");
-    check(report.applied == 3u && report.skipped == 3u,
-          "applied: two register clones, one walk clone; skipped: a name cloned twice (twice), a donor not there");
+    check(report.applied == 4u && report.skipped == 4u,
+          "applied: two register clones, one walk clone, one walk part; skipped: a name cloned twice (twice), a "
+          "donor not there, a name a walk part holds");
     for (const tmg::BuiltEntry& e : built) {
         const Bytes page(e.bytes.begin() + 16, e.bytes.end());
         if (e.entry == tmg::find_table(tmg::Kind::Register)->entry) {
             check(tmg::reg::count(page) == 9u + 5u + 4u, "golfgti (five rows) and golf2 (four rows) added");
         } else {
             const auto rows = tmg::reg::rows(page);
-            check(rows.size() == 2u && rows[0].size == 48u, "the walk list has golfgti's entry");
+            check(rows.size() == 2u && rows[0].size == 64u, "the walk list has golfgti's and golf4's entries");
         }
     }
     std::error_code ec;

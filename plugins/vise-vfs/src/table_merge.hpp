@@ -3039,7 +3039,16 @@ inline std::string StockRef::describe() const {
                                 if (const auto it = clone_names.find(part.clone->as); it != clone_names.end()) {
                                     detail::fail("'" + part.clone->as + "' is cloned by " + it->second + " already");
                                 }
-                                entries.push_back(reg::walk_clone(cur, part.clone->from, part.clone->as));
+                                Bytes e = reg::walk_clone(cur, part.clone->from, part.clone->as);
+                                // A package's own walk entry of that name keeps it.
+                                for (const Contribution& other : t.parts) {
+                                    if (!other.clone && other.bytes.size() == 16u &&
+                                        std::memcmp(other.bytes.data(), e.data(), 8u) == 0) {
+                                        detail::fail("'" + part.clone->as + "' is in " + other.package +
+                                                     "'s walk entries already");
+                                    }
+                                }
+                                entries.push_back(std::move(e));
                                 clone_names.emplace(part.clone->as, part.package);
                                 from.push_back(part.package);
                                 ++ok;
