@@ -580,26 +580,27 @@ public:
 
     // Secondary (F7, X / Square) on a toggle row without a secondary action of its own
     // hands that row to `cycle`, which picks its next start state. `state` returns the
-    // current one, for the mark next to ON / OFF and the strip in the description box.
+    // current one, for the mark next to ON / OFF and the line in the description box.
     void set_start_state_handler(std::function<void(const StartupToggle&)> cycle,
                                  std::function<StartState(std::string_view)> state) {
         start_state_cycle_ = std::move(cycle);
         start_state_of_ = std::move(state);
     }
-    struct StartStateInfo {
-        StartState state = StartState::Off;
-        bool extension = false; // Also offers LEAVE.
-        std::string key;        // Translated, e.g. "F7 / X".
-        std::string text;       // Translated: what the state does.
-    };
     // Opens a window over the menu, for any action that should be confirmed. Until it is
     // closed the navigation only moves between "Cancel", selected first, and
-    // `accept_label`, which runs `on_confirm`. All texts are English and get translated.
-    void ask_confirm(std::string title, std::string text, std::string accept_label, std::function<void()> on_confirm);
+    // `accept_label`, which runs `on_confirm`. `warning` adds a red "!" and a red
+    // edge. All texts are English and get translated.
+    void ask_confirm(std::string title, std::string text, std::string accept_label, std::function<void()> on_confirm,
+                     bool warning = false);
     [[nodiscard]] bool is_confirm_open() const noexcept { return static_cast<bool>(confirm_action_); }
 
-    // The start state of the highlighted row; empty when it cannot have one.
-    [[nodiscard]] std::optional<StartStateInfo> start_state_info() const;
+    // The line about the start state of the highlighted row; empty when it cannot have one.
+    struct StartStateHint {
+        std::string text;       // Translated, e.g. "F7 / X: Change start mode | Now:".
+        std::string state_name; // Translated; drawn after it in the color of the state.
+        StartState state = StartState::Off;
+    };
+    [[nodiscard]] std::optional<StartStateHint> start_state_hint() const;
 
     // Builds the row's page fresh (English, ids assigned) and returns that row
     // (resolving legacy_row_aliases when needed).
@@ -684,6 +685,7 @@ private:
     std::string confirm_text_;
     std::string confirm_accept_label_;
     bool confirm_accept_ = false; // The second button is selected.
+    bool confirm_warning_ = false;
 
     bool text_input_active_ = false;
     std::string text_input_prompt_;

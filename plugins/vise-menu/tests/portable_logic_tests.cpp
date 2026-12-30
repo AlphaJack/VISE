@@ -4503,7 +4503,7 @@ void test_startup_toggles_portable() {
     StartupToggleRunner run(back.startup_toggles);
     int jump = 0, radar = 0;
     bool radar_exists = false;
-    auto apply = [&](const StartupToggle& t) {
+    auto apply = [&](const StartupToggle& t, bool) {
         if (t.row_id == "self/super_jump") { ++jump; return StartupApply::Done; }
         ++radar;
         return radar_exists ? StartupApply::Done : StartupApply::Missing;
@@ -4526,7 +4526,7 @@ void test_startup_toggles_portable() {
     CHECK(jump == 1 && radar == 2 && run.done());
     // A row that never appears is given up on and reported once.
     StartupToggleRunner gone(std::vector<StartupToggle>{StartupToggle{"self/removed", "Removed"}});
-    auto never = [](const StartupToggle&) { return StartupApply::Missing; };
+    auto never = [](const StartupToggle&, bool) { return StartupApply::Missing; };
     CHECK(gone.poll(true, 0.0, never).empty());
     CHECK(gone.poll(true, 59.0, never).empty());
     CHECK(gone.poll(true, 60.0, never).size() == 1u && gone.done());
@@ -4535,19 +4535,30 @@ void test_startup_toggles_portable() {
     CHECK(late.poll(true, 0.0, never).empty());
     CHECK(late.poll(true, 60.0, never).size() == 1u);
     CHECK(late.poll(true, 61.0, never).empty() && late.is_pending("ext_a/late"));
-    (void)late.poll(true, 62.0, [](const StartupToggle&) { return StartupApply::Done; });
+    (void)late.poll(true, 62.0, [](const StartupToggle&, bool) { return StartupApply::Done; });
     CHECK(late.done());
     // One whose script went away is waited for without a report.
     late.wait_for({"ext_a/late", "Late"});
     late.wait_for({"ext_a/late", "Late"});
     CHECK(late.poll(true, 200.0, never).empty() && late.is_pending("ext_a/late"));
-    // A command that never arrives is sent three times.
+    // A command that never arrives is sent three times. The row then stays pending, so the
+    // reader keeps its stored value, until it has the value after all.
     StartupToggleRunner lost(std::vector<StartupToggle>{StartupToggle{"ext_a/lost", "Lost"}});
     int sends = 0;
     for (double now = 0.0; now < 40.0; now += 0.5) {
-        (void)lost.poll(true, now, [&](const StartupToggle&) { ++sends; return StartupApply::Sent; });
+        (void)lost.poll(true, now, [&](const StartupToggle&, bool may_send) {
+            sends += may_send ? 1 : 0;
+            return StartupApply::Sent;
+        });
     }
-    CHECK(sends == 3 && lost.done());
+    CHECK(sends == 3 && lost.is_pending("ext_a/lost"));
+    (void)lost.poll(true, 41.0, [](const StartupToggle&, bool) { return StartupApply::Done; });
+    CHECK(lost.done());
+
+    // Only the list of v1.2.2 has rows without a state.
+    const std::string_view no_state = R"([{"row":"self/noclip"},{"row":"misc/hide_hud","state":7},{"row":"world/x","state":"MAYBE"}])";
+    CHECK(parse_startup_toggles_json(no_state).empty());
+    CHECK(parse_startup_toggles_json(no_state, true).size() == 3u);
 
     // Several rows given up on at once share one toast.
     const auto same = [](const std::string& s) { return s; };
@@ -4559,7 +4570,7 @@ void test_startup_toggles_portable() {
     // Extension rows share a one-command mailbox: one at a time, built-in rows all at
     // once, and a missing extension row does not use up the turn.
     std::vector<std::string> ran;
-    auto record = [&](const StartupToggle& t) {
+    auto record = [&](const StartupToggle& t, bool) {
         if (t.row_id == "ext_a/missing") { return StartupApply::Missing; }
         if (std::find(ran.begin(), ran.end(), t.row_id) != ran.end()) { return StartupApply::Done; }
         ran.push_back(t.row_id);

@@ -1103,9 +1103,10 @@ inline void retarget_settings_filename_case(std::filesystem::path& file_path) {
     return out;
 }
 
-// Never fails: bad items are skipped. `arr` includes its brackets. An item without a
-// state comes from "startup_toggles" of v1.2.2, which held only ON rows.
-[[nodiscard]] inline std::vector<StartupToggle> parse_startup_toggles_json(std::string_view arr) {
+// Never fails: bad items are skipped. `arr` includes its brackets. `legacy` is for
+// "startup_toggles" of v1.2.2, which held only ON rows and has no states.
+[[nodiscard]] inline std::vector<StartupToggle> parse_startup_toggles_json(std::string_view arr,
+                                                                            bool legacy = false) {
     std::vector<StartupToggle> items;
     std::size_t pos = 1u;
     while (items.size() < kMaxStartupToggles * 2u) {
@@ -1122,8 +1123,9 @@ inline void retarget_settings_filename_case(std::filesystem::path& file_path) {
         StartupToggle t{};
         if (menu_settings_detail::find_json_string(item, "row", t.row_id)) {
             (void)menu_settings_detail::find_json_string(item, "label", t.label);
-            std::string state;
-            if (menu_settings_detail::find_json_string(item, "state", state)) {
+            if (!legacy) {
+                std::string state;
+                (void)menu_settings_detail::find_json_string(item, "state", state);
                 const auto* const name = std::find(std::begin(kStartStateNames), std::end(kStartStateNames), state);
                 if (name == std::end(kStartStateNames)) {
                     continue;
@@ -1790,7 +1792,7 @@ public:
             // v1.2.2 and older.
             if (menu_settings_detail::find_json_array(root, "startup_toggles", startup_arr)) {
                 recognized = true;
-                parsed.startup_toggles = parse_startup_toggles_json(startup_arr);
+                parsed.startup_toggles = parse_startup_toggles_json(startup_arr, true);
             }
             std::string_view tuning;
             bool persisted = true;

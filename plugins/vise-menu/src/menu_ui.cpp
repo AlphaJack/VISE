@@ -1329,51 +1329,6 @@ void draw_toggle_pill(ImDrawList* dl, ImFont* bold_font, float font_size,
     draw_utf8_text(dl, bold_font, tag_size, ImVec2(tx, ty), txt_col, label, 0.0f, fb);
 }
 
-// Key cap plus every start state, with the current one filled in its own colour.
-void draw_start_state_strip(ImDrawList* dl, ImFont* body_font, ImFont* bold_font, float font_size,
-                            ImVec2 p0, ImVec2 p1, StartState current, bool extension, const std::string& key,
-                            const ThemePalette& pal, float ui_scale, const FallbackGlyphProvider* fb) {
-    const float h = p1.y - p0.y;
-    const float rounding = 3.0f;
-    const auto text = [&](ImFont* font, const std::string& s, float x, ImU32 col) {
-        const float th = measure_utf8_text(font, font_size, s.c_str(), 0.0f, fb).y;
-        draw_utf8_text(dl, font, font_size, ImVec2(snap_px(x), snap_px(p0.y + (h - th) * 0.5f)), col, s.c_str(), 0.0f, fb);
-    };
-
-    const float key_w = snap_px(measure_utf8_text(bold_font, font_size, key.c_str(), 0.0f, fb).x + 14.0f * ui_scale);
-    dl->AddRectFilled(p0, ImVec2(p0.x + key_w, p1.y), IM_COL32(255, 255, 255, 18), rounding);
-    dl->AddRect(p0, ImVec2(p0.x + key_w, p1.y), IM_COL32(255, 255, 255, 70), rounding);
-    text(bold_font, key, p0.x + 7.0f * ui_scale, IM_COL32(226, 233, 244, 242));
-
-    const float x0 = p0.x + key_w + snap_px(6.0f * ui_scale);
-    dl->AddRectFilled(ImVec2(x0, p0.y), p1, IM_COL32(0, 0, 0, 110), rounding);
-    const int first = extension ? 0 : 1;
-    const float seg_w = (p1.x - x0) / static_cast<float>(4 - first);
-    for (int i = first; i < 4; ++i) {
-        const auto state = static_cast<StartState>(i);
-        const bool selected = state == current;
-        const float a = snap_px(x0 + seg_w * static_cast<float>(i - first));
-        const float b = snap_px(x0 + seg_w * static_cast<float>(i - first + 1));
-        if (selected) {
-            const bool colored = state == StartState::On || state == StartState::Save;
-            dl->AddRectFilled(ImVec2(a, p0.y), ImVec2(b, p1.y),
-                              colored ? start_state_color(pal, state, true) : IM_COL32(148, 163, 184, 70), rounding);
-        }
-        const std::string name = global_menu_i18n().translate(std::string(start_state_name(state)));
-        ImFont* font = selected ? bold_font : body_font;
-        const ImU32 text_col = selected ? IM_COL32(255, 255, 255, 255) : IM_COL32(170, 184, 206, 220);
-        const bool mark = state != StartState::Leave;
-        const float mark_w = mark ? 10.0f * ui_scale : 0.0f;
-        const float tx = (a + b - measure_utf8_text(font, font_size, name.c_str(), 0.0f, fb).x - mark_w) * 0.5f;
-        if (mark) {
-            draw_start_state_mark(dl, ImVec2(tx + 3.0f * ui_scale, p0.y + h * 0.5f), state,
-                                  selected ? text_col : start_state_color(pal, state, false), ui_scale);
-        }
-        text(font, name, tx + mark_w, text_col);
-    }
-    dl->AddRect(ImVec2(x0, p0.y), p1, IM_COL32(255, 255, 255, 38), rounding);
-}
-
 std::string format_rpm_label(float rpm_value) {
     const int rpm_int = static_cast<int>(std::round(std::clamp(rpm_value, 0.0f, 30000.0f)));
     char buf[32]{};
@@ -3519,34 +3474,29 @@ bool MenuUi::has_start_state(const MenuRow& row) const {
            active_page_.bindable && is_startup_row_allowed(row.id);
 }
 
-std::optional<MenuUi::StartStateInfo> MenuUi::start_state_info() const {
+std::optional<MenuUi::StartStateHint> MenuUi::start_state_hint() const {
     const MenuRow* row = selected_row();
     if (text_input_active_ || row == nullptr || !has_start_state(*row)) {
         return std::nullopt;
     }
-    static constexpr const char* kTexts[] = {
-        "At start: the mod decides.",
-        "At start: always off.",
-        "At start: always on.",
-        "At start: the way you left it.",
-    };
     const auto& i18n = global_menu_i18n();
-    StartStateInfo info{};
-    info.state = start_state_of_(row->id);
-    info.extension = is_extension_row(row->id);
-    info.key = i18n.translate(!settings_.gamepad_enabled ? "F7"
-                              : is_playstation_gamepad(active_gamepad_kind()) ? "F7 / Square" : "F7 / X");
-    info.text = i18n.translate(kTexts[static_cast<std::size_t>(info.state)]);
-    return info;
+    StartStateHint hint{};
+    hint.text = i18n.translate(!settings_.gamepad_enabled ? "F7"
+                               : is_playstation_gamepad(active_gamepad_kind()) ? "F7 / Square" : "F7 / X") +
+                ": " + i18n.translate("Change start mode | Now:");
+    hint.state = start_state_of_(row->id);
+    hint.state_name = i18n.translate(std::string(start_state_name(hint.state)));
+    return hint;
 }
 
 void MenuUi::ask_confirm(std::string title, std::string text, std::string accept_label,
-                         std::function<void()> on_confirm) {
+                         std::function<void()> on_confirm, bool warning) {
     confirm_title_ = std::move(title);
     confirm_text_ = std::move(text);
     confirm_accept_label_ = std::move(accept_label);
     confirm_action_ = std::move(on_confirm);
     confirm_accept_ = false;
+    confirm_warning_ = warning;
     filter_active_ = false; // The keys go to the window; the search text stays.
 }
 
@@ -3572,7 +3522,10 @@ void MenuUi::draw_confirm(ImDrawList* dl, ImFont* body_font, ImFont* bold_font, 
     const float pad = snap_px(12.0f * ui_scale);
     const float wrap_w = w - 2.0f * pad;
     const float title_size = font_size * 1.15f;
-    const float title_h = measure_utf8_text(bold_font, title_size, title.c_str(), wrap_w, fb).y;
+    const float badge = confirm_warning_ ? snap_px(title_size * 1.25f) : 0.0f; // "!" before the title.
+    const float title_x = confirm_warning_ ? badge + snap_px(8.0f * ui_scale) : 0.0f;
+    const float title_wrap = std::max(1.0f, wrap_w - title_x);
+    const float title_h = std::max(badge, measure_utf8_text(bold_font, title_size, title.c_str(), title_wrap, fb).y);
     const float text_h = measure_utf8_text(body_font, font_size, text.c_str(), wrap_w, fb).y;
     const float gap = snap_px(6.0f * ui_scale);
     const float button_h = snap_px(font_size * 1.9f);
@@ -3581,10 +3534,21 @@ void MenuUi::draw_confirm(ImDrawList* dl, ImFont* body_font, ImFont* bold_font, 
     draw_drop_shadow(dl, ImVec2(x, y), ImVec2(x + w, y + h));
     dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), IM_COL32(10, 14, 22, 252));
     dl->AddRect(ImVec2(x, y), ImVec2(x + w, y + h), IM_COL32(255, 255, 255, 48));
-    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + 2.0f), pal.accent);
+    constexpr ImU32 kWarning = IM_COL32(220, 38, 38, 255);
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + 2.0f), confirm_warning_ ? kWarning : pal.accent);
 
     float cy = y + pad;
-    draw_utf8_text(dl, bold_font, title_size, ImVec2(x + pad, snap_px(cy)), IM_COL32(255, 255, 255, 255), title.c_str(), wrap_w, fb);
+    if (confirm_warning_) {
+        const ImVec2 center(snap_px(x + pad + badge * 0.5f), snap_px(cy + badge * 0.5f));
+        dl->AddCircleFilled(center, badge * 0.5f, kWarning);
+        const ImVec2 mark = measure_utf8_text(bold_font, title_size, "!", 0.0f, fb);
+        draw_utf8_text(dl, bold_font, title_size,
+                       ImVec2(snap_px(center.x - mark.x * 0.5f), snap_px(center.y - mark.y * 0.5f)),
+                       IM_COL32(255, 255, 255, 255), "!", 0.0f, fb);
+    }
+    const float title_y = measure_utf8_text(bold_font, title_size, title.c_str(), title_wrap, fb).y;
+    draw_utf8_text(dl, bold_font, title_size, ImVec2(x + pad + title_x, snap_px(cy + (title_h - title_y) * 0.5f)),
+                   IM_COL32(255, 255, 255, 255), title.c_str(), title_wrap, fb);
     cy += title_h + gap;
     draw_utf8_text(dl, body_font, font_size, ImVec2(x + pad, snap_px(cy)), IM_COL32(226, 233, 244, 242), text.c_str(), wrap_w, fb);
     cy += text_h + 2.0f * gap;
@@ -4332,8 +4296,8 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         if (const MenuRow* sel = selected_row()) {
             desc_text = sel->description;
         }
-        const std::optional<StartStateInfo> start_info = start_state_info();
-        const bool has_box_text = !desc_text.empty() || start_info;
+        const std::optional<StartStateHint> start_hint = start_state_hint();
+        const bool has_box_text = !desc_text.empty() || start_hint;
         std::string desc_scratch;
         const char* desc_cstr = desc_text.empty() ? "" : resolve_display_text(desc_text, f_body, desc_scratch);
         constexpr int kLargePageHintMinRows = 24;
@@ -4354,14 +4318,11 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         const float top_pad = snap_px(9.0f * ui_scale);
         const float bot_pad = snap_px(7.0f * ui_scale);
         const float mid_gap = has_box_text ? snap_px(7.0f * ui_scale) : 0.0f;
-        const float start_font_size = desc_font_size * 0.94f;
-        const float start_strip_h = snap_px(desc_font_size * 1.55f);
-        const float start_gap = desc_text.empty() ? 0.0f : snap_px(8.0f * ui_scale);
-        const float start_text_gap = snap_px(5.0f * ui_scale);
-        const float start_h = start_info
-            ? start_gap + start_strip_h + start_text_gap +
-                  measure_utf8_text(f_body, start_font_size, start_info->text.c_str(), wrap_w, fb).y
+        const float start_gap = desc_text.empty() ? 0.0f : snap_px(7.0f * ui_scale);
+        const float start_line_h = start_hint
+            ? snap_px(measure_utf8_text(f_bold, desc_font_size, start_hint->state_name.c_str(), 0.0f, fb).y)
             : 0.0f;
+        const float start_h = start_hint ? start_gap + start_line_h : 0.0f;
         const float desc_h = snap_px(top_pad + desc_sz.y + start_h + mid_gap + (has_box_text ? snap_px(6.0f * ui_scale) : 0.0f) + hint_sz.y + bot_pad);
 
         draw_drop_shadow(dl, ImVec2(menu_x, desc_y), ImVec2(menu_x + menu_w, desc_y + desc_h));
@@ -4389,24 +4350,31 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             }
         };
         const auto draw_start = [&] {
-            const float strip_y = snap_px(cur_y);
-            draw_start_state_strip(dl, f_body, f_bold, desc_font_size * 0.86f,
-                                   ImVec2(menu_x + pad_x, strip_y),
-                                   ImVec2(menu_x + menu_w - pad_x, strip_y + start_strip_h),
-                                   start_info->state, start_info->extension, start_info->key, pal, ui_scale, fb);
-            draw_utf8_text(dl, f_body, start_font_size,
-                           ImVec2(menu_x + pad_x, snap_px(strip_y + start_strip_h + start_text_gap)),
-                           start_state_color(pal, start_info->state, false), start_info->text.c_str(), wrap_w, fb);
-            cur_y += start_h - start_gap;
+            const float gap = 5.0f * ui_scale;
+            // A narrow menu with a large font gets a smaller line.
+            const float text_w = measure_utf8_text(f_body, desc_font_size, start_hint->text.c_str(), 0.0f, fb).x +
+                                 measure_utf8_text(f_bold, desc_font_size, start_hint->state_name.c_str(), 0.0f, fb).x;
+            const float size = desc_font_size * std::min(1.0f, (wrap_w - gap) / std::max(1.0f, text_w));
+            const float y = snap_px(cur_y);
+            float x = menu_x + pad_x;
+            const auto text = [&](ImFont* font, const std::string& s, ImU32 col) {
+                const ImVec2 sz = measure_utf8_text(font, size, s.c_str(), 0.0f, fb);
+                draw_utf8_text(dl, font, size, ImVec2(snap_px(x), snap_px(y + (start_line_h - sz.y) * 0.5f)), col,
+                               s.c_str(), 0.0f, fb);
+                x += sz.x + gap;
+            };
+            text(f_body, start_hint->text, IM_COL32(170, 184, 206, 225));
+            text(f_bold, start_hint->state_name, start_state_color(pal, start_hint->state, false));
+            cur_y += start_line_h;
         };
-        // A long page at a large scale can push the end of the box off screen: strip first then.
-        const bool start_first = start_info && desc_y + desc_h > screen_h;
+        // A long page at a large scale can push the end of the box off screen: this line first then.
+        const bool start_first = start_hint && desc_y + desc_h > screen_h;
         if (start_first) {
             draw_start();
             cur_y += start_gap;
         }
         draw_desc();
-        if (start_info && !start_first) {
+        if (start_hint && !start_first) {
             cur_y += start_gap;
             draw_start();
         }

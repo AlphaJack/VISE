@@ -14354,24 +14354,23 @@ void test_row_key_bindings_menu_ui() {
             p.rows.push_back(t);
             return p;
         });
-        CHECK(!ui.start_state_info()); // no handler installed
+        CHECK(!ui.start_state_hint()); // no handler installed
         StartState state = StartState::Off;
         ui.set_start_state_handler([&](const StartupToggle& t) { pins.push_back(t.row_id); },
                                    [&](std::string_view) { return state; });
         MenuSettings cfg = ui.settings();
         cfg.gamepad_enabled = true;
         ui.set_settings(cfg);
-        CHECK(ui.start_state_info().has_value() == !own_action);
+        CHECK(ui.start_state_hint().has_value() == !own_action);
         if (!own_action) {
-            CHECK(ui.start_state_info()->key == "F7 / X" && !ui.start_state_info()->extension);
-            CHECK(ui.start_state_info()->text == "At start: always off.");
+            CHECK(ui.start_state_hint()->text == "F7 / X: Change start mode | Now:" && ui.start_state_hint()->state_name == "OFF");
             state = StartState::Save;
-            CHECK(ui.start_state_info()->text == "At start: the way you left it.");
+            CHECK(ui.start_state_hint()->state_name == "SAVE" && ui.start_state_hint()->state == StartState::Save);
             ui.set_active_gamepad_kind(GamepadKind::DualSense);
-            CHECK(ui.start_state_info()->key == "F7 / Square");
+            CHECK(ui.start_state_hint()->text.starts_with("F7 / Square: "));
             cfg.gamepad_enabled = false;
             ui.set_settings(cfg);
-            CHECK(ui.start_state_info()->key == "F7");
+            CHECK(ui.start_state_hint()->text.starts_with("F7: "));
         }
         ui.nav_secondary();
         CHECK(flips == 0);
@@ -14516,11 +14515,11 @@ void test_row_key_bindings_menu_ui() {
         });
         ui.set_start_state_handler([&](const StartupToggle&) { ++pins; },
                                    [](std::string_view) { return StartState::Off; });
-        CHECK(ui.start_state_info().has_value());
+        CHECK(ui.start_state_hint().has_value());
         ui.nav_down();
-        CHECK(!ui.start_state_info()); // not a toggle
+        CHECK(!ui.start_state_hint()); // not a toggle
         ui.nav_select();
-        CHECK(ui.current_menu_id() == "settings" && !ui.start_state_info());
+        CHECK(ui.current_menu_id() == "settings" && !ui.start_state_hint());
         ui.nav_secondary();
         CHECK(pins == 0);
     }
@@ -14546,9 +14545,14 @@ void test_row_key_bindings_menu_ui() {
             t.kind = RowKind::Toggle;
             t.label = "Super Jump";
             p.rows.push_back(t);
+            t.label = "Noclip";
+            p.rows.push_back(t);
             return p;
         });
-        ui.set_start_state_handler([](const StartupToggle&) {}, [&](std::string_view) { return state; });
+        // Only the second row changes state, so the line of the selected first row stays the same.
+        ui.set_start_state_handler([](const StartupToggle&) {}, [&](std::string_view id) {
+            return id.ends_with("/noclip") ? state : StartState::Off;
+        });
         ui.set_open(true);
         const auto vertices = [&] {
             ImGui::NewFrame();
@@ -14564,9 +14568,14 @@ void test_row_key_bindings_menu_ui() {
         const int on = vertices();
         CHECK(on > off);
         state = StartState::Save;
-        CHECK(vertices() > off);
+        CHECK(vertices() == on);
         state = StartState::Off;
         CHECK(vertices() == off);
+        // Only a warning gets the "!".
+        ui.ask_confirm("Title", "Text", "Yes", [] {});
+        const int plain = vertices();
+        ui.ask_confirm("Title", "Text", "Yes", [] {}, true);
+        CHECK(plain > off && vertices() > plain);
         ImGui::DestroyContext(ctx);
     }
 
@@ -14630,11 +14639,26 @@ void test_row_key_bindings_menu_ui() {
             asked[0]();
             CHECK(trainer.start_state(noclip.row_id) == StartState::On);
             trainer.cycle_start_state(noclip);
+            CHECK(asked.size() == 2u && trainer.start_state(noclip.row_id) == StartState::On);
+            asked[1]();
             CHECK(trainer.start_state(noclip.row_id) == StartState::Save);
             trainer.cycle_start_state(noclip);
-            CHECK(asked.size() == 1u && trainer.start_state(noclip.row_id) == StartState::Off);
+            CHECK(asked.size() == 2u && trainer.start_state(noclip.row_id) == StartState::Off);
             trainer.set_start_state({"camera_freecam/free_cam_photo_mode", "Free Cam / Photo Mode"}, StartState::On);
-            CHECK(asked.size() == 2u && trainer.start_state("camera/freecam") == StartState::Off);
+            CHECK(asked.size() == 3u && trainer.start_state("camera/freecam") == StartState::Off);
+            // A toggle of a mod asks for every state but LEAVE.
+            const StartupToggle radar{"ext_mod/radar", "Radar"};
+            asked.clear();
+            for (const StartState next : {StartState::Off, StartState::On, StartState::Save}) {
+                const StartState before = trainer.start_state(radar.row_id);
+                trainer.cycle_start_state(radar);
+                CHECK(asked.size() == 1u && trainer.start_state(radar.row_id) == before);
+                asked[0]();
+                CHECK(trainer.start_state(radar.row_id) == next);
+                asked.clear();
+            }
+            trainer.cycle_start_state(radar);
+            CHECK(asked.empty() && trainer.start_state(radar.row_id) == StartState::Leave);
             CHECK(trainer.startup_toggles().size() == 1u);
             press(trainer, god.row_id, true);
             press(trainer, "self/no_ragdoll", true);
@@ -14655,9 +14679,21 @@ void test_row_key_bindings_menu_ui() {
             (void)trainer.load_settings();
             CHECK(is_on(trainer, "self/no_ragdoll") && !is_on(trainer, "self/never_drown"));
             CHECK(is_on(trainer, god.row_id));
+            // One toggle under two names has one state.
+            for (const auto& [other, shared] : {
+                     std::pair<std::string, std::string>{"camera/hide_game_hud", "misc/hide_hud"},
+                     {"world/hide_radar_minimap", "misc/hide_minimap"},
+                     {"camera/freeze_world_time", "world_time/freeze_time"},
+                     {"camera_freecam/freeze_world_pause_clock", "world_time/freeze_time"}}) {
+                CHECK(shared_start_row(other) == shared);
+                const bool before = is_on(trainer, shared);
+                press(trainer, other, !before);
+                CHECK(is_on(trainer, shared) == !before && is_on(trainer, other) == !before);
+                press(trainer, other, before);
+            }
             // SAVE of a toggle whose script is not loaded keeps its stored value.
             const StartupToggle gone{"ext_gone/radar", "Radar"};
-            trainer.set_start_state(gone, StartState::Save);
+            trainer.set_start_state(gone, StartState::Save, true);
             CHECK(!trainer.read_saved_toggle(gone.row_id) && trainer.startup_toggle(gone.row_id).has_value());
             trainer.set_start_state(gone, StartState::Leave);
             CHECK(!trainer.startup_toggle(gone.row_id).has_value());

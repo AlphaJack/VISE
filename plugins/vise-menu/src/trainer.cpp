@@ -9758,15 +9758,16 @@ void Trainer::set_start_state(const StartupToggle& row, StartState state, bool c
     if (!is_startup_row_allowed(row_id)) {
         return;
     }
-    if (!confirmed && needs_start_confirmation(row_id) && state != StartState::Off &&
-        start_state(row_id) == StartState::Off) {
+    if (!confirmed && needs_start_confirmation(row_id, state)) {
         ConfirmSink ask;
         {
             std::lock_guard<std::mutex> lk(sink_mutex_);
             ask = confirm_sink_;
         }
         if (ask) {
-            ask(row.label, "This takes over the controls or the camera as soon as the game has started.",
+            ask(row.label,
+                "This runs automatically at every game start. It can interfere with the game, your controls or "
+                "other mods, and cause unexpected behavior. Only continue if you know exactly what it does.",
                 "I know what I am doing",
                 [this, row, state] { set_start_state(row, state, true); });
         }

@@ -154,7 +154,7 @@ void handle_row_key_capture(PluginRuntime& rt) {
 }
 
 // Uses the current start state of the row: the player may have changed it while it waited.
-vise_menu::StartupApply apply_start_state(PluginRuntime& rt, const std::string& row_id) {
+vise_menu::StartupApply apply_start_state(PluginRuntime& rt, const std::string& row_id, bool may_send) {
     using vise_menu::StartupApply;
     const auto t = rt.trainer.startup_toggle(row_id);
     const bool extension = vise_menu::is_extension_row(row_id);
@@ -171,6 +171,9 @@ vise_menu::StartupApply apply_start_state(PluginRuntime& rt, const std::string& 
     if (live == t->wanted()) {
         return StartupApply::Done;
     }
+    if (!may_send) {
+        return StartupApply::Sent;
+    }
     if (rt.ui.set_toggle_row_by_id(row_id, t->wanted()).status != vise_menu::RowRunOutcome::Status::Ran) {
         return StartupApply::Missing;
     }
@@ -183,8 +186,8 @@ void apply_startup_toggles(PluginRuntime& rt, const vise_menu::HudState& hud) {
     const bool ready = hud.natives_ready && hud.script_tick_status == vise_menu::ScriptTickStatus::Live;
     const double now = std::chrono::duration<double>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    const auto missing = rt.startup_toggles.poll(ready, now, [&rt](const vise_menu::StartupToggle& queued) {
-        return apply_start_state(rt, queued.row_id);
+    const auto missing = rt.startup_toggles.poll(ready, now, [&rt](const vise_menu::StartupToggle& queued, bool may_send) {
+        return apply_start_state(rt, queued.row_id, may_send);
     });
     rt.saved_toggles.poll(ready, now, [&rt] { return rt.trainer.saved_toggle_rows(); },
                           [&rt](const std::string& row_id) {
@@ -311,7 +314,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         rt->trainer.set_confirm_sink([raw = rt.get()](std::string title, std::string text, std::string accept_label,
                                                       std::function<void()> on_confirm) {
             raw->ui.ask_confirm(std::move(title), std::move(text), std::move(accept_label),
-                                std::move(on_confirm)); // Overlay thread.
+                                std::move(on_confirm), true); // Overlay thread.
         });
 
         rt->ui.set_action_observer([raw = rt.get()] {

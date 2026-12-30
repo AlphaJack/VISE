@@ -633,8 +633,18 @@ inline constexpr std::string_view kSharedToggleRows[] = {
     if (slash == std::string_view::npos || is_extension_row(row_id)) {
         return row_id;
     }
-    if (row_id == "camera_freecam/free_cam_photo_mode") {
-        return "camera/freecam"; // The same toggle under another name.
+    // The same toggle under another name.
+    static constexpr std::pair<std::string_view, std::string_view> kOtherNames[] = {
+        {"camera_freecam/free_cam_photo_mode", "camera/freecam"},
+        {"camera/hide_game_hud", "misc/hide_hud"},
+        {"world/hide_radar_minimap", "misc/hide_minimap"},
+        {"camera/freeze_world_time", "world_time/freeze_time"},
+        {"camera_freecam/freeze_world_pause_clock", "world_time/freeze_time"},
+    };
+    for (const auto& [other, shared] : kOtherNames) {
+        if (row_id == other) {
+            return shared;
+        }
     }
     for (const std::string_view shared : kSharedToggleRows) {
         if (shared.substr(shared.find('/')) == row_id.substr(slash)) {
@@ -684,9 +694,13 @@ inline constexpr std::string_view kStartupBlockedRows[] = {
     "wardrobe_models/save_protection",
 };
 
-// Take over the controls or the camera: turning their start state on asks for confirmation.
-[[nodiscard]] inline bool needs_start_confirmation(std::string_view row_id) noexcept {
-    return row_id == "self/noclip" || row_id == "camera/freecam";
+// Noclip and Freecam take over the controls or the camera, so ON and SAVE ask for
+// confirmation. The menu cannot know what a toggle of a mod does: only LEAVE does not ask.
+[[nodiscard]] inline bool needs_start_confirmation(std::string_view row_id, StartState state) noexcept {
+    if (is_extension_row(row_id)) {
+        return state != StartState::Leave;
+    }
+    return (row_id == "self/noclip" || row_id == "camera/freecam") && state != StartState::Off;
 }
 
 // False for toggles that must not be replayed at launch: the rows above, settings the
@@ -764,6 +778,8 @@ public:
     }
 
     // Returns the rows given up on this call. `now_sec` is a monotonic clock.
+    // `apply(row, may_send)` only looks whether the row has its value when it may not send.
+    // A row whose commands all got lost stays pending, so its stored value is not replaced.
     template <class ApplyFn>
     std::vector<StartupToggle> poll(bool ready, double now_sec, ApplyFn apply) {
         if (done()) {
@@ -790,14 +806,16 @@ public:
                 left.push_back(std::move(p)); // a later poll
                 continue;
             }
-            switch (apply(p.row)) {
+            const bool may_send = p.sent < kMaxSends;
+            switch (apply(p.row, may_send)) {
                 case StartupApply::Done:
                     break;
                 case StartupApply::Sent:
-                    next_extension_ = now_sec + kStartupToggleExtensionGapSec;
-                    if (++p.sent < kMaxSends) {
-                        left.push_back(std::move(p));
+                    if (may_send) {
+                        next_extension_ = now_sec + kStartupToggleExtensionGapSec;
+                        ++p.sent;
                     }
+                    left.push_back(std::move(p));
                     break;
                 case StartupApply::Missing:
                 default:
