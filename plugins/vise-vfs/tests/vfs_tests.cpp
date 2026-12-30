@@ -5,6 +5,7 @@
 #include "readable_regions.hpp"
 #include "runtime_shutdown.hpp"
 #include "stream_index.hpp"
+#include "stream_like.hpp"
 #include "streaming_pools.hpp"
 #include "vfs_config.hpp"
 #include "vfs_device_wrapper.hpp"
@@ -1006,6 +1007,155 @@ void test_stock_texture_list_preserved() {
                   backend.registered_handles.back() == 12u &&
                   backend.preserved_texture_lists.empty(),
               "missing archive texture list is not fabricated");
+    }
+}
+
+// `<file>.like`: a new model takes its donor's texture list when it is registered.
+void test_like_donor_texture_list() {
+    using namespace vise_vfs;
+    const auto blista = parse_like("# the donor\r\n\n  Blista  # its name\n");
+    check(blista.error.empty() && blista.name == "blista" && blista.number == 0u, "a donor by name, any case");
+    const auto numbered = parse_like("\xEF\xBB\xBF" "0x24F99B4113561B3F\n");
+    check(numbered.error.empty() && numbered.name.empty() && numbered.number == 0x24F99B4113561B3Full,
+          "a donor by number");
+    check(!parse_like("").error.empty() && !parse_like("# only a comment\n").error.empty(), "no donor");
+    check(!parse_like("blista\nsultan\n").error.empty(), "two donors");
+    check(!parse_like("0x24f9").error.empty() && !parse_like("bad name").error.empty() &&
+              !parse_like("a/b").error.empty() && !parse_like(std::string(4097u, 'a')).error.empty(),
+          "a short number, spaces, slashes and a large file are refused");
+    check(like_joaat("blista") == like_joaat("BLISTA") && like_joaat("a") == 0xCA2E9442u, "joaat of the name");
+    check(like_target("F:/m/car.zft.LIKE") == "F:/m/car.zft" && like_target("F:/m/car.zft").empty(),
+          "a sidecar's stream file");
+
+    // A scan lists the sidecars apart from the stream files; only a model's is used.
+    const auto tmp = std::filesystem::temp_directory_path() / "vise_vfs_unit_like_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "addon", ec);
+    {
+        std::ofstream(tmp / "newcar.zft", std::ios::binary) << "RSC8_NEWCAR";
+        std::ofstream(tmp / "newcar.zft.like", std::ios::binary) << "blista\n";
+        std::ofstream(tmp / "newcar.ztd", std::ios::binary) << "RSC8_TEX";
+        std::ofstream(tmp / "newcar.ztd.like", std::ios::binary) << "blista\n";
+        std::ofstream(tmp / "gone.zft.like", std::ios::binary) << "blista\n";
+        std::ofstream(tmp / "addon" / "bad.zdr", std::ios::binary) << "RSC8_BAD";
+        std::ofstream(tmp / "addon" / "bad.zdr.like", std::ios::binary) << "two\nnames\n";
+    }
+    {
+        StreamIndex scanned;
+        const auto st = scanned.scan(tmp);
+        check(st.file_count == 3u && st.like_sidecars.size() == 4u, "sidecars are not stream files");
+        std::vector<std::string> messages;
+        const auto donors = load_like(st.like_sidecars, scanned.snapshot_entries(), messages);
+        check(donors.size() == 1u && donors[0].label == "blista" && donors[0].hash32 == like_joaat("blista") &&
+                  donors[0].hash64 == stem_hash64("blista") && messages.size() == 3u,
+              "one donor used; a texture, a missing file and a bad sidecar are left out");
+    }
+    std::filesystem::remove_all(tmp, ec);
+
+    // The router: registered, then the donor's list for the new slot.
+    struct Logged {
+        StreamEventKind kind;
+        std::string detail;
+    };
+    const auto collect = [](StreamEventKind kind, const char*, const char* detail, void* user) {
+        static_cast<std::vector<Logged>*>(user)->push_back(Logged{kind, detail != nullptr ? detail : ""});
+    };
+    constexpr auto path = "F:/mods/stream/newcar.zft";
+    constexpr uint32_t donor_handle = 0x00040099u;
+    int token = 0;
+    void* const collection = &token;
+    const auto setup = [&](StreamIndex& index, MockStreamBackend& backend, bool with_donor) {
+        check(index.add_entry(path, "newcar", "zft"), "index the new model");
+        const StreamAssetMeta meta{kFragmentType, 0x31u, 0x32ULL, true, 0x2Fu};
+        backend.raw_files[path] = {40u, meta};
+        backend.rpf_assets[40u] = meta;
+        backend.texture_lists[donor_handle] = collection;
+        if (with_donor) {
+            index.set_texture_donors(
+                {TextureDonor{path, like_joaat("blista"), stem_hash64("blista"), "blista"}});
+        }
+    };
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        std::vector<Logged> logged;
+        setup(index, backend, true);
+        backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, like_joaat("blista"))] = {true, 9u, 700u,
+                                                                                                  false};
+        backend.handles_by_slot[700u] = donor_handle;
+        StreamRouter router(&index, &backend, collect, &logged);
+        const auto sync = router.sync_pending();
+        check(sync.addons_registered == 1u && backend.preserved_texture_lists.size() == 1u &&
+                  backend.preserved_texture_lists[0].str_index == 5000u &&
+                  backend.preserved_texture_lists[0].stock_handle == donor_handle &&
+                  backend.preserved_texture_lists[0].collection == collection,
+              "a new model takes its donor's texture list");
+        check(std::any_of(logged.begin(), logged.end(),
+                          [](const Logged& l) {
+                              return l.kind == StreamEventKind::TextureList && l.detail.find("blista") != std::string::npos;
+                          }),
+              "one texture_list line names the donor");
+    }
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        setup(index, backend, false);
+        StreamRouter router(&index, &backend);
+        check(router.sync_pending().addons_registered == 1u && backend.preserved_texture_lists.empty(),
+              "without a donor nothing changes");
+    }
+    {
+        // The donor's archive mounts later: the list is taken at a later sync.
+        StreamIndex index;
+        MockStreamBackend backend;
+        setup(index, backend, true);
+        StreamRouter router(&index, &backend);
+        check(router.sync_pending().addons_registered == 1u && backend.preserved_texture_lists.empty() &&
+                  index.has_deferred_donors(),
+              "a donor not there yet is tried again");
+        backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, like_joaat("blista"))] = {true, 9u, 700u,
+                                                                                                  false};
+        backend.handles_by_slot[700u] = donor_handle;
+        (void)router.sync_pending();
+        check(backend.preserved_texture_lists.size() == 1u && backend.preserved_texture_lists[0].str_index == 5000u &&
+                  !index.has_deferred_donors(),
+              "and its list is taken once it is");
+    }
+    {
+        // A donor that never comes: one line after kDonorTries syncs.
+        StreamIndex index;
+        MockStreamBackend backend;
+        std::vector<Logged> logged;
+        setup(index, backend, true);
+        StreamRouter router(&index, &backend, collect, &logged);
+        for (uint32_t i = 0u; i < kDonorTries + 1u; ++i) {
+            (void)router.sync_pending();
+        }
+        const auto errors = std::count_if(logged.begin(), logged.end(), [](const Logged& l) {
+            return l.kind == StreamEventKind::SyncError && l.detail.find("not taken") != std::string::npos;
+        });
+        check(errors == 1 && !index.has_deferred_donors() && backend.preserved_texture_lists.empty(),
+              "a donor that never comes is given up with one line");
+    }
+    {
+        // A donor replaced by a loose file has no archive handle: no list, one line.
+        StreamIndex index;
+        MockStreamBackend backend;
+        std::vector<Logged> logged;
+        setup(index, backend, true);
+        backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, like_joaat("blista"))] = {true, 9u, 700u,
+                                                                                                  false};
+        backend.handles_by_slot[700u] = 12u;
+        StreamRouter router(&index, &backend, collect, &logged);
+        (void)router.sync_pending();
+        check(backend.preserved_texture_lists.empty() && !index.has_deferred_donors() &&
+                  std::any_of(logged.begin(), logged.end(),
+                              [](const Logged& l) {
+                                  return l.kind == StreamEventKind::SyncError &&
+                                         l.detail.find("not an archive entry") != std::string::npos;
+                              }),
+              "a donor that is not an archive entry is refused");
     }
 }
 
@@ -4962,6 +5112,7 @@ int main() {
     test_unreadable_resource_bind();
     test_raw_meta_bind();
     test_stock_texture_list_preserved();
+    test_like_donor_texture_list();
     test_stream_router_scenarios();
     test_numbered_stream_overrides();
     test_missing_entry_number();

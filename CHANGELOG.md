@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **The texture list of a new model (`plugins/vise-vfs/`):** a `<file>.like` sidecar next to a new `addon/` `.zft`, `.zdr` or `.zdd` names a stock model of the same type (by name or 64-bit key). When `vise-vfs` registers the new model, it takes the donor's external texture list (archive TOC column `0x97C27D974803FFEC`), as a replacement keeps the stock entry's, so the textures it shares with the game load with it. A donor not registered yet is tried again at later syncs. Without a sidecar nothing changes.
+
 ## [1.2.2] - 2026-12-30
 
 [Full release notes](docs/releases/v1.2.2.md)
