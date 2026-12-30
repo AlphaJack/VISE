@@ -1380,10 +1380,15 @@ bool parse_indexed_menu_suffix(std::string_view menu_id,
 
 Trainer::Trainer() : runtime_ext_(std::make_unique<TrainerRuntimeExt>()) {
     runtime_ext_->bg_io->bind_io_mutex(&io_mutex_);
+    hover_preview_.set_capture_worker(&preset_capture_worker_);
+    studio_capture_.set_capture_worker(&preset_capture_worker_);
+    studio_capture_.set_overlay_bridge(&global_studio_overlay_bridge());
+    studio_capture_.set_toast_callback([this](std::string msg) { notify(std::move(msg)); });
     probe_menu_toggle_kerosene_asi();
 }
 
 Trainer::~Trainer() {
+    preset_capture_worker_.shutdown();
     if (runtime_ext_ && runtime_ext_->bg_io) {
         runtime_ext_->bg_io->stop_and_flush();
     }
@@ -1793,12 +1798,29 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     HoverPreviewSelection hover_selection{};
-    if (menu_open_.load(std::memory_order_acquire) && !is_menu_search_active()) {
+    std::string open_page_for_preview;
+    bool auto_capture_allowed = false;
+    bool user_hide_hud_for_studio = false;
+    {
         std::lock_guard<std::mutex> lk(state_mutex_);
-        if (settings_.live_hover_previews) {
+        user_hide_hud_for_studio = misc_.hide_hud;
+        if (menu_open_.load(std::memory_order_acquire) && !is_menu_search_active() &&
+            settings_.live_hover_previews) {
             hover_selection = hover_preview_selection_;
+            open_page_for_preview = open_menu_page_;
+            auto_capture_allowed = settings_.picture_previews;
         }
     }
+    const bool studio_active_pre = studio_capture_.active();
+    if (studio_active_pre) {
+        hover_selection = {};
+        open_page_for_preview.clear();
+        auto_capture_allowed = false;
+    }
+    // Disable alley auto-snap by default: preset 2D previews come from the clean
+    // high-altitude Studio Photo-Booth (zero wall/alley artifacts).
+    hover_preview_.set_auto_capture_enabled(false);
+    hover_preview_.set_prewarm_vehicle_page(inv_, open_page_for_preview);
     hover_preview_.select(inv_, hover_selection);
 
     for (auto& fn : pending) {
@@ -1818,8 +1840,10 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     const auto ped = get_player_ped();
+    const bool studio_active_now = studio_capture_.active();
     const auto hover_kind = hover_selection.target.kind;
     const bool preview_blocked =
+        studio_active_now ||
         (hover_kind == HoverPreviewKind::Vehicle &&
          (pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active)) ||
         (hover_kind == HoverPreviewKind::Weapon &&
@@ -1828,6 +1852,7 @@ void Trainer::on_script_tick(double dt_seconds) {
          (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle || pending_live_dress_cleanup_.active ||
           pending_outfit_strip_.phase != OutfitStripPhase::Idle));
     hover_preview_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, preview_blocked);
+    studio_capture_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, user_hide_hud_for_studio);
     advance_outfit_strip(ped, dt);
     {
         const auto hp = hover_preview_.debug_state();
@@ -7302,6 +7327,7 @@ bool Trainer::has_pinned_async_tasks() const noexcept {
            scarlett::async_entity_task_pinned(pending_bg_spawn_.spawn_task) ||
            scarlett::async_entity_task_pinned(pending_wardrobe_op_.give_task) ||
            hover_preview_.has_pinned_task() ||
+           studio_capture_.has_pinned_task() ||
            std::any_of(chaos_gives_.begin(), chaos_gives_.end(),
                        [](const scarlett::AsyncEntityTask& task) {
                            return scarlett::async_entity_task_pinned(task);
@@ -10462,7 +10488,9 @@ void Trainer::shutdown_restore() {
     resume_game();
     unsubscribe_custom_anim_events();
     park_live_async_tasks();
+    studio_capture_.shutdown(inv_);
     hover_preview_.shutdown(inv_);
+    preset_capture_worker_.shutdown();
     if (inv_.ready()) {
         if (animal_task_held_) {
             const vise::NativeHandle animal_ped = get_player_ped();
@@ -15455,7 +15483,7 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
         std::lock_guard<std::mutex> lk(state_mutex_);
         fav_snapshot = favorites_;
     }
-    page.rows.reserve(model->count + 1);
+    page.rows.reserve(model->count + 2);
     auto stock_row = make_vehicle_spawn_row(model->model, model->display,
                                             fav_snapshot.is_favorite(model->model), 0u);
     stock_row.id = make_row_id(id, "stock");
@@ -15465,6 +15493,28 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
         page.legacy_row_aliases.emplace_back(legacy_stock_id, stock_row.id);
     }
     page.rows.push_back(std::move(stock_row));
+    std::vector<uint32_t> model_presets;
+    model_presets.reserve(model->count);
+    for (size_t i = model->first; i < model->first + model->count; ++i) {
+        model_presets.push_back(factory::versions[i].preset);
+    }
+    const std::size_t studio_done =
+        art::global_preset_preview_store().count_studio(model_presets);
+    const bool force_reshoot = (studio_done >= model->count);
+    const std::string model_name_copy(model->model);
+    auto studio_row = make_action(
+        force_reshoot ? "Re-capture Studio 2D Previews" : "Studio Capture 2D Previews",
+        "Shoots clean high-altitude studio 2D thumbnails for this vehicle with loading convergence checks (Esc/B to cancel).",
+        [this, model_name_copy, force_reshoot]() {
+            enqueue([this, model_name_copy, force_reshoot]() {
+                if (!studio_capture_.start_for_model(model_name_copy, force_reshoot)) {
+                    notify("Studio capture is already running");
+                }
+            });
+        },
+        std::to_string(studio_done) + "/" + std::to_string(model->count));
+    studio_row.id = make_row_id(id, "studio_capture");
+    page.rows.push_back(std::move(studio_row));
     for (size_t i = model->first; i < model->first + model->count; ++i) {
         const auto& version = factory::versions[i];
         const auto code = format_hash32(version.preset);
@@ -15472,8 +15522,14 @@ MenuPage Trainer::build_vehicle_versions_page(const std::string& id) {
         auto row = make_vehicle_spawn_row(model->model, version.display,
                                           fav_snapshot.is_favorite(preset_key), version.preset);
         row.id = make_row_id(id, code);
-        row.description = std::string(model->model) + ":" + code +
-                          " | Spawn this factory preset. The picture shows the base model.";
+        const auto pic_tier = art::global_preset_preview_store().tier(version.preset);
+        const char* preview_suffix =
+            pic_tier == art::PresetCaptureTier::Studio
+                ? " | Spawn this factory preset (studio 2D preview)."
+                : (pic_tier == art::PresetCaptureTier::AutoSnap
+                       ? " | Spawn this factory preset (auto-snap 2D preview)."
+                       : " | Spawn this factory preset. The picture shows the base model.");
+        row.description = std::string(model->model) + ":" + code + preview_suffix;
         page.rows.push_back(std::move(row));
     }
     return page;
@@ -15485,9 +15541,29 @@ MenuPage Trainer::build_vehicle_standout_variants_page() {
     page.searchable = true;
     page.show_preview_status = true;
     page.subtitle = "STANDOUT & NAMED VARIANTS (" + std::to_string(kVehicleVariants.size()) + ")";
-    page.rows.reserve(kVehicleVariants.size() + 1u);
+    page.rows.reserve(kVehicleVariants.size() + 2u);
     page.rows.push_back(make_search_trigger("Filter Standout Variants (/ or Ctrl+F)",
                                             "Search wrapped, police, military, taxi, and named preset variants."));
+    std::vector<uint32_t> standout_presets;
+    standout_presets.reserve(kVehicleVariants.size());
+    for (const auto& variant : kVehicleVariants) {
+        standout_presets.push_back(variant.preset_hash);
+    }
+    const std::size_t standouts_done =
+        art::global_preset_preview_store().count_studio(standout_presets);
+    auto studio_standouts_row = make_action(
+        "Studio Capture All Standouts (2D)",
+        "Captures clean 3/4 2D thumbnails for all named standout presets behind a freeze-frame curtain (resumes from saved files; Esc/B to cancel).",
+        [this]() {
+            enqueue([this]() {
+                if (!studio_capture_.start_for_standouts(false)) {
+                    notify("Studio capture is already running");
+                }
+            });
+        },
+        std::to_string(standouts_done) + "/" + std::to_string(kVehicleVariants.size()));
+    studio_standouts_row.id = make_row_id("veh_standout_variants", "studio_capture_standouts");
+    page.rows.push_back(std::move(studio_standouts_row));
     VehicleFavoritesStore fav_snapshot;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -15945,6 +16021,42 @@ MenuPage Trainer::build_vehicle_spawner_page() {
         "Custom Vehicle Presets (" + std::to_string(preset_count) + ")",
         "Save and spawn custom vehicle setups (god mode, tyres, nitrous, top speed, lights).",
         "veh_presets"));
+
+    {
+        const std::size_t total_presets = std::size(factory::versions);
+        std::vector<uint32_t> all_presets;
+        all_presets.reserve(total_presets);
+        for (const auto& v : factory::versions) {
+            all_presets.push_back(v.preset);
+        }
+        const std::size_t studio_done =
+            art::global_preset_preview_store().count_studio(all_presets);
+        const std::size_t remaining = (total_presets > studio_done) ? (total_presets - studio_done) : 0u;
+        const bool force_reshoot = (remaining == 0u);
+        const std::size_t est_min = std::max<std::size_t>(1u, (remaining * 35u + 5999u) / 6000u);
+        std::string desc;
+        if (force_reshoot) {
+            desc = "All " + std::to_string(total_presets) +
+                   " vehicle presets are already studio-captured. Press Enter to re-capture all from scratch (blocks input behind a freeze-frame curtain; Esc/B to cancel).";
+        } else {
+            desc = "Remaining: " + std::to_string(remaining) + " presets (~" + std::to_string(est_min) +
+                   " min; " + std::to_string(studio_done) +
+                   " already saved will be skipped). Captures in high-altitude studio with loading verification; blocks input behind a freeze-frame curtain; press Esc/B anytime to stop and resume later.";
+        }
+        auto capture_all_row = make_action(
+            force_reshoot ? "Re-capture All Vehicle Presets (2D)" : "Studio Capture All Vehicle Presets (2D)",
+            std::move(desc),
+            [this, force_reshoot]() {
+                enqueue([this, force_reshoot]() {
+                    if (!studio_capture_.start_for_all(force_reshoot)) {
+                        notify("Studio capture is already running");
+                    }
+                });
+            },
+            std::to_string(studio_done) + "/" + std::to_string(total_presets));
+        capture_all_row.id = make_row_id("veh_spawner", "studio_capture_all");
+        p.rows.push_back(std::move(capture_all_row));
+    }
 
     p.rows.push_back(make_section("VEHICLE CLASSES (" + std::to_string(spawn_count) + ")"));
     for (const auto& cat : kVehicleCategories) {
@@ -20746,6 +20858,39 @@ MenuPage Trainer::build_settings_page() {
             s.picture_previews = enabled;
             set_menu_settings(s);
             maybe_auto_save_profile();
+        }));
+
+    p.rows.push_back(make_action("Studio Capture All Standouts (2D)",
+        "Captures clean 3/4 2D thumbnails for all named standout presets behind a freeze-frame curtain (resumes from saved files; Esc/B to cancel).",
+        [this]() {
+            enqueue([this]() {
+                if (!studio_capture_.start_for_standouts(false)) {
+                    notify("Studio capture is already running");
+                }
+            });
+        }));
+
+    p.rows.push_back(make_action("Studio Capture All Vehicle Presets (2D)",
+        "Batch captures clean 3/4 2D thumbnails for every vehicle preset behind a freeze-frame curtain (resumes from saved files; Esc/B to cancel).",
+        [this]() {
+            enqueue([this]() {
+                if (!studio_capture_.start_for_all(false)) {
+                    notify("Studio capture is already running");
+                }
+            });
+        }));
+
+    p.rows.push_back(make_action("Clear Cached Preset 2D Previews",
+        "Deletes locally captured auto-snap and studio 2D preset thumbnails from plugins/vise-menu-previews.",
+        [this]() {
+            enqueue([this]() {
+                if (studio_capture_.active()) {
+                    notify("Stop studio capture before clearing cached previews");
+                    return;
+                }
+                const std::size_t removed = art::global_preset_preview_store().clear_all();
+                notify("Cleared " + std::to_string(removed) + " cached preset 2D previews");
+            });
         }));
 
     p.rows.push_back(make_float_slider("Menu Width", "Normalized menu width (0.18 to 0.30 of screen width).",

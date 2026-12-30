@@ -12,6 +12,7 @@
 #include <vise/overlay_boot_gate.hpp>
 
 #include "overlay_boot_wait.hpp"
+#include "studio_overlay_render.hpp"
 
 #include <imgui.h>
 
@@ -933,6 +934,14 @@ void OverlayDx12::stop() {
         overlay_.reset();
         picture_canvas_ = 0;
         picture_shown_ = 0;
+        picture_shown_preset_ = 0;
+        picture_shown_rev_ = 0;
+        studio_curtain_canvas_ = 0;
+        studio_curtain_rev_ = 0;
+        studio_curtain_w_ = 0;
+        studio_curtain_h_ = 0;
+        studio_thumb_canvas_ = 0;
+        studio_thumb_rev_ = 0;
         pictures_.reset();
     }
     if (HostKeyIatGuard* guard = g_host_keys.exchange(nullptr, std::memory_order_acq_rel)) {
@@ -1031,26 +1040,33 @@ void OverlayDx12::render() {
     if (kbd.toggle)           ui_->toggle_open();
     if (kbd.begin_filter)     ui_->begin_filter();
     if (kbd.clear_filter)     ui_->clear_filter();
-    if (kbd.up)               ui_->nav_up();
-    if (kbd.down)             ui_->nav_down();
-    if (kbd.left)             ui_->nav_left();
-    if (kbd.right)            ui_->nav_right();
-    if (kbd.page_up)          ui_->nav_page_up();
-    if (kbd.page_down)        ui_->nav_page_down();
-    if (kbd.home)             ui_->nav_home();
-    if (kbd.end)              ui_->nav_end();
-    if (kbd.select)           ui_->nav_select();
-    if (kbd.back)             ui_->nav_back();
-    if (kbd.secondary)        ui_->nav_secondary();
-    if (kbd.filter_backspace) ui_->filter_backspace();
-    if (kbd.filter_paste) {
-        const std::string pasted = read_clipboard_utf8();
-        if (!pasted.empty()) {
-            ui_->filter_push_utf8(pasted);
+    const bool studio_curtain_nav_block = global_studio_overlay_bridge().curtain_visible();
+    if (studio_curtain_nav_block) {
+        if (kbd.back) {
+            global_studio_overlay_bridge().request_cancel();
         }
-    }
-    for (int i = 0; i < kbd.filter_char_count; ++i) {
-        ui_->filter_push_char(kbd.filter_chars[i]);
+    } else {
+        if (kbd.up)               ui_->nav_up();
+        if (kbd.down)             ui_->nav_down();
+        if (kbd.left)             ui_->nav_left();
+        if (kbd.right)            ui_->nav_right();
+        if (kbd.page_up)          ui_->nav_page_up();
+        if (kbd.page_down)        ui_->nav_page_down();
+        if (kbd.home)             ui_->nav_home();
+        if (kbd.end)              ui_->nav_end();
+        if (kbd.select)           ui_->nav_select();
+        if (kbd.back)             ui_->nav_back();
+        if (kbd.secondary)        ui_->nav_secondary();
+        if (kbd.filter_backspace) ui_->filter_backspace();
+        if (kbd.filter_paste) {
+            const std::string pasted = read_clipboard_utf8();
+            if (!pasted.empty()) {
+                ui_->filter_push_utf8(pasted);
+            }
+        }
+        for (int i = 0; i < kbd.filter_char_count; ++i) {
+            ui_->filter_push_char(kbd.filter_chars[i]);
+        }
     }
 
     // Gamepad: merges dynamic SDL3 (PlayStation DualSense/DualShock/Switch) with XInput (Xbox).
@@ -1066,11 +1082,15 @@ void OverlayDx12::render() {
 
     if (fg && cfg.gamepad_enabled && pad_connected) {
         const GamepadNavActions actions = pad_nav.poll_snapshot(
-            pad_snap, ui_->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
+            pad_snap, ui_->is_open() || studio_curtain_nav_block, cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
         if (actions.any()) {
             g_last_input_was_gamepad = true;
         }
-        if (actions.toggle) {
+        if (studio_curtain_nav_block) {
+            if (actions.back) {
+                global_studio_overlay_bridge().request_cancel();
+            }
+        } else if (actions.toggle) {
             ui_->toggle_open();
         } else if (ui_->is_open()) {
             if (actions.up)        ui_->nav_up();
@@ -1130,7 +1150,8 @@ void OverlayDx12::render() {
     const float screen_w = static_cast<float>(client.width);
     const float screen_h = static_cast<float>(client.height);
 
-    if (!ui_->has_visible_content(hud)) {
+    const StudioOverlaySnapshot studio_snap = global_studio_overlay_bridge().snapshot();
+    if (!studio_snap.curtain_visible && !ui_->has_visible_content(hud)) {
         return;
     }
 
@@ -1140,7 +1161,7 @@ void OverlayDx12::render() {
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     FallbackGlyphProvider fb_provider{};
-    if (dl && (ui_->is_open() || global_menu_i18n().active_language_needs_cjk())) {
+    if (dl && (ui_->is_open() || studio_snap.curtain_visible || global_menu_i18n().active_language_needs_cjk())) {
         if (!cjk_atlas_) {
             cjk_atlas_ = std::make_unique<CjkGlyphAtlas>();
             // Pre-warm built-in and community locale names (CJK, Latin-Extended, Cyrillic)
@@ -1181,21 +1202,91 @@ void OverlayDx12::render() {
     }
     ui_->set_fallback_glyph_provider(fb_provider);
 
-    ui_->render(dl, screen_w, screen_h, title, body, bold, hud, dt,
-        [this](art::Picture pic, float x, float y, float w, float h) {
-            if (!pictures_) pictures_ = std::make_unique<art::PreviewCache>();
-            if (!picture_canvas_ || picture_shown_ != pic.key) {
-                const auto frame = pictures_->get(pic);
-                if (!frame) return false;
-                if (!picture_canvas_)
-                    picture_canvas_ = overlay_->create_canvas(art::Frame::width, art::Frame::height);
-                if (!picture_canvas_ || !overlay_->update_canvas(picture_canvas_,
-                        reinterpret_cast<const uint8_t*>(frame->rgba.data()), frame->rgba.size() * 4,
-                        art::Frame::width * 4)) return false;
-                picture_shown_ = pic.key;
-            }
-            return overlay_->draw_canvas(picture_canvas_, x, y, w, h, 1.f, 1.f, 1.f, 1.f);
-        });
+    if (studio_snap.curtain_visible) {
+        render_studio_capture_curtain(
+            dl,
+            screen_w,
+            screen_h,
+            body,
+            bold,
+            studio_snap,
+            [this](std::uint32_t rev, std::uint32_t w, std::uint32_t h, const std::uint32_t* rgba,
+                   float x, float y, float dw, float dh) -> bool {
+                if (!rgba || w == 0u || h == 0u) return false;
+                if (!studio_curtain_canvas_ || studio_curtain_w_ != w || studio_curtain_h_ != h) {
+                    if (studio_curtain_canvas_) {
+                        overlay_->destroy_canvas(studio_curtain_canvas_);
+                        studio_curtain_canvas_ = 0u;
+                    }
+                    studio_curtain_canvas_ = overlay_->create_canvas(w, h);
+                    studio_curtain_w_ = w;
+                    studio_curtain_h_ = h;
+                    studio_curtain_rev_ = 0u;
+                }
+                if (!studio_curtain_canvas_) return false;
+                if (studio_curtain_rev_ != rev) {
+                    if (!overlay_->update_canvas(studio_curtain_canvas_,
+                                                 reinterpret_cast<const uint8_t*>(rgba),
+                                                 static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u,
+                                                 w * 4u)) {
+                        return false;
+                    }
+                    studio_curtain_rev_ = rev;
+                }
+                return overlay_->draw_canvas(studio_curtain_canvas_, x, y, dw, dh, 1.f, 1.f, 1.f, 1.f);
+            },
+            [this](std::uint32_t rev, std::uint32_t w, std::uint32_t h, const std::uint32_t* rgba,
+                   float x, float y, float dw, float dh) -> bool {
+                if (!rgba || w == 0u || h == 0u) return false;
+                if (!studio_thumb_canvas_) {
+                    studio_thumb_canvas_ = overlay_->create_canvas(w, h);
+                    studio_thumb_rev_ = 0u;
+                }
+                if (!studio_thumb_canvas_) return false;
+                if (studio_thumb_rev_ != rev) {
+                    if (!overlay_->update_canvas(studio_thumb_canvas_,
+                                                 reinterpret_cast<const uint8_t*>(rgba),
+                                                 static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u,
+                                                 w * 4u)) {
+                        return false;
+                    }
+                    studio_thumb_rev_ = rev;
+                }
+                return overlay_->draw_canvas(studio_thumb_canvas_, x, y, dw, dh, 1.f, 1.f, 1.f, 1.f);
+            },
+            (fb_provider.lookup_glyph && fb_provider.texture_id != 0u) ? &fb_provider : nullptr);
+    } else {
+        if (studio_curtain_canvas_) {
+            overlay_->destroy_canvas(studio_curtain_canvas_);
+            studio_curtain_canvas_ = 0u;
+            studio_curtain_rev_ = 0u;
+            studio_curtain_w_ = 0u;
+            studio_curtain_h_ = 0u;
+        }
+        if (studio_thumb_canvas_) {
+            overlay_->destroy_canvas(studio_thumb_canvas_);
+            studio_thumb_canvas_ = 0u;
+            studio_thumb_rev_ = 0u;
+        }
+        ui_->render(dl, screen_w, screen_h, title, body, bold, hud, dt,
+            [this](art::Picture pic, float x, float y, float w, float h) {
+                if (!pictures_) pictures_ = std::make_unique<art::PreviewCache>();
+                if (!picture_canvas_ || picture_shown_ != pic.key ||
+                    picture_shown_preset_ != pic.preset || picture_shown_rev_ != pic.revision) {
+                    const auto frame = pictures_->get(pic);
+                    if (!frame) return false;
+                    if (!picture_canvas_)
+                        picture_canvas_ = overlay_->create_canvas(art::Frame::width, art::Frame::height);
+                    if (!picture_canvas_ || !overlay_->update_canvas(picture_canvas_,
+                            reinterpret_cast<const uint8_t*>(frame->rgba.data()), frame->rgba.size() * 4,
+                            art::Frame::width * 4)) return false;
+                    picture_shown_ = pic.key;
+                    picture_shown_preset_ = pic.preset;
+                    picture_shown_rev_ = pic.revision;
+                }
+                return overlay_->draw_canvas(picture_canvas_, x, y, w, h, 1.f, 1.f, 1.f, 1.f);
+            });
+    }
 
     // Flush any newly rasterized glyphs on this very same frame before DX12 DrawData renders.
     if (cjk_canvas_id_ != 0u && cjk_atlas_ && cjk_atlas_->dirty) {

@@ -733,6 +733,7 @@ inline constexpr uint64_t DOES_PARTICLE_FX_LOOPED_EXIST            = 0x9E1770D56
 inline constexpr uint64_t STOP_PARTICLE_FX_LOOPED                  = 0xF774ECC4DD68F0C5ULL; // (i32 handle, b) -> void (2 -> 0)
 inline constexpr uint64_t REMOVE_PARTICLE_FX                       = 0x863676D6BA6A670AULL; // (i32 handle, b) -> void (2 -> 0)
 inline constexpr uint64_t DRAW_LIGHT_WITH_RANGE                    = 0xF206D80B2D261FB3ULL; // (Vec3, i32 r, i32 g, i32 b, f32 range, f32 intensity) -> void (7 -> 0)
+inline constexpr uint64_t GET_SCREEN_COORD_FROM_WORLD_COORD        = 0x3374F13934AF2850ULL; // (Vec3, u64* outX, u64* outY) -> b (4 -> 1, normalized [0..1])
 
 // Binary-verified 1.0.2.1 Script Engine & Mission Launch / Thread Management
 inline constexpr uint64_t SET_MISSION_FLAG                                = 0x37A6A63FE57FA549ULL; // (b) -> void (1 -> 0, RVA 0x03E90DF0)

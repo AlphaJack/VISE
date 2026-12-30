@@ -31,6 +31,9 @@
 #include "tick_poll_guards.hpp"
 #include "hid_gamepad.hpp"
 #include "training_levels.hpp"
+#include "hover_preview.hpp"
+#include "preset_capture_worker.hpp"
+#include "studio_capture.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "vehicle_tracker_logic.hpp"
@@ -2004,6 +2007,8 @@ private:
     AsyncNpcSpawn pending_npc_spawn_{};
     AsyncWardrobeOp pending_wardrobe_op_{};
     HoverPreview hover_preview_;
+    PresetCaptureWorker preset_capture_worker_;
+    StudioPresetCapture studio_capture_;
     std::vector<DeferredOutfitCollection> deferred_outfit_collections_{};
     HoverPreviewSelection hover_preview_selection_{}; // Protected by state_mutex_.
     PendingOutfitStrip pending_outfit_strip_{};
