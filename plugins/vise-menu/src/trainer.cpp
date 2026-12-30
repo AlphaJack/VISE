@@ -35,6 +35,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <string_view>
@@ -11407,6 +11408,108 @@ void sync_input_lock_ini(bool& enabled, bool save) {
         (void)vise::core::ini_bool_value(ascii, enabled);
     }
 }
+
+using CoreGetLanguageFn = int(VISE_CALL*)(char* out_code, uint32_t cap);
+using CoreSetLanguageFn = int(VISE_CALL*)(const char* code);
+
+[[nodiscard]] std::string query_vise_core_language() noexcept {
+#ifdef _WIN32
+    HMODULE core = ::GetModuleHandleW(L"vise_core.dll");
+    if (!core) {
+        return {};
+    }
+    FARPROC proc = ::GetProcAddress(core, "vise_core_get_language_v1");
+    if (!proc) {
+        return {};
+    }
+    CoreGetLanguageFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(proc));
+    std::memcpy(&fn, &proc, sizeof(fn));
+    char buf[32]{};
+    const int n = fn(buf, static_cast<uint32_t>(sizeof(buf)));
+    if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+        try {
+            return std::string(buf, static_cast<std::size_t>(n));
+        } catch (...) {
+            return {};
+        }
+    }
+#endif
+    return {};
+}
+
+bool push_vise_core_language(std::string_view code) noexcept {
+#ifdef _WIN32
+    if (code.empty() || code.size() >= 32u) {
+        return false;
+    }
+    HMODULE core = ::GetModuleHandleW(L"vise_core.dll");
+    if (!core) {
+        return false;
+    }
+    FARPROC proc = ::GetProcAddress(core, "vise_core_set_language_v1");
+    if (!proc) {
+        return false;
+    }
+    CoreSetLanguageFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(proc));
+    std::memcpy(&fn, &proc, sizeof(fn));
+    char buf[32]{};
+    std::memcpy(buf, code.data(), code.size());
+    buf[code.size()] = '\0';
+    return fn(buf) != 0;
+#else
+    (void)code;
+    return false;
+#endif
+}
+
+[[nodiscard]] bool settings_file_has_explicit_language(const std::filesystem::path& path) noexcept {
+    try {
+        if (path.empty()) {
+            return false;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) || ec) {
+            return false;
+        }
+        const auto sz = std::filesystem::file_size(path, ec);
+        if (ec || sz == 0u || sz > kMaxSettingsFileBytes) {
+            return false;
+        }
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            return false;
+        }
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        std::string content = ss.str();
+        std::string_view raw = content;
+        std::string repaired;
+        if (menu_settings_detail::repair_truncated_json_object(raw, repaired)) {
+            raw = repaired;
+        }
+        std::string_view ui_obj;
+        const std::string_view scope =
+            menu_settings_detail::find_json_object(raw, "ui", ui_obj) ? ui_obj : raw;
+        std::string lang_val;
+        if (!menu_settings_detail::find_json_string(scope, "language", lang_val)) {
+            return false;
+        }
+        std::string clean;
+        clean.reserve(lang_val.size());
+        for (char c : lang_val) {
+            const auto uc = static_cast<unsigned char>(c);
+            if (!std::isspace(uc)) {
+                clean.push_back(static_cast<char>(std::tolower(uc)));
+            }
+        }
+        return !clean.empty() && clean != "auto";
+    } catch (...) {
+        return false;
+    }
+}
+
 } // namespace
 
 MenuSettings Trainer::load_settings() {
@@ -11421,6 +11524,32 @@ MenuSettings Trainer::load_settings() {
     MenuSettings clean_ui = sanitize_menu_settings(profile.ui);
     sync_input_lock_ini(clean_ui.lock_game_input, false);
     const TrainerPreferences clean_prefs = sanitize_trainer_prefs(profile.prefs);
+
+    auto& i18n = global_menu_i18n();
+    for (const auto& warning : i18n.take_load_warnings()) {
+        log(VISE_LOG_WARN, warning);
+    }
+
+    const bool has_explicit_lang = loaded_ok && settings_file_has_explicit_language(loader.path());
+    if (!has_explicit_lang) {
+        const std::string core_lang = query_vise_core_language();
+        if (!core_lang.empty()) {
+            const std::string candidate = sanitize_language_code(core_lang);
+            if (!candidate.empty() && candidate != "auto" && i18n.set_language(candidate)) {
+                clean_ui.language = i18n.language();
+            } else {
+                (void)i18n.set_language(kDefaultLanguageCode);
+                clean_ui.language = i18n.language();
+            }
+        } else {
+            const std::string fallback =
+                (clean_ui.language == "auto") ? std::string(kDefaultLanguageCode) : clean_ui.language;
+            (void)i18n.set_language(fallback);
+            clean_ui.language = i18n.language();
+        }
+    } else {
+        (void)i18n.set_language(clean_ui.language);
+    }
 
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
@@ -11520,12 +11649,6 @@ MenuSettings Trainer::load_settings() {
         log(VISE_LOG_INFO, "vise-menu: loaded profile settings & " +
             std::to_string(profile.bookmarks.size()) + " bookmark(s)");
     }
-
-    auto& i18n = global_menu_i18n();
-    for (const auto& warning : i18n.take_load_warnings()) {
-        log(VISE_LOG_WARN, warning);
-    }
-    (void)i18n.set_language(clean_ui.language);
 
     std::function<void(const MenuSettings&)> sink;
     {
@@ -11783,6 +11906,71 @@ void Trainer::set_menu_settings(const MenuSettings& settings) {
 MenuSettings Trainer::menu_settings() const {
     std::lock_guard<std::mutex> lk(state_mutex_);
     return settings_;
+}
+
+bool Trainer::apply_external_language(std::string_view code) {
+    while (!code.empty() && std::isspace(static_cast<unsigned char>(code.front()))) {
+        code.remove_prefix(1u);
+    }
+    while (!code.empty() && std::isspace(static_cast<unsigned char>(code.back()))) {
+        code.remove_suffix(1u);
+    }
+    if (code.empty() || code.size() > 32u) {
+        return false;
+    }
+    std::string lower;
+    lower.reserve(code.size());
+    for (char c : code) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (!std::isalnum(uc) && c != '-' && c != '_') {
+            return false;
+        }
+        lower.push_back(static_cast<char>(std::tolower(uc)));
+    }
+    if (lower == "auto") {
+        return false;
+    }
+
+    const std::string clean = sanitize_language_code(code);
+    auto& i18n = global_menu_i18n();
+    bool supported = (clean == "en" || clean == "zh-CN");
+    if (!supported) {
+        for (const auto& loc : i18n.available_locales()) {
+            if (loc.code == clean) {
+                supported = true;
+                break;
+            }
+        }
+    }
+    if (!supported) {
+        return false;
+    }
+
+    const bool i18n_changed = (i18n.language() != clean);
+    (void)i18n.set_language(clean);
+
+    MenuSettings updated{};
+    bool settings_changed = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (settings_.language != clean) {
+            settings_.language = clean;
+            settings_changed = true;
+        }
+        updated = settings_;
+    }
+
+    if (settings_changed || i18n_changed) {
+        std::function<void(const MenuSettings&)> sink;
+        {
+            std::lock_guard<std::mutex> lk(sink_mutex_);
+            sink = settings_sink_;
+        }
+        if (sink) {
+            sink(updated);
+        }
+    }
+    return true;
 }
 
 bool Trainer::update_reminder_enabled() const {
@@ -20678,6 +20866,7 @@ MenuPage Trainer::build_settings_page() {
                 auto s = menu_settings();
                 s.language = lang_codes[ci];
                 set_menu_settings(s);
+                (void)push_vise_core_language(s.language);
                 maybe_auto_save_profile();
                 notify(std::string("Language: ") + global_menu_i18n().language_display_name(s.language));
             }));

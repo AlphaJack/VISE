@@ -18825,6 +18825,60 @@ void test_dynamic_ext_binds_and_control_pipe_e2e() {
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+void test_external_language_sync() {
+    using namespace vise_menu;
+    auto& i18n = global_menu_i18n();
+    const std::string prev_lang = i18n.language();
+    (void)i18n.set_language("en");
+
+    Trainer trainer;
+    MenuUi ui;
+    int sink_calls = 0;
+    trainer.set_settings_sink([&](const MenuSettings& s) {
+        ++sink_calls;
+        ui.set_settings(s);
+    });
+
+    CHECK(trainer.apply_external_language("zh-CN"));
+    CHECK(i18n.language() == "zh-CN");
+    CHECK(trainer.menu_settings().language == "zh-CN");
+    CHECK(ui.settings().language == "zh-CN");
+    CHECK(sink_calls == 1);
+
+    // Invalid, empty, auto, or unknown inputs must be safely ignored without clobbering active language.
+    CHECK(!trainer.apply_external_language(""));
+    CHECK(!trainer.apply_external_language("   "));
+    CHECK(!trainer.apply_external_language("auto"));
+    CHECK(!trainer.apply_external_language("AUTO"));
+    CHECK(!trainer.apply_external_language("!!!"));
+    CHECK(!trainer.apply_external_language("zh/CN"));
+    CHECK(!trainer.apply_external_language("xx-UNKNOWN"));
+    CHECK(i18n.language() == "zh-CN");
+    CHECK(trainer.menu_settings().language == "zh-CN");
+    CHECK(ui.settings().language == "zh-CN");
+    CHECK(sink_calls == 1);
+
+    // Switch back to English cleanly.
+    CHECK(trainer.apply_external_language("en"));
+    CHECK(i18n.language() == "en");
+    CHECK(trainer.menu_settings().language == "en");
+    CHECK(ui.settings().language == "en");
+    CHECK(sink_calls == 2);
+
+    // Alias normalization (e.g. "zh_cn" -> "zh-CN", "en-US" -> "en") works as well.
+    CHECK(trainer.apply_external_language("zh_cn"));
+    CHECK(i18n.language() == "zh-CN");
+    CHECK(trainer.menu_settings().language == "zh-CN");
+    CHECK(ui.settings().language == "zh-CN");
+    CHECK(trainer.apply_external_language("en-US"));
+    CHECK(i18n.language() == "en");
+    CHECK(trainer.menu_settings().language == "en");
+    CHECK(ui.settings().language == "en");
+
+    trainer.set_settings_sink({});
+    (void)i18n.set_language(prev_lang);
+}
+
 int main() {
     // No PE at this address. The runtime must use Core's patched image directly.
     constexpr uintptr_t host_base = 0x170000000ull;
@@ -18902,6 +18956,7 @@ int main() {
     test_npc_spawner_lifecycle_and_safety();
     test_vehicle_standout_and_live_presets_454();
     test_dynamic_ext_binds_and_control_pipe_e2e();
+    test_external_language_sync();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

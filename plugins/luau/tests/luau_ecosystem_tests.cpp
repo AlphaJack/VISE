@@ -3673,8 +3673,9 @@ bool runtime_diagnostics_and_telemetry()
             -- Read-only protection on global vise table fields.
             local ok_v = pcall(function() vise.version = nil end)
             local ok_p = pcall(function() vise.platform = nil end)
+            local ok_l = pcall(function() vise.language = nil end)
             local ok_s = pcall(function() vise.stats = nil end)
-            assert(not ok_v and not ok_p and not ok_s)
+            assert(not ok_v and not ok_p and not ok_l and not ok_s)
 
             -- vise.version()
             local ver = vise.version()
@@ -3683,6 +3684,12 @@ bool runtime_diagnostics_and_telemetry()
             assert(ver.abi_major == 1)
             assert(ver.abi_minor == 11)
             assert(ver.engine == "luau")
+
+            -- vise.language() available at script load before Tick 1 (offline defaults to "en").
+            assert(type(vise.language) == "function")
+            local lang = vise.language()
+            assert(type(lang) == "string" and #lang >= 2)
+            assert(lang == "en")
 
             -- vise.platform()
             local plat = vise.platform()

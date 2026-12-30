@@ -47,6 +47,7 @@ struct PluginRuntime {
     const vise_host_api_v1* host = nullptr;
     vise_handle_t tick_handle{};
     vise_handle_t open_event{};
+    vise_handle_t language_event{};
     bool overlay_started = false;
 
     vise_menu::Trainer trainer;
@@ -232,6 +233,66 @@ void VISE_CALL on_open_request(void* user, vise_str_view_t, vise_str_view_t) {
     }
 }
 
+std::string parse_language_event_payload(std::string_view raw) {
+    auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!raw.empty() && is_ws(raw.front())) {
+        raw.remove_prefix(1u);
+    }
+    while (!raw.empty() && is_ws(raw.back())) {
+        raw.remove_suffix(1u);
+    }
+    if (raw.empty()) {
+        return {};
+    }
+    if (raw.front() == '"') {
+        if (raw.size() < 2u || raw.back() != '"') {
+            return {};
+        }
+        std::string out;
+        out.reserve(raw.size() - 2u);
+        for (std::size_t i = 1u; i + 1u < raw.size(); ++i) {
+            const char c = raw[i];
+            if (c == '\\') {
+                if (i + 2u >= raw.size()) {
+                    return {};
+                }
+                const char esc = raw[++i];
+                if (esc == '"' || esc == '\\' || esc == '/') {
+                    out.push_back(esc);
+                } else {
+                    return {};
+                }
+            } else if (c == '"') {
+                return {};
+            } else {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+    if (raw == "null" || raw == "true" || raw == "false" || raw.front() == '{' || raw.front() == '[') {
+        return {};
+    }
+    return std::string(raw);
+}
+
+void VISE_CALL on_language_event(void* user, vise_str_view_t, vise_str_view_t payload_json) {
+    auto* rt = static_cast<PluginRuntime*>(user);
+    if (rt == nullptr || payload_json.data == nullptr || payload_json.len == 0u) {
+        return;
+    }
+    try {
+        const std::string code = parse_language_event_payload(
+            std::string_view(payload_json.data, payload_json.len));
+        if (!code.empty()) {
+            (void)rt->trainer.apply_external_language(code);
+        }
+    } catch (...) {
+    }
+}
+
 void VISE_CALL on_script_tick(void* user, double dt_seconds) {
     auto* rt = static_cast<PluginRuntime*>(user);
     if (rt == nullptr) {
@@ -305,6 +366,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             rt->trainer.detach_host();
             return tick_status;
         }
+
+        (void)api.subscribe_event("vise.language", &on_language_event, rt.get(), &rt->language_event);
 
         // Only start the overlay when live game natives are available.
         // Offline hosts (such as vise_menu_offline_smoke) suppress the overlay cleanly.
@@ -487,6 +550,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
             vise::Host api(active_host);
             if (vise_handle_valid(rt->open_event)) {
                 (void)api.unsubscribe_event(rt->open_event);
+            }
+            if (vise_handle_valid(rt->language_event)) {
+                (void)api.unsubscribe_event(rt->language_event);
+                rt->language_event = {};
             }
             if (vise_handle_valid(rt->tick_handle)) {
                 api.unregister_tick(rt->tick_handle);

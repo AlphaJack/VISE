@@ -471,6 +471,41 @@ using CoreGetApiFn = int(VISE_CALL*)(void* out_api, uint32_t api_size);
     return fn;
 #endif
 }
+
+using CoreGetLanguageFn = int(VISE_CALL*)(char* out_code, uint32_t cap);
+
+[[nodiscard]] CoreGetLanguageFn resolve_core_get_language() noexcept
+{
+#ifdef _WIN32
+    HMODULE core = ::GetModuleHandleW(L"vise_core.dll");
+    if (!core)
+        return nullptr;
+    FARPROC proc = ::GetProcAddress(core, "vise_core_get_language_v1");
+    if (!proc)
+        return nullptr;
+    CoreGetLanguageFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(proc));
+    std::memcpy(&fn, &proc, sizeof(fn));
+    return fn;
+#else
+    void* sym = nullptr;
+#ifdef RTLD_DEFAULT
+    sym = ::dlsym(RTLD_DEFAULT, "vise_core_get_language_v1");
+#else
+    void* self = ::dlopen(nullptr, RTLD_LAZY);
+    if (self != nullptr) {
+        sym = ::dlsym(self, "vise_core_get_language_v1");
+        ::dlclose(self);
+    }
+#endif
+    if (!sym)
+        return nullptr;
+    CoreGetLanguageFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(sym));
+    std::memcpy(&fn, &sym, sizeof(fn));
+    return fn;
+#endif
+}
 // 0 is a text_set claim that has not been committed yet. Live scripts start at 1.
 std::atomic<std::uint64_t> g_next_text_owner_id{1u};
 
@@ -2778,6 +2813,7 @@ private:
     static int mm3_64(lua_State*);
     static int version(lua_State*);
     static int platform(lua_State*);
+    static int language(lua_State*);
     static int stats(lua_State*);
     static int perf_stats(lua_State*);
     static int perf_reset(lua_State*);
@@ -3771,7 +3807,7 @@ int Script::install_api(lua_State* vm)
     lua_pushnil(vm);
     lua_setglobal(vm, LUA_OSLIBNAME);
 
-    lua_createtable(vm, 0, 16);
+    lua_createtable(vm, 0, 17);
     lua_pushcfunction(vm, log, "vise.log");
     lua_setfield(vm, -2, "log");
     lua_pushcfunction(vm, register_tick, "vise.on_tick");
@@ -3792,6 +3828,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "version");
     lua_pushcfunction(vm, platform, "vise.platform");
     lua_setfield(vm, -2, "platform");
+    lua_pushcfunction(vm, language, "vise.language");
+    lua_setfield(vm, -2, "language");
     lua_pushcfunction(vm, stats, "vise.stats");
     lua_setfield(vm, -2, "stats");
 
@@ -4709,6 +4747,21 @@ int Script::platform(lua_State* vm)
 {
     constexpr std::string_view name = runtime_platform();
     lua_pushlstring(vm, name.data(), name.size());
+    return 1;
+}
+
+int Script::language(lua_State* vm)
+{
+    char buf[32]{};
+    if (const CoreGetLanguageFn fn = resolve_core_get_language(); fn != nullptr) {
+        const int n = fn(buf, static_cast<uint32_t>(sizeof(buf)));
+        if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+            buf[n] = '\0';
+            lua_pushlstring(vm, buf, static_cast<std::size_t>(n));
+            return 1;
+        }
+    }
+    lua_pushlstring(vm, "en", 2);
     return 1;
 }
 
