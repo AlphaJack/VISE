@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include <vise/core_config.hpp>
+#include <vise/vise_ini_path.hpp>
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -670,10 +671,9 @@ Dx12CodeModule classify_dx12_code_module(const void* address) noexcept
 FrameGenCompatMode resolve_frame_gen_mode(FrameGenCompatMode fallback) noexcept
 {
     try {
-        wchar_t path[MAX_PATH]{};
-        if (!host_exe_path(path, MAX_PATH))
+        const std::filesystem::path ini = find_vise_ini_path();
+        if (ini.empty())
             return fallback;
-        const std::filesystem::path ini = std::filesystem::path(path).parent_path() / L"vise.ini";
         const CoreConfigResult loaded = load_core_config_file(ini);
         if (!loaded.file_found)
             return fallback;

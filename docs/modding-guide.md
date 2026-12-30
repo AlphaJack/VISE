@@ -641,6 +641,8 @@ Place an optional `vise.ini` in the VISE root directory next to `vise_core.dll` 
 | `game_ui_phone` | `true` | `true`, `false`, `1`, `0` | Installs the GameUI phone home/grid/item hook group (`vise.gameui.phone`). Set `false` to coexist with another mod that hooks the same phone functions. |
 | `game_ui_text` | `true` | `true`, `false`, `1`, `0` | Installs the GameUI text lookup hook (`title+0x37580D0`). Set `false` to coexist with another mod that hooks text lookup (text overrides and notices that need it become unavailable). |
 | `pause_plugins_submenu` | `true` | `true`, `false`, `1`, `0` | Lists plugin pause entries in the **VISE Plugins** submenu. Set `false` to give the first two their own row in the Pause Menu; the rest stay in the submenu. The **VISE Settings** page opens from that submenu, so it is only reachable while an entry is listed there. |
+| `menu_window` | not set | `hidden`, `off`, `none` | Read by VISE Menu: any of these values keeps its D3D11 window hidden until you open the menu. Leave the key out for the default window. |
+| `lock_game_input` | not set | `true`, `false`, `1`, `0` | Read by VISE Menu: overrides the saved **Lock Game Input** setting. The key must stand under a `[vise]` header. When it exists, changing the setting in the menu updates it. |
 | `profiles_dir` | `profiles` | Safe relative subdirectory | Directory under `<root_dir>` containing `*.json` build profiles and `natives*.json` catalogs. |
 | `plugins_dir` | `plugins` | Safe relative subdirectory | Directory under `<root_dir>` containing `.asi` / `.so` plugins, loaded in deterministic filename order. |
 | `max_scripts` (in `[luau]`) | `64` | Integer in `[1, 256]` | Maximum active Luau scripts in the watched directory. |

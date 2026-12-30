@@ -411,6 +411,14 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
     target_link_libraries(vise_menu_overlay_tests PRIVATE vise_menu_pictures)
     target_link_libraries(vise_menu_ui_tests PRIVATE vise_menu_pictures)
 
+    # tests/staged_core.hpp loads a copy of vise_core.dll from a temporary folder.
+    foreach(target IN ITEMS vise_menu_overlay_tests vise_menu_ui_tests)
+        target_compile_definitions(${target} PRIVATE
+            VISE_MENU_TEST_CORE_DLL="$<TARGET_FILE:vise_core_dll>"
+        )
+        add_dependencies(${target} vise_core_dll)
+    endforeach()
+
     add_executable(vise_menu_picture_tests tests/native_pictures.cpp)
     target_include_directories(vise_menu_picture_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(vise_menu_picture_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)

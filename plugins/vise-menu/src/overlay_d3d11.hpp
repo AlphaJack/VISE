@@ -11,6 +11,9 @@
 
 namespace vise_menu {
 
+// The menu window keys of the vise.ini that vise_core loaded. Defaults when it cannot be read.
+[[nodiscard]] MenuWindowIni load_menu_window_ini() noexcept;
+
 // Dedicated-thread transparent, click-through, non-activating D3D11 overlay.
 // Tracks the game process's primary window and renders MenuUi via ImDrawList
 // without hooking the game's swapchain or stealing window focus.

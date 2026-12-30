@@ -27,6 +27,7 @@
 #include "preview_dx11.hpp"
 #include <imgui_impl_win32.h>
 #include <vise.hpp>
+#include <vise/vise_ini_path.hpp>
 
 #include "overlay_boot_wait.hpp"
 #include "overlay_glyph_ranges.hpp"
@@ -41,6 +42,7 @@
 #include <cstring>
 #include <cwchar>
 #include <exception>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -1864,6 +1866,27 @@ struct D3D11State {
 
 } // namespace
 
+MenuWindowIni load_menu_window_ini() noexcept {
+    MenuWindowIni out{};
+    const std::filesystem::path ini_path = vise::core::find_vise_ini_path();
+    if (ini_path.empty()) {
+        return out;
+    }
+    const HANDLE hfile = CreateFileW(ini_path.c_str(), GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hfile == INVALID_HANDLE_VALUE) {
+        return out;
+    }
+    char buf[8192]{};
+    DWORD read_bytes = 0u;
+    if (ReadFile(hfile, buf, static_cast<DWORD>(sizeof(buf)), &read_bytes, nullptr) && read_bytes > 0u) {
+        out = parse_menu_window_ini(std::string_view(buf, read_bytes));
+    }
+    CloseHandle(hfile);
+    return out;
+}
+
 OverlayD3D11::OverlayD3D11() = default;
 
 OverlayD3D11::~OverlayD3D11() {
@@ -2016,32 +2039,7 @@ void OverlayD3D11::thread_main() {
     };
 
     const bool wine_runtime = is_running_under_wine();
-    MenuWindowIni menu_window_ini{};
-    {
-        wchar_t exe_buf[MAX_PATH]{};
-        const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-        if (exe_len > 0u && exe_len < MAX_PATH) {
-            std::wstring ini_path(exe_buf, exe_len);
-            const std::size_t slash = ini_path.find_last_of(L"\\/");
-            if (slash != std::wstring::npos) {
-                ini_path.resize(slash + 1u);
-                ini_path.append(L"vise.ini");
-                HANDLE hfile = CreateFileW(ini_path.c_str(), GENERIC_READ,
-                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (hfile != INVALID_HANDLE_VALUE) {
-                    char buf[8192]{};
-                    DWORD read_bytes = 0u;
-                    if (ReadFile(hfile, buf, static_cast<DWORD>(sizeof(buf)), &read_bytes, nullptr) &&
-                        read_bytes > 0u) {
-                        menu_window_ini = parse_menu_window_ini(std::string_view(buf, read_bytes));
-                    }
-                    CloseHandle(hfile);
-                }
-            }
-        }
-    }
-    const bool popup_suppressed = overlay_popup_suppressed(wine_runtime, menu_window_ini);
+    const bool popup_suppressed = overlay_popup_suppressed(wine_runtime, load_menu_window_ini());
     bool allow_composition = !wine_runtime;
     HRESULT composition_hr = S_OK;
     RenderMode logged_mode = RenderMode::None;
