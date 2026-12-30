@@ -325,6 +325,49 @@ void paint_span(uint8_t* pixels, uint32_t width, uint32_t height, const Clip& cl
     }
 }
 
+// Sharp rectangles (radius < 0.5): the interior rows are covered 1:1, so
+// they are written with one store per pixel instead of a coverage callback
+// per pixel (rect_coverage is the pixel square's overlap with the rectangle).
+// The edge pixels keep the same coverage and blend as the callback path.
+void paint_rect_fast(uint8_t* pixels, uint32_t width, uint32_t height, const Clip& clip, float x,
+                     float y, float w, float h, const uint8_t c[4]) noexcept
+{
+    if (!(w > 0.f) || !(h > 0.f) || c[3] == 0u)
+        return;
+    const int px0 = std::max(0, static_cast<int>(std::floor(x - 0.5f)));
+    const int py0 = std::max(0, static_cast<int>(std::floor(y - 0.5f)));
+    const int px1 = std::min(static_cast<int>(width), static_cast<int>(std::ceil(x + w + 0.5f)));
+    const int py1 = std::min(static_cast<int>(height), static_cast<int>(std::ceil(y + h + 0.5f)));
+    const int ix0 = std::max(px0, static_cast<int>(std::ceil(x + 0.5f)));
+    const int iy0 = std::max(py0, static_cast<int>(std::ceil(y + 0.5f)));
+    const int ix1 = std::min(px1, static_cast<int>(std::floor(x + w - 0.5f)) + 1);
+    const int iy1 = std::min(py1, static_cast<int>(std::floor(y + h - 0.5f)) + 1);
+    const bool opaque = c[3] == 255u;
+    for (int py = py0; py < py1; ++py) {
+        const float cy = static_cast<float>(py) + 0.5f;
+        uint8_t* const row = pixels + static_cast<std::size_t>(py) * width * 4u;
+        const bool full_row = py >= iy0 && py < iy1;
+        for (int px = px0; px < px1; ++px) {
+            const float cx = static_cast<float>(px) + 0.5f;
+            if (!clip_allows(clip, cx, cy))
+                continue;
+            uint8_t* const p = row + static_cast<std::size_t>(px) * 4u;
+            if (full_row && px >= ix0 && px < ix1) {
+                if (opaque) {
+                    p[0] = c[0];
+                    p[1] = c[1];
+                    p[2] = c[2];
+                    p[3] = 255u;
+                } else {
+                    blend_cov(p, c, 1.f);
+                }
+            } else {
+                blend_cov(p, c, rect_coverage(cx, cy, x, y, w, h));
+            }
+        }
+    }
+}
+
 struct FillUser {
     float x, y, w, h, radius;
 };
@@ -651,10 +694,14 @@ vise_status_t execute(const SoftRasterRequest& request, uint8_t* pixels) noexcep
             in.f32(x); in.f32(y); in.f32(w); in.f32(h); in.f32(radius); in.rgba(c);
             if (!rect_ok(x, y, w, h))
                 return VISE_ERR_INVALID_ARG;
-            FillUser user{x, y, w, h, radius};
-            const float pad = std::max(radius, 1.f);
-            paint_span(pixels, request.width, request.height, draw.clip(), x - pad, y - pad, w + pad * 2.f,
-                       h + pad * 2.f, c, fill_cov_cb, &user);
+            if (radius < 0.5f) {
+                paint_rect_fast(pixels, request.width, request.height, draw.clip(), x, y, w, h, c);
+            } else {
+                FillUser user{x, y, w, h, radius};
+                const float pad = std::max(radius, 1.f);
+                paint_span(pixels, request.width, request.height, draw.clip(), x - pad, y - pad,
+                           w + pad * 2.f, h + pad * 2.f, c, fill_cov_cb, &user);
+            }
             break;
         }
         case 2: {

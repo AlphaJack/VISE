@@ -3275,7 +3275,58 @@ struct PictureInsert {
     void* texture = nullptr;
     void* dictionary = nullptr;
     uint32_t slot = 0x3FFFFFu;
+    /// Time the game's `create_texture` took (diagnostics: picture upload
+    /// timing, see `note_picture_upload`).
+    uint64_t create_ns = 0u;
 };
+
+// Where the time of a `picture_rgba` upload goes: waiting for the game's
+// picture lock, the write (texture creation + dictionary swap), unlocking.
+// One log line every 128 uploads (and the 8th) when the average is ≥ 0.3 ms,
+// so the cost of `picture_rgba` can be read from the VISE log.
+void note_picture_upload(GameUiRuntime& runtime, uint64_t lock_ns, uint64_t write_ns,
+                         uint64_t unlock_ns, uint64_t create_ns) noexcept
+{
+    static std::atomic<uint64_t> count{0u}, sum_ns{0u}, max_ns{0u}, lock_sum{0u}, write_sum{0u},
+        unlock_sum{0u}, create_sum{0u}, seen_sum{0u}, seen_lock{0u}, seen_write{0u},
+        seen_unlock{0u}, seen_create{0u};
+    const uint64_t total = lock_ns + write_ns + unlock_ns;
+    const uint64_t n = count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    sum_ns.fetch_add(total, std::memory_order_relaxed);
+    lock_sum.fetch_add(lock_ns, std::memory_order_relaxed);
+    write_sum.fetch_add(write_ns, std::memory_order_relaxed);
+    unlock_sum.fetch_add(unlock_ns, std::memory_order_relaxed);
+    create_sum.fetch_add(create_ns, std::memory_order_relaxed);
+    uint64_t prev = max_ns.load(std::memory_order_relaxed);
+    while (total > prev && !max_ns.compare_exchange_weak(prev, total, std::memory_order_relaxed)) {
+    }
+    if (n != 8u && n % 128u != 0u)
+        return;
+    const uint64_t cur = sum_ns.load(std::memory_order_relaxed);
+    const uint64_t prev_sum = seen_sum.exchange(cur, std::memory_order_relaxed);
+    const uint64_t l = lock_sum.load(std::memory_order_relaxed);
+    const uint64_t d_lock = l - seen_lock.exchange(l, std::memory_order_relaxed);
+    const uint64_t w = write_sum.load(std::memory_order_relaxed);
+    const uint64_t d_write = w - seen_write.exchange(w, std::memory_order_relaxed);
+    const uint64_t u = unlock_sum.load(std::memory_order_relaxed);
+    const uint64_t d_unlock = u - seen_unlock.exchange(u, std::memory_order_relaxed);
+    const uint64_t c = create_sum.load(std::memory_order_relaxed);
+    const uint64_t d_create = c - seen_create.exchange(c, std::memory_order_relaxed);
+    const uint64_t d_sum = cur - prev_sum;
+    const uint64_t d_n = n < 128u ? n : 128u;
+    if (d_sum < d_n * 300000ull)
+        return;
+    const double per = 1.0 / static_cast<double>(d_n);
+    std::array<char, 256> line{};
+    std::snprintf(line.data(), line.size(),
+                  "game ui picture: upload avg %.2f ms (max %.2f) over %llu: lock %.2f, write %.2f "
+                  "(create_texture %.2f), unlock %.2f ms",
+                  static_cast<double>(d_sum) * per / 1e6, static_cast<double>(max_ns.load()) / 1e6,
+                  static_cast<unsigned long long>(n), static_cast<double>(d_lock) * per / 1e6,
+                  static_cast<double>(d_write) * per / 1e6, static_cast<double>(d_create) * per / 1e6,
+                  static_cast<double>(d_unlock) * per / 1e6);
+    report(runtime, line.data());
+}
 
 // A bridge dictionary has one hash at +0x20 and one owned texture at +0x30.
 // Check both arrays before touching the texture cell. The UI lock protects
@@ -3337,8 +3388,11 @@ void picture_insert_thunk(void* user)
     source.size = static_cast<uint64_t>(insert.pixels.size());
 
     std::array<uint8_t, 0x30> extra{};
+    const auto create_started = std::chrono::steady_clock::now();
     insert.texture = game.create_texture(0u, &desc, 0u, 2u, &source, 8u, 0u, extra.data(),
                                          0u, nullptr);
+    insert.create_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - create_started).count());
     if (!insert.texture) {
         // (its texture memory is one block from a game heap: no block, no texture)
         insert.refused = "made no texture";
@@ -3532,11 +3586,13 @@ vise_status_t insert_txd_pixels(
     } catch (...) {
         return VISE_ERR_OUT_OF_MEMORY;
     }
+    const auto lock_started = std::chrono::steady_clock::now();
     if (!call_lock(runtime, true)) {
         disable_pictures(runtime,
                          "game ui: picture lock faulted; pictures are off until the game restarts");
         return VISE_ERR_INTERNAL;
     }
+    const auto lock_taken = std::chrono::steady_clock::now();
 
     out_insert = {};
     out_insert.retired = &runtime.retired_pictures;
@@ -3552,12 +3608,20 @@ vise_status_t insert_txd_pixels(
         name.starts_with("gd_display_") && name.back() >= '0' && name.back() <= '3')
         out_insert.handset_frame = runtime.handset_frame.load(std::memory_order_acquire);
     const auto insert_report = invoke_guarded(picture_insert_thunk, &out_insert);
+    const auto written = std::chrono::steady_clock::now();
 
     if (!call_lock(runtime, false)) {
         disable_pictures(
             runtime, "game ui: picture unlock faulted; pictures are off until the game restarts");
         return VISE_ERR_INTERNAL;
     }
+    const auto unlocked = std::chrono::steady_clock::now();
+    const auto ns = [](std::chrono::steady_clock::duration d) {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+    };
+    note_picture_upload(runtime, ns(lock_taken - lock_started), ns(written - lock_taken),
+                        ns(unlocked - written), out_insert.create_ns);
     if (insert_report.faulted) {
         disable_pictures(
             runtime,

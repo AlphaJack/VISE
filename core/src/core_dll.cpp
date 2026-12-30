@@ -8465,6 +8465,14 @@ void draw_outdated_release_watermark()
 }
 #endif
 
+namespace {
+// Records the core worker step in progress, for the crash line (LogWriter).
+void set_crash_stage(const char* stage) noexcept
+{
+    vise::core::LogWriter::set_crash_stage(stage);
+}
+} // namespace
+
 class CoreRuntime {
 public:
     CoreRuntime() = default;
@@ -8514,6 +8522,7 @@ public:
         const std::filesystem::path primary_log = root_path / L"vise.log";
         std::filesystem::path opened_log;
         const bool log_opened = open_log_with_fallbacks(root_path, &opened_log);
+        vise::core::LogWriter::install_crash_flush();
         {
             std::lock_guard<std::mutex> meta_lock(meta_mutex_);
             active_log_path_ = opened_log;
@@ -8891,6 +8900,7 @@ private:
                      std::vector<vise::core::Profile> profiles,
                      std::vector<vise::core::NativeMapParseResult> native_maps)
     {
+        set_crash_stage("bootstrap");
         std::optional<vise::core::QolWorker> qol_worker;
         if (config.hide_cursor || config.auto_skip_intro) {
             try {
@@ -9105,6 +9115,7 @@ private:
             // what the core is waiting for: an unknown game build waits forever.
             const auto warn_at = std::chrono::steady_clock::now() + poll_interval * 800;
             bool warned_unmatched = false;
+            set_crash_stage("waiting-for-game-image");
 
             while (true) {
                 const void* hint_base = nullptr;
@@ -9166,6 +9177,7 @@ private:
                     "' base=" + format_hex_u64(matched_base) +
                     " image_size=" + std::to_string(match->identity.image_size) +
                     " coff_timestamp=" + format_hex_u32(match->identity.coff_timestamp));
+            set_crash_stage("image-matched");
 
             if (!pin_vise_core()) {
                 log(VISE_LOG_ERROR,
@@ -9367,6 +9379,7 @@ private:
             // on, plugins run from copies, so there it isn't possible.
             if (!config.enable_plugin_watch)
                 start_plugins_early(root_path, config, *match, matched_profile->build);
+            set_crash_stage("early-plugins");
 
             // Declared before the registry so they outlive it: VISE::_SHOW_HINT's,
             // VISE::_SET_INTERACTION_PROMPT_TEXT's, VISE::_SET_TEXT_LABEL's and
@@ -10765,6 +10778,7 @@ private:
             }
 
             const bool story_build = matched_profile->build == "1.0.2.1";
+            set_crash_stage("native-discovery");
             log(VISE_LOG_INFO,
                 "live native discovery complete: named=" + std::to_string(named_natives) +
                     ", pdata_total=" + std::to_string(pdata_discovered.size()) +
@@ -10782,6 +10796,7 @@ private:
                 &has_valid_title_thread_tls,
                 &has_valid_title_script, &log_game_ui_message, nullptr, game_ui_hud_verified,
                 game_ui_hud_missing, config.min_log_level, match->identity.coff_timestamp);
+            set_crash_stage("game-ui-hooks");
 
             // Game UI detours: only verified 1.0.2.1 sites may share an entry.
             static vise::core::GameUiHook text_lookup_hook{};
@@ -12475,6 +12490,7 @@ private:
 
             const std::filesystem::path packages_dir =
                 vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir);
+            set_crash_stage("package-scan");
             const auto package_scan = vise::mod_package::scan_packages(packages_dir);
             if (!package_scan.root_error.empty())
                 log(VISE_LOG_WARN, package_scan.root_error);
@@ -12512,6 +12528,7 @@ private:
                 }
             }
 
+            set_crash_stage("plugin-load");
             const auto report = manager.load_directory(plugins_dir, package_exclusions);
             const auto has_native_marker = [&](const std::filesystem::path& dir) noexcept {
                 std::error_code ec;
@@ -12716,6 +12733,7 @@ private:
                     scripts_dir = abs_scripts;
             }
 
+            set_crash_stage("luau-watch");
             if (config.enable_luau_watch) {
                 const auto watch_dir =
                     manager.find_loaded_symbol<vise_luau_watch_directory_fn>(
