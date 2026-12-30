@@ -109,9 +109,11 @@ bool MenuOverlay::start(MenuUi* ui,
     const bool reshade = !wine && detect_reshade();
 
     bool prefer_dx12 = false;
+    Dx12HookPolicy dx12_policy = Dx12HookPolicy::automatic;
     const char* primary_reason = nullptr;
     if (pref == OverlayPreference::ForceDx12) {
         prefer_dx12 = true;
+        dx12_policy = Dx12HookPolicy::required;
         primary_reason = "VISE_MENU_OVERLAY=dx12";
     } else if (pref == OverlayPreference::ForceD3D11) {
         prefer_dx12 = false;
@@ -124,12 +126,13 @@ bool MenuOverlay::start(MenuUi* ui,
         primary_reason = "ReShade detected";
     }
 
-    auto start_dx12 = [&](const char* reason, std::function<void()> on_install_failed = {}) {
-        if (!dx12_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit,
+    auto start_dx12 = [&](const char* reason, std::function<void(std::uint32_t)> on_install_failed) {
+        if (!dx12_.start(ui, dx12_policy, hud_provider, on_quick_waypoint, on_worker_exit,
                          std::move(on_install_failed))) {
             return false;
         }
         using_dx12_ = true;
+        dx12_required_ = dx12_policy == Dx12HookPolicy::required;
         backend_reason_ = reason;
         return true;
     };
@@ -142,12 +145,12 @@ bool MenuOverlay::start(MenuUi* ui,
         return true;
     };
 
-    const auto report_dx12_failure = [host] {
-        vise::Host(host).log(VISE_LOG_WARN, "vise-menu: deferred DX12 overlay failed to start");
+    const auto report_dx12_failure = [host](std::uint32_t hr) {
+        vise::Host(host).log(VISE_LOG_WARN, dx12_install_failure_text(hr));
     };
     const auto fallback_to_d3d11 = [this, ui, hud_provider, on_quick_waypoint, on_worker_exit,
-                                    host, report_dx12_failure] {
-        report_dx12_failure();
+                                    host, report_dx12_failure](std::uint32_t hr) {
+        report_dx12_failure(hr);
         if (d3d11_.start(ui, hud_provider, on_quick_waypoint, on_worker_exit, host)) {
             dx12_fallback_.store(true, std::memory_order_release);
             vise::Host(host).log(VISE_LOG_INFO, "vise-menu: started D3D11 overlay fallback");
@@ -167,6 +170,7 @@ void MenuOverlay::stop() {
     dx12_.stop();
     d3d11_.stop();
     dx12_fallback_.store(false, std::memory_order_release);
+    dx12_required_ = false;
     backend_reason_ = nullptr;
     started_ = false;
 }
