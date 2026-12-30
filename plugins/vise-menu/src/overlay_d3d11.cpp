@@ -4,6 +4,7 @@
 
 #include "hid_gamepad.hpp"
 #include "input_nav.hpp"
+#include "filter_keyboard.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 #include "plugin_menu_registry.hpp"
@@ -643,43 +644,6 @@ struct InputPoller {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
 
-    static std::string vk_to_filter_utf8(int vk, bool shift, bool altgr) {
-        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
-            return std::string(1u, static_cast<char>('0' + (vk - VK_NUMPAD0)));
-        }
-        BYTE key_state[256]{};
-        if (shift) {
-            key_state[VK_SHIFT] = 0x80u;
-            key_state[VK_LSHIFT] = 0x80u;
-        }
-        if (altgr) {
-            key_state[VK_CONTROL] = 0x80u;
-            key_state[VK_LCONTROL] = 0x80u;
-            key_state[VK_MENU] = 0x80u;
-            key_state[VK_RMENU] = 0x80u;
-        }
-        if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
-            key_state[VK_CAPITAL] = 0x01u;
-        }
-        wchar_t buf[8]{};
-        const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
-        const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 8, 0x04u);
-        if (n > 0) {
-            const int utf8_len = WideCharToMultiByte(CP_UTF8, 0, buf, n, nullptr, 0, nullptr, nullptr);
-            if (utf8_len > 0) {
-                std::string out(static_cast<std::size_t>(utf8_len), '\0');
-                if (WideCharToMultiByte(CP_UTF8, 0, buf, n, out.data(), utf8_len, nullptr, nullptr) == utf8_len) {
-                    return out;
-                }
-            }
-        }
-        if (n < 0) {
-            return {};
-        }
-        const char fallback = altgr ? '\0' : fallback_filter_char_us(vk, shift);
-        return fallback != '\0' ? std::string(1u, fallback) : std::string{};
-    }
-
     void tick(MenuUi* ui,
               XInputDynamic& xinput,
               std::int64_t now_ms) {
@@ -831,10 +795,10 @@ struct InputPoller {
             if (!ctrl_held || altgr_held) {
                 for (int vk : kPrintableFilterVks) {
                     if (filter_keys[static_cast<std::size_t>(vk)].poll(vk_down(vk), now_ms, true)) {
-                        const std::string utf8 = vk_to_filter_utf8(vk, shift_held, altgr_held);
-                        if (!utf8.empty()) {
+                        const auto utf8 = filter_key_text(vk, shift_held, altgr_held);
+                        if (utf8.size != 0) {
                             last_input_was_gamepad = false;
-                            run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_utf8(utf8); });
+                            run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_utf8(utf8.view()); });
                         }
                     }
                 }
