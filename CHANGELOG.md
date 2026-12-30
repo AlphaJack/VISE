@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Start settings for toggles (`plugins/vise-menu/`, #667):** Secondary (`F7`, `X` / `Square`) on a toggle row now steps through **OFF** (always off at start), **ON** (always on) and **SAVE** (the way you left it). Toggles from scripts also have **LEAVE**, their default: the script decides. The description box shows the choices, and a dot in the color of the state marks the row. **Settings -> At Start** lists every changed toggle. Noclip and Freecam can be set too, after a confirmation window (`MenuUi::ask_confirm`, usable for other actions). This replaces "Persist Core Gameplay Toggles": those 18 toggles and Super Jump are SAVE by default. Settings from v1.2.2 are converted, and the choices are stored under `"start_states"` in `vise-menu-settings.json`.
+
 ## [1.2.2] - 2026-12-30
 
 [Full release notes](docs/releases/v1.2.2.md)
