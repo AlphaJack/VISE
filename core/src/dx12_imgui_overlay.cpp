@@ -9,6 +9,7 @@
 #ifdef _WIN32
 
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+#  include <vise/core_language.hpp>
 #  include <imgui.h>
 #  include <imgui_internal.h>
 #  include <imgui_impl_dx12.h>
@@ -199,6 +200,8 @@ ImFont* g_draw_text_fonts[kTextWeightCount][std::size(kDrawTextSizesPx)]{};
 // Pre-bake Regular (0), SemiBold (1), and Bold (2) during initial overlay boot so
 // opening VISE Plugins for the first time never stalls on a lazy font-atlas rebuild.
 std::atomic<uint32_t> g_text_weights_wanted{0x7u};
+std::atomic<bool> g_text_cjk_wanted{false};
+std::vector<ImWchar> g_cjk_glyph_ranges{};
 float g_text_pixel_scale = 1.0f;
 #endif
 std::atomic<SwapChainPresentFn> g_orig_present{nullptr};
@@ -1004,7 +1007,9 @@ ImFont* default_font()
 ImFont* baked_text_font(std::size_t weight, float font_size, const char* begin, const char* end)
 {
     ImFont* baked = g_draw_text_fonts[weight][nearest_draw_text_size(font_size)];
-    if (baked == nullptr || !baked->IsLoaded())
+    bool usable = (baked != nullptr && baked->IsLoaded());
+    const bool check_cjk = !g_text_cjk_wanted.load(std::memory_order_relaxed);
+    if (!usable && !check_cjk)
         return nullptr;
     for (const char* at = begin; at < end;) {
         unsigned int c = 0u;
@@ -1012,10 +1017,21 @@ ImFont* baked_text_font(std::size_t weight, float font_size, const char* begin, 
         if (used <= 0)
             break;
         at += used;
-        if (c >= 0x20u && baked->FindGlyphNoFallback(static_cast<ImWchar>(c)) == nullptr)
+        if (c >= 0x2E80u) {
+            if (!g_text_cjk_wanted.exchange(true, std::memory_order_acq_rel) &&
+                g_active_overlay != nullptr) {
+                g_active_overlay->request_font_rebuild();
+            }
             return nullptr;
+        }
+        if (usable && c >= 0x20u &&
+            baked->FindGlyphNoFallback(static_cast<ImWchar>(c)) == nullptr) {
+            usable = false;
+            if (!check_cjk)
+                return nullptr;
+        }
     }
-    return baked;
+    return usable ? baked : nullptr;
 }
 
 ImFont* draw_text_font(ImFont* current, float font_size, const char* begin, const char* end)
@@ -3766,7 +3782,8 @@ void Dx12ImGuiOverlay::draw_rect_outline(float x, float y, float w, float h,
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
 namespace {
 
-void* read_windows_font(const wchar_t* file_name, int& out_len)
+void* read_windows_font(const wchar_t* file_name, int& out_len,
+                        uint64_t max_bytes = kMaxFontFileBytes)
 {
     out_len = 0;
     wchar_t win_dir[MAX_PATH]{};
@@ -3783,7 +3800,7 @@ void* read_windows_font(const wchar_t* file_name, int& out_len)
     file.seekg(0, std::ios::end);
     const std::streamoff len = file.tellg();
     file.seekg(0, std::ios::beg);
-    if (len <= 0 || static_cast<uint64_t>(len) > kMaxFontFileBytes)
+    if (len <= 0 || static_cast<uint64_t>(len) > max_bytes)
         return nullptr;
     void* owned = IM_ALLOC(static_cast<std::size_t>(len));
     if (owned == nullptr)
@@ -3840,6 +3857,58 @@ void add_crisp_default_font(ImGuiIO& io, float ui_scale)
     if (io.Fonts->AddFontFromMemoryTTF(regular, len, 16.0f, &cfg, kDefaultRanges) == nullptr) {
         io.Fonts->AddFontDefault();
         return;
+    }
+    if (g_text_cjk_wanted.load(std::memory_order_acquire) ||
+        vise::core::active_core_language_needs_cjk()) {
+        static constexpr ImWchar kCjkPunctRanges[] = {
+            0x3000, 0x30FF, // CJK Symbols and Punctuation + Hiragana + Katakana
+            0xFF00, 0xFFEF, // Halfwidth and Fullwidth Forms
+            0,
+        };
+        const std::string active_lang = vise::core::active_core_language();
+        ImFontGlyphRangesBuilder builder;
+        if (active_lang == "zh-TW") {
+            builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
+        } else if (active_lang == "ko-KR") {
+            builder.AddRanges(io.Fonts->GetGlyphRangesKorean());
+            builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        } else {
+            builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        }
+        builder.AddRanges(kCjkPunctRanges);
+        ImVector<ImWchar> built_ranges;
+        builder.BuildRanges(&built_ranges);
+        if (!built_ranges.empty()) {
+            g_cjk_glyph_ranges.assign(built_ranges.Data, built_ranges.Data + built_ranges.Size);
+            const wchar_t* cjk_candidates[4] = {
+                L"msyh.ttc", L"simhei.ttf", L"msjh.ttc", L"malgun.ttf"};
+            if (active_lang == "zh-TW") {
+                cjk_candidates[0] = L"msjh.ttc";
+                cjk_candidates[1] = L"msyh.ttc";
+                cjk_candidates[2] = L"simhei.ttf";
+                cjk_candidates[3] = L"malgun.ttf";
+            } else if (active_lang == "ko-KR") {
+                cjk_candidates[0] = L"malgun.ttf";
+                cjk_candidates[1] = L"msyh.ttc";
+                cjk_candidates[2] = L"simhei.ttf";
+                cjk_candidates[3] = L"msjh.ttc";
+            }
+            constexpr uint64_t kMaxCjkFontBytes = 32u * 1024u * 1024u;
+            for (const wchar_t* font_file : cjk_candidates) {
+                int cjk_len = 0;
+                void* cjk_data = read_windows_font(font_file, cjk_len, kMaxCjkFontBytes);
+                if (cjk_data == nullptr)
+                    continue;
+                ImFontConfig cjk_cfg{};
+                cjk_cfg.MergeMode = true;
+                cjk_cfg.FontNo = 0;
+                cjk_cfg.RasterizerDensity = scaled_font_density(1.5f, ui_scale);
+                if (io.Fonts->AddFontFromMemoryTTF(
+                        cjk_data, cjk_len, 16.0f, &cjk_cfg, g_cjk_glyph_ranges.data()) != nullptr) {
+                    break;
+                }
+            }
+        }
     }
     add_draw_text_sizes(io, regular, len, false, 0u, ui_scale);
     const uint32_t wanted = g_text_weights_wanted.load();

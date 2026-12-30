@@ -598,6 +598,17 @@ endif()
 add_test(NAME vise.core.game_backdrop COMMAND vise_game_backdrop_tests)
 set_tests_properties(vise.core.game_backdrop PROPERTIES TIMEOUT 15)
 
+add_executable(vise_core_language_tests core_language_tests.cpp)
+target_link_libraries(vise_core_language_tests PRIVATE vise::offline_core)
+target_compile_features(vise_core_language_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_core_language_tests PRIVATE /W4 /permissive- /utf-8 /WX)
+else()
+    target_compile_options(vise_core_language_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.language COMMAND vise_core_language_tests)
+set_tests_properties(vise.core.language PROPERTIES TIMEOUT 15)
+
 add_custom_target(vise_core_tests DEPENDS
     vise_core_reliability_tests
     vise_program_task_cache_tests
@@ -636,6 +647,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_readable_memory_tests
     vise_game_input_pad_tests
     vise_game_backdrop_tests
+    vise_core_language_tests
 )
 if(TARGET vise_mapped_image_tests)
     add_dependencies(vise_core_tests vise_mapped_image_tests)
