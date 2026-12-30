@@ -26,11 +26,13 @@
 #include <vise/offline_plugin.hpp>
 #include "dx12_overlay_test_config.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <exception>
 #include <filesystem>
@@ -38,6 +40,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -350,6 +353,11 @@ struct PluginTestState {
     bool abi110_canvas_destroyed = false;
     bool abi110_clip_isolated = false;
     uint32_t abi110_canvas_id = 0u;
+    bool layer_draw_enabled = false;
+    unsigned layer_draws = 0u;
+    uint32_t upload_canvas_id = 0u;
+    unsigned upload_canvas_draws = 0u;
+    bool one_frame_canvas = false;
 };
 
 void log_sink(void* ctx, vise_log_level_t, vise_str_view_t message) noexcept
@@ -689,6 +697,7 @@ int test_swapchain_edge_policy()
     using vise::core::classify_overlay_queue_update;
     using vise::core::overlay_command_list_is_reusable;
     using vise::core::overlay_required_fence_for_frame;
+    using vise::core::overlay_canvas_upload_is_free;
     using vise::core::same_swap_chain_identity;
 
     const int direct = 0;
@@ -734,6 +743,19 @@ int test_swapchain_edge_policy()
         return fail("overlay frame fence gating must keep per-slot reuse on normal frames "
                     "and require full GPU drain on backend transitions");
     }
+
+    // (busy_until, completed, latest submitted): free when never used or when the GPU is past
+    // the frame that copied from it, busy while that frame is in flight.
+    if (!overlay_canvas_upload_is_free(0u, 0u, 0u) || !overlay_canvas_upload_is_free(5u, 5u, 5u) ||
+        overlay_canvas_upload_is_free(5u, 4u, 5u) || overlay_canvas_upload_is_free(5u, 4u, 7u))
+        return fail("a canvas upload buffer must stay busy until the GPU has passed its frame");
+    // A frame that recorded a copy and was dropped before it reached the queue reserved fence
+    // value 6 while 5 is the latest submitted one: that reservation holds nothing.
+    if (!overlay_canvas_upload_is_free(6u, 5u, 5u) || !overlay_canvas_upload_is_free(6u, 3u, 5u))
+        return fail("a canvas upload buffer reserved by a dropped frame must be free again");
+    // Once another frame went out as 6, the same value counts as in flight until 6 completes.
+    if (overlay_canvas_upload_is_free(6u, 5u, 6u) || !overlay_canvas_upload_is_free(6u, 6u, 6u))
+        return fail("a canvas upload buffer must wait for a fence value that has been submitted since");
 
     int bound_marker = 0;
     int incoming_marker = 0;
@@ -859,6 +881,176 @@ int test_game_backdrop_upload_and_api()
         return fail("draw_game_backdrop without an installed overlay must return 0");
     std::printf("VISE game backdrop overlay upload & ABI 1.11 API checks passed\n");
     return 0;
+}
+
+// A canvas keeps one upload buffer while the GPU keeps up. It gets another one only when a new
+// picture arrives while every buffer it has is still read by a frame in flight.
+int test_canvas_upload_buffers(Dx12ImGuiOverlay& overlay, WarpDx12Fixture& dx12, PluginTestState& state)
+{
+    constexpr uint32_t kRing = Dx12ImGuiOverlay::frame_ring_size;
+    constexpr uint32_t kLayerWidth = 1707u;
+    constexpr uint32_t kLayerHeight = 1067u;
+    std::vector<uint32_t> layer(static_cast<std::size_t>(kLayerWidth) * kLayerHeight);
+    uint32_t grey = 0u;
+    // Every picture is one opaque grey, a new one each time.
+    const auto update_layer = [&] {
+        grey = (grey + 7u) & 0xFFu;
+        std::fill(layer.begin(), layer.end(), 0xFF000000u | (grey * 0x010101u));
+        return overlay.set_compat_layer(reinterpret_cast<const uint8_t*>(layer.data()),
+                                        kLayerWidth, kLayerHeight, 0u);
+    };
+    const auto present_and_drain = [&] {
+        const HRESULT hr = dx12.swap_chain->Present(0u, 0u);
+        return FAILED(hr) ? hr : dx12.wait_for_gpu();
+    };
+    const auto fail_count = [&](const char* message) {
+        const Dx12ImGuiStats s = overlay.stats();
+        std::fprintf(stderr, "canvas uploads: buffers=%u frames=%llu last_hr=0x%08lX\n",
+                     overlay.canvas_upload_buffer_count(),
+                     static_cast<unsigned long long>(s.frames_rendered),
+                     static_cast<unsigned long>(s.last_hr));
+        return fail(message);
+    };
+
+    // Presents until the overlay has read one frame back, then compares one pixel of it.
+    const auto expect_red = [&](uint32_t x, uint32_t y, uint32_t red, const char* what) {
+        vise::core::Dx12ScreenshotResult shot{};
+        std::atomic<bool> captured{false};
+        std::thread reader([&] {
+            shot = overlay.capture_backbuffer(5000u);
+            captured.store(true);
+        });
+        HRESULT hr = S_OK;
+        while (SUCCEEDED(hr) && !captured.load()) {
+            hr = present_and_drain();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        reader.join();
+        if (FAILED(hr))
+            return fail_hr(what, hr);
+        const std::size_t at = (static_cast<std::size_t>(y) * shot.width + x) * 4u;
+        if (!shot.ok || x >= shot.width || y >= shot.height || shot.rgba.size() < at + 4u)
+            return fail(shot.error.empty() ? "backbuffer readback failed" : shot.error.c_str());
+        const int shown = shot.rgba[at];
+        if (std::abs(shown - static_cast<int>(red)) > 1) {
+            std::fprintf(stderr, "canvas uploads: %s: pixel is %d, expected %u\n", what, shown, red);
+            return fail("an uploaded picture is not on screen");
+        }
+        return 0;
+    };
+
+    // The canvases of the first frames are destroyed by now, only the layer is left.
+    HRESULT hr = present_and_drain();
+    if (FAILED(hr))
+        return fail_hr("Present (before canvas upload checks)", hr);
+    if (overlay.canvas_upload_buffer_count() != 1u)
+        return fail_count("the compat layer alone should hold one upload buffer");
+
+    state.layer_draw_enabled = true;
+    uint64_t frames_before = overlay.stats().frames_rendered;
+    for (uint32_t i = 0u; i < 10u; ++i) {
+        if (!update_layer())
+            return fail("set_compat_layer failed for a drained frame");
+        hr = present_and_drain();
+        if (FAILED(hr))
+            return fail_hr("Present (drained layer update)", hr);
+        if (overlay.canvas_upload_buffer_count() != 1u)
+            return fail_count("a finished upload buffer was not reused");
+    }
+    if (overlay.stats().frames_rendered != frames_before + 10u || FAILED(overlay.stats().last_hr) ||
+        state.layer_draws != 10u)
+        return fail_count("drained layer updates did not render ten frames");
+    if (const int rc = verify_device_healthy(dx12.device.Get(), "drained layer updates"); rc != 0)
+        return rc;
+
+    // Hold the queue so that every submitted overlay frame stays in flight.
+    {
+        ComPtr<ID3D12Fence> blocker;
+        hr = dx12.device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&blocker));
+        if (FAILED(hr))
+            return fail_hr("CreateFence (canvas upload blocker)", hr);
+        struct ReleaseGuard {
+            ID3D12Fence* fence;
+            ~ReleaseGuard() { (void)fence->Signal(1u); }
+        } release_blocker{blocker.Get()};
+        hr = dx12.command_queue->Wait(blocker.Get(), 1u);
+        if (FAILED(hr))
+            return fail_hr("ID3D12CommandQueue::Wait (canvas upload blocker)", hr);
+
+        frames_before = overlay.stats().frames_rendered;
+        for (uint32_t i = 0u; i < kRing + 2u; ++i) {
+            if (!update_layer())
+                return fail("set_compat_layer failed for an overlapping frame");
+            // More frames than DXGI queues: the overlay draws before DXGI refuses the Present.
+            hr = dx12.swap_chain->Present(0u, DXGI_PRESENT_DO_NOT_WAIT);
+            if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING)
+                return fail_hr("Present (overlapping layer update)", hr);
+            const uint32_t in_flight = i < kRing ? i + 1u : kRing;
+            if (overlay.stats().frames_rendered != frames_before + in_flight)
+                return fail_count("the frame ring did not bound the overlapping frames");
+            if (overlay.canvas_upload_buffer_count() != in_flight)
+                return fail_count("expected one upload buffer per overlapping layer update");
+        }
+    }
+    hr = dx12.wait_for_gpu();
+    if (FAILED(hr))
+        return fail_hr("wait_for_gpu after overlapping layer updates", hr);
+    if (const int rc = verify_device_healthy(dx12.device.Get(), "overlapping layer updates"); rc != 0)
+        return rc;
+
+    // The last two pictures came while the ring was full. The newest must reach the screen now.
+    if (const int rc = expect_red(400u, 225u, grey, "newest layer picture after the overlap"); rc != 0)
+        return rc;
+
+    for (uint32_t i = 0u; i < 10u; ++i) {
+        if (!update_layer())
+            return fail("set_compat_layer failed after the GPU caught up");
+        hr = present_and_drain();
+        if (FAILED(hr))
+            return fail_hr("Present (layer update after overlap)", hr);
+        if (overlay.canvas_upload_buffer_count() != kRing)
+            return fail_count("updates after the GPU caught up must reuse the existing buffers");
+    }
+
+    // A destroyed canvas gives its buffers back once the GPU has passed its last frame.
+    const std::vector<uint8_t> pixels(32u * 32u * 4u, 0xCCu);
+    const uint32_t canvas_id = overlay.create_canvas(32u, 32u);
+    if (canvas_id == 0u || !overlay.update_canvas(canvas_id, pixels.data(), pixels.size()))
+        return fail("could not create the canvas for the retire check");
+    if (overlay.canvas_upload_buffer_count() != kRing)
+        return fail_count("a canvas that was never drawn must not hold an upload buffer");
+    state.upload_canvas_id = canvas_id;
+    hr = present_and_drain();
+    if (FAILED(hr))
+        return fail_hr("Present (first draw of the retire canvas)", hr);
+    if (state.upload_canvas_draws != 1u || overlay.canvas_upload_buffer_count() != kRing + 1u)
+        return fail_count("the first draw of a canvas must add one upload buffer");
+    state.upload_canvas_id = 0u;
+    overlay.destroy_canvas(canvas_id);
+    if (overlay.canvas_upload_buffer_count() != kRing + 1u)
+        return fail_count("a destroyed canvas must keep its buffer until its retire fence completes");
+    for (int i = 0; i < 2; ++i) { // the first frame signals the retire fence, the second one frees
+        hr = present_and_drain();
+        if (FAILED(hr))
+            return fail_hr("Present (canvas retire)", hr);
+    }
+    if (overlay.canvas_upload_buffer_count() != kRing)
+        return fail_count("a retired canvas did not release its upload buffer");
+
+    // A canvas destroyed in the frame that first draws it still gets its upload.
+    state.one_frame_canvas = true;
+    if (const int rc = expect_red(8u, 8u, 0xFFu, "canvas that lived for one frame"); rc != 0)
+        return rc;
+    if (!state.one_frame_canvas || overlay.canvas_upload_buffer_count() != kRing + 1u)
+        return fail_count("a canvas that lived for one frame should hold one upload buffer");
+    state.one_frame_canvas = false;
+    hr = present_and_drain();
+    if (FAILED(hr))
+        return fail_hr("Present (after the last one-frame canvas)", hr);
+    if (overlay.canvas_upload_buffer_count() != kRing)
+        return fail_count("a canvas that lived for one frame did not release its upload buffer");
+    state.layer_draw_enabled = false;
+    return verify_device_healthy(dx12.device.Get(), "canvas upload buffers");
 }
 
 int run()
@@ -1050,6 +1242,20 @@ int run()
             state.canvas_destroyed =
                 !overlay.draw_canvas(state.canvas_id, 20.0f, 20.0f, 80.0f, 80.0f, 1.0f, 1.0f, 1.0f, 1.0f);
             state.canvas_id = 0u;
+        }
+        if (state.layer_draw_enabled && overlay.draw_compat_layer(0.0f, 0.0f, vw, vh))
+            ++state.layer_draws;
+        if (state.upload_canvas_id != 0u &&
+            overlay.draw_canvas(state.upload_canvas_id, 0.0f, 0.0f, 16.0f, 16.0f, 1.0f, 1.0f, 1.0f, 1.0f))
+            ++state.upload_canvas_draws;
+        if (state.one_frame_canvas) {
+            // Created, drawn and destroyed before the frame uploads anything.
+            const std::vector<uint8_t> white(16u * 16u * 4u, 0xFFu);
+            const uint32_t id = overlay.create_canvas(16u, 16u);
+            state.one_frame_canvas =
+                overlay.update_canvas(id, white.data(), white.size()) &&
+                overlay.draw_canvas(id, 0.0f, 0.0f, 16.0f, 16.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+            overlay.destroy_canvas(id);
         }
         const vise_draw_api_v1 draw = vise::core::make_public_overlay_draw_api(&overlay);
         state.px_api_present = draw.size >= sizeof(vise_draw_api_v1) && draw.draw_text_px != nullptr &&
@@ -1291,6 +1497,12 @@ int run()
             state.viewport_h_frame1 != static_cast<float>(kInitialHeight)) {
             return fail("live canvas creation/update/draw or viewport_size failed on frame 1");
         }
+        // The compat layer, the live canvas and the ABI 1.10 canvas were drawn for the first time.
+        const uint32_t upload_buffers = overlay.canvas_upload_buffer_count();
+        if (!state.abi110_canvas_ok || upload_buffers != 3u) {
+            std::fprintf(stderr, "frame1: %u upload buffers for 3 drawn canvases\n", upload_buffers);
+            return fail("a first canvas draw must allocate exactly one upload buffer per canvas");
+        }
     }
     {
         std::error_code ec;
@@ -1530,6 +1742,9 @@ int run()
         }
     }
 
+    if (const int rc = test_canvas_upload_buffers(overlay, dx12, state); rc != 0)
+        return rc;
+
     const uint32_t c_callbacks_before_uninstall = state.c_render_callbacks;
     const uint32_t cpp_callbacks_before_uninstall = state.cpp_render_callbacks;
 
@@ -1571,6 +1786,8 @@ int run()
 
     if (overlay.installed() || overlay.stats().imgui_initialized || overlay.stats().wndproc_hooked)
         return fail("overlay did not fully tear down after uninstall()");
+    if (overlay.canvas_upload_buffer_count() != 0u)
+        return fail("uninstall() left canvas upload buffers behind");
 
     const LONG_PTR restored_proc = GetWindowLongPtrW(window.hwnd, GWLP_WNDPROC);
     if (restored_proc != reinterpret_cast<LONG_PTR>(&test_window_proc))

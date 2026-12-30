@@ -258,6 +258,17 @@ constexpr std::uint64_t overlay_required_fence_for_frame(
     return latest_submitted_fence >= slot_fence ? latest_submitted_fence : slot_fence;
 }
 
+// A canvas upload buffer is marked with the fence value its frame will signal while that
+// frame is still being recorded. It is free once the GPU has passed that value. A value
+// above the latest submitted one belongs to a frame that was dropped before it reached the
+// queue (a failed HDR target, for one), so nothing reads that buffer and it is free too.
+constexpr bool overlay_canvas_upload_is_free(std::uint64_t busy_until,
+                                             std::uint64_t completed_fence,
+                                             std::uint64_t latest_submitted_fence) noexcept
+{
+    return busy_until <= completed_fence || busy_until > latest_submitted_fence;
+}
+
 // Kerosene and Streamline wrap IDXGISwapChain. The wrapper pointer and a
 // QueryInterface pointer can differ while IUnknown identity matches.
 constexpr bool same_swap_chain_identity(const void* bound,
@@ -632,6 +643,8 @@ public:
                          float u0, float v0, float u1, float v1,
                          float r, float g, float b, float a);
     uint32_t game_atlas_stores() const noexcept;
+    // Upload buffers that live and retired canvases hold right now.
+    uint32_t canvas_upload_buffer_count() const noexcept;
     // Uploads a linear BC7_UNORM static backdrop texture (e.g. from ttdb_ui.ttpf)
     // once and draws it with aspect-preserving right-bottom cover fit.
     bool upload_game_backdrop_bc7(uint32_t preset, const uint8_t* blocks,
@@ -764,6 +777,14 @@ private:
                              float w, float h, float r, float g, float b, float a);
     void rebuild_custom_fonts();
     void* find_custom_font(uint32_t font_id);
+    struct CanvasUpload {
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+        uint8_t* mapped = nullptr;
+        UINT64 busy_until = 0u; // fence value of the last frame that recorded a copy from this buffer
+    };
+    // Filled on demand. At most frame_ring_size overlay frames are in flight and a canvas
+    // copies at most once per frame, so it never needs more buffers than that.
+    using CanvasUploads = std::array<CanvasUpload, frame_ring_size>;
     struct LiveCanvas {
         uint32_t id = 0u;
         uint32_t width = 0u;
@@ -771,8 +792,8 @@ private:
         std::vector<uint8_t> staging;
         bool dirty = true;
         Microsoft::WRL::ComPtr<ID3D12Resource> texture;
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, max_buffers> upload_buffers{};
-        std::array<uint8_t*, max_buffers> upload_mapped{};
+        CanvasUploads uploads{};
+        UINT64 upload_bytes = 0u;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu{};
         D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu{};
@@ -794,8 +815,8 @@ private:
         bool needs_flush = false;
         bool resource_is_psr = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> texture;
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, max_buffers> upload_buffers{};
-        std::array<uint8_t*, max_buffers> upload_mapped{};
+        CanvasUploads uploads{};
+        UINT64 upload_bytes = 0u;
         D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu{};
         D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu{};
         UINT64 retire_fence = 0u;
@@ -803,7 +824,11 @@ private:
     bool ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept;
     uint32_t next_canvas_id_locked() noexcept;
     void retire_canvas_locked(std::vector<LiveCanvas>::iterator it);
-    bool flush_live_canvases(uint32_t frame_slot) noexcept;
+    bool create_canvas_upload(UINT64 bytes, CanvasUpload& out) noexcept;
+    CanvasUpload* acquire_canvas_upload(CanvasUploads& uploads, UINT64 bytes, UINT64 completed,
+                                        UINT64 latest_submitted) noexcept;
+    static void release_canvas_uploads(CanvasUploads& uploads) noexcept;
+    bool flush_live_canvases() noexcept;
     void release_canvas_gpu_resources() noexcept;
     void process_pending_screenshot() noexcept;
     void abort_pending_screenshot(const char* reason) noexcept;
