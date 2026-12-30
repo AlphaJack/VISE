@@ -693,6 +693,25 @@ void test_register_clone() {
           "other's vehicleinfostr is found");
     bad.sheets = {"hullinfo"};
     refused(bad, "a sheet the donor's model does not name");
+    bad = plain;
+    tmg::SetValue stock_key;
+    stock_key.name = "0xf0000001";
+    bad.set.emplace_back("0x0000999a", stock_key);
+    refused(bad, "a set of a key the clone writes itself");
+    // A name a package's own fragment adds is taken: `context` is the register with it.
+    const Bytes context = tmg::reg::merge(reg, {plain_frag});
+    check(throws([&] {
+              std::set<std::uint32_t> r;
+              (void)tmg::reg::clone_fragment(reg, plain, r, context);
+          }),
+          "a name a package's own fragment adds is refused");
+    tmg::CloneSpec beside = plain;
+    beside.as = "beside";
+    std::set<std::uint32_t> beside_keys;
+    Bytes beside_frag;
+    check(!throws([&] { beside_frag = tmg::reg::clone_fragment(reg, beside, beside_keys, context); }) &&
+              !throws([&] { (void)tmg::reg::merge(context, {beside_frag}); }),
+          "a clone beside a package's own fragment takes other keys");
     Bytes moved = reg;
     put32(moved, 0x2000u + 32u * 4u + 24u, 1160u);
     check(throws([&] {

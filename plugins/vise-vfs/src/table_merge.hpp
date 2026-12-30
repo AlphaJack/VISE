@@ -1639,8 +1639,10 @@ inline void check_layout(const Schemas& s) {
 }
 
 // Writes the `set` values whose field `type`'s schema has into `row`; marks them used.
+// A field at one of the `managed` offsets (keys and links the clone writes) is refused.
 inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
-                       const std::vector<std::pair<std::string, SetValue>>& set, Bytes& row, std::vector<bool>& used) {
+                       const std::vector<std::pair<std::string, SetValue>>& set, Bytes& row, std::vector<bool>& used,
+                       const std::vector<std::size_t>& managed) {
     const Schema& schema = s.at(type);
     for (std::size_t i = 0; i < set.size(); ++i) {
         const std::string& name = set[i].first;
@@ -1658,6 +1660,9 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
         ensure(hits.size() == 1u, "a field name given twice in the schema");
         const auto& f = *hits.front();
         const std::size_t at = f[1];
+        if (std::find(managed.begin(), managed.end(), at) != managed.end()) {
+            fail("field '" + name + "': the clone sets it itself");
+        }
         const auto wrong = [&name]() { fail("field '" + name + "': not a value of its type"); };
         switch (f[2]) {
         case kTypeEnum:
@@ -1708,14 +1713,39 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
 // `<as>_<donor key>`, then with `_1`, `_2`... when taken in `d` or in `reserved`, which
 // gets them), `as`'s name and model key, the vehicle's own sheets and handling id when
 // `spec.sheets` names them, and the `set` values. Whatever else the donor's rows point at
-// they share with it. Throws MergeError.
-[[nodiscard]] inline Bytes clone_fragment(View d, const CloneSpec& spec, std::set<std::uint32_t>& reserved) {
+// they share with it. `context`, when given, is the register with the packages' own
+// fragments added: its names and keys are taken too. Throws MergeError.
+[[nodiscard]] inline Bytes clone_fragment(View d, const CloneSpec& spec, std::set<std::uint32_t>& reserved,
+                                          View context = {}) {
     using namespace detail;
     const Schemas s = schemas(d);
     check_layout(s);
     const std::vector<Row> r = rows(d);
     const std::uint64_t from_id = name64(spec.from);
     const std::uint64_t as_id = name64(spec.as);
+    // Names and keys in `context` (the packages' own vehicles) are taken as well.
+    std::set<std::uint32_t> context_keys;
+    if (!context.empty()) {
+        const Schemas cs = schemas(context);
+        check_layout(cs);
+        const std::vector<Row> cr = rows(context);
+        for (const std::size_t g : rows_of(context, cr, cs, kGroup)) {
+            ensure(u64(context, g + kGroupModel) != as_id, "the register has a vehicle of that name already");
+            context_keys.insert(u32(context, g + kKey));
+        }
+        for (const std::size_t a : rows_of(context, cr, cs, kAppearance)) {
+            context_keys.insert(u32(context, a + kKey));
+            context_keys.insert(u32(context, a + kAppearanceFamily));
+        }
+        for (const std::size_t p : rows_of(context, cr, cs, kPreset)) {
+            context_keys.insert(u32(context, p + kKey));
+            context_keys.insert(u32(context, p + kPresetFamily));
+        }
+        for (const std::size_t m : rows_of(context, cr, cs, kModel)) {
+            ensure(ascii_lower(string_at(context, cr, u64(context, m + kModelName))) != ascii_lower(spec.as),
+                   "the register has a model of that name already");
+        }
+    }
     const std::vector<std::size_t> groups = rows_of(d, r, s, kGroup);
     const std::vector<std::size_t> appearances_all = rows_of(d, r, s, kAppearance);
     const std::vector<std::size_t> presets_all = rows_of(d, r, s, kPreset);
@@ -1763,6 +1793,7 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
 
     // New keys for the family, the appearances and the presets.
     std::set<std::uint32_t> taken = reserved;
+    taken.insert(context_keys.begin(), context_keys.end());
     for (const std::size_t g : groups) {
         taken.insert(u32(d, g + kKey));
     }
@@ -1822,7 +1853,11 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
         put32(row, kKey, key(u32(row, kKey)));
         put32(row, kAppearanceFamily, key(family));
         handling(row, kAppearanceHandling, "appearance");
-        apply_sets(d, s, kAppearance, spec.set, row, used);
+        std::vector<std::size_t> managed{kKey, kAppearanceFamily};
+        if (own_handling) {
+            managed.push_back(kAppearanceHandling);
+        }
+        apply_sets(d, s, kAppearance, spec.set, row, used, managed);
         append(appearance_block, row);
     }
     Bytes preset_block;
@@ -1886,7 +1921,11 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
         put32(keys, at.front(), vc::joaat(spec.as + "_" + sheet));
     }
     handling(model_row, kModelHandling, "model");
-    apply_sets(d, s, kModel, spec.set, model_row, used);
+    std::vector<std::size_t> model_managed{kModelName};
+    if (own_handling) {
+        model_managed.push_back(kModelHandling);
+    }
+    apply_sets(d, s, kModel, spec.set, model_row, used, model_managed);
     for (std::size_t i = 0; i < used.size(); ++i) {
         if (!used[i]) {
             fail("set: no field '" + spec.set[i].first + "' in the model or appearance rows");
@@ -2863,31 +2902,64 @@ inline std::string StockRef::describe() const {
             }
         }
         if (info != nullptr && info->kind == Kind::Register && !t.fragments.empty()) {
-            std::vector<Bytes> frags;
-            std::vector<std::string> ids;
-            // Keys and names the clones gave, so two clones never share one.
-            std::set<std::uint32_t> clone_keys;
-            std::map<std::string, std::string> clone_names;
-            for (const Contribution& f : t.fragments) {
+            // The packages' own fragments are checked first; the clones are then checked
+            // against the register with them added (`context`), so a clone never takes a
+            // name or key one of them adds. The order of the merge stays the packages'.
+            std::vector<std::optional<Bytes>> checked(t.fragments.size());
+            std::vector<Bytes> own;
+            for (std::size_t i = 0; i < t.fragments.size(); ++i) {
+                const Contribution& f = t.fragments[i];
+                if (f.clone) {
+                    continue;
+                }
                 try {
-                    Bytes bytes = f.bytes;
-                    if (f.clone) {
-                        if (const auto it = clone_names.find(f.clone->as); it != clone_names.end()) {
-                            detail::fail("'" + f.clone->as + "' is cloned by " + it->second + " already");
-                        }
-                        std::set<std::uint32_t> keys = clone_keys;
-                        bytes = reg::clone_fragment(cur, *f.clone, keys);
-                        reg::check_fragment(cur, bytes);
-                        clone_keys = std::move(keys);
-                        clone_names.emplace(f.clone->as, f.package);
-                    } else {
-                        reg::check_fragment(cur, bytes);
-                    }
-                    frags.push_back(std::move(bytes));
-                    ids.push_back(f.package);
+                    reg::check_fragment(cur, f.bytes);
+                    checked[i] = f.bytes;
+                    own.push_back(f.bytes);
                 } catch (const std::exception& ex) {
                     ++report.skipped;
                     report.note(f.label + ": " + ex.what() + "; skipped");
+                }
+            }
+            Bytes context;
+            const bool any_clone = std::any_of(t.fragments.begin(), t.fragments.end(),
+                                               [](const Contribution& f) { return f.clone.has_value(); });
+            if (any_clone && !own.empty()) {
+                try {
+                    context = reg::merge(cur, own);
+                } catch (const std::exception&) {
+                    context.clear();  // the merge below reports it
+                }
+            }
+            // Keys and names the clones gave, so two clones never share one.
+            std::set<std::uint32_t> clone_keys;
+            std::map<std::string, std::string> clone_names;
+            for (std::size_t i = 0; i < t.fragments.size(); ++i) {
+                const Contribution& f = t.fragments[i];
+                if (!f.clone) {
+                    continue;
+                }
+                try {
+                    if (const auto it = clone_names.find(f.clone->as); it != clone_names.end()) {
+                        detail::fail("'" + f.clone->as + "' is cloned by " + it->second + " already");
+                    }
+                    std::set<std::uint32_t> keys = clone_keys;
+                    Bytes bytes = reg::clone_fragment(cur, *f.clone, keys, context);
+                    reg::check_fragment(cur, bytes);
+                    clone_keys = std::move(keys);
+                    clone_names.emplace(f.clone->as, f.package);
+                    checked[i] = std::move(bytes);
+                } catch (const std::exception& ex) {
+                    ++report.skipped;
+                    report.note(f.label + ": " + ex.what() + "; skipped");
+                }
+            }
+            std::vector<Bytes> frags;
+            std::vector<std::string> ids;
+            for (std::size_t i = 0; i < t.fragments.size(); ++i) {
+                if (checked[i]) {
+                    frags.push_back(std::move(*checked[i]));
+                    ids.push_back(t.fragments[i].package);
                 }
             }
             if (!frags.empty()) {
