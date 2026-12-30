@@ -155,6 +155,7 @@ void test_config_parser() {
     check(defaults.stream_dir == "mods/stream", "default cfg.stream_dir == mods/stream");
     check(defaults.enable_package_assets, "default cfg.enable_package_assets == true");
     check(defaults.enable_table_merge, "default cfg.enable_table_merge == true");
+    check(defaults.enable_stock_entries, "default cfg.enable_stock_entries == true");
     check(defaults.packages_dir == "packages", "default cfg.packages_dir == packages");
 
     const char* sample = R"(
@@ -185,12 +186,14 @@ max_files = 1024
 
     const auto toggled = vise_vfs::parse_config_text(
         "[vfs]\nenable_xml_patches = off\nlog_patch_conflicts = 0\nlog_meta_paths = true\n"
-        "enable_package_assets = false\npackages_dir = \"custom/packages\"\nenable_table_merge = no\n");
+        "enable_package_assets = false\npackages_dir = \"custom/packages\"\nenable_table_merge = no\n"
+        "enable_stock_entries = off\n");
     check(!toggled.enable_xml_patches, "enable_xml_patches parses off");
     check(!toggled.log_patch_conflicts, "log_patch_conflicts parses 0");
     check(toggled.log_meta_paths, "log_meta_paths parses true");
     check(!toggled.enable_package_assets, "enable_package_assets parses false");
     check(!toggled.enable_table_merge, "enable_table_merge parses no");
+    check(!toggled.enable_stock_entries, "enable_stock_entries parses off");
     check(toggled.packages_dir == "custom/packages", "packages_dir parses with quotes stripped");
 
     const auto meta_off = vise_vfs::parse_config_text("[other]\nlog_meta_paths = true\n[vfs]\nlog_meta_paths = false\n");
