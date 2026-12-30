@@ -1775,6 +1775,8 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     gpu_wait_timeout_noted_.store(false, std::memory_order_relaxed);
     frames_rendered_.store(0u, std::memory_order_relaxed);
     present_calls_.store(0u, std::memory_order_relaxed);
+    presents_serviced_.store(0u, std::memory_order_relaxed);
+    output_window_destroyed_.store(false, std::memory_order_relaxed);
     execute_lists_calls_.store(0u, std::memory_order_relaxed);
     width_.store(0u, std::memory_order_relaxed);
     height_.store(0u, std::memory_order_relaxed);
@@ -2069,6 +2071,11 @@ Dx12ImGuiStats Dx12ImGuiOverlay::stats() const noexcept
     Dx12ImGuiStats out{};
     out.frames_rendered = frames_rendered_.load(std::memory_order_relaxed);
     out.present_calls = present_calls_.load(std::memory_order_relaxed);
+    // A hook whose output window was destroyed cannot draw until it has a window again.
+    // Its earlier presents stop counting, as for a hook that never presented.
+    out.presents_serviced = output_window_destroyed_.load(std::memory_order_acquire)
+        ? 0u
+        : presents_serviced_.load(std::memory_order_relaxed);
     out.execute_lists_calls = execute_lists_calls_.load(std::memory_order_relaxed);
     out.width = width_.load(std::memory_order_relaxed);
     out.height = height_.load(std::memory_order_relaxed);
@@ -4197,6 +4204,7 @@ void Dx12ImGuiOverlay::hook_wndproc(HWND hwnd) noexcept
     g_orig_wndproc = original_wndproc_;
     g_wndproc_overlay = this;
     wndproc_hooked_.store(true, std::memory_order_release);
+    output_window_destroyed_.store(false, std::memory_order_release);
 }
 
 void Dx12ImGuiOverlay::unhook_wndproc() noexcept
@@ -5068,6 +5076,16 @@ HRESULT Dx12ImGuiOverlay::ensure_hdr_targets(uint32_t width,
     return S_OK;
 }
 
+Dx12ClientSize Dx12ImGuiOverlay::output_client_size() const noexcept
+{
+    RECT client{};
+    if (hwnd_ == nullptr || !IsWindow(hwnd_) || !GetClientRect(hwnd_, &client))
+        return {Dx12ClientSizeKind::minimized, 0u, 0u};
+    return classify_overlay_client_size(
+        static_cast<int64_t>(client.right) - static_cast<int64_t>(client.left),
+        static_cast<int64_t>(client.bottom) - static_cast<int64_t>(client.top));
+}
+
 bool Dx12ImGuiOverlay::should_render_frame() const noexcept
 {
     if (visible_.load(std::memory_order_acquire))
@@ -5111,15 +5129,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
             return reason;
     }
 
-    if (hwnd_ == nullptr || !IsWindow(hwnd_))
-        return S_FALSE;
-
-    RECT client{};
-    if (!GetClientRect(hwnd_, &client))
-        return S_FALSE;
-    const Dx12ClientSize client_size = classify_overlay_client_size(
-        static_cast<int64_t>(client.right) - static_cast<int64_t>(client.left),
-        static_cast<int64_t>(client.bottom) - static_cast<int64_t>(client.top));
+    const Dx12ClientSize client_size = output_client_size();
     if (client_size.kind != Dx12ClientSizeKind::usable) {
         if (client_size.kind == Dx12ClientSizeKind::bogus) {
             note_cycle_once(
@@ -5844,8 +5854,14 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
     } else if (should_render_frame()) {
         const HRESULT render_hr = render_imgui_frame();
         last_hr_.store(render_hr, std::memory_order_relaxed);
+        // S_OK means drawn, or no geometry to draw. S_FALSE is a draw that was skipped.
+        if (render_hr == S_OK)
+            presents_serviced_.fetch_add(1u, std::memory_order_relaxed);
         if (is_dxgi_device_lost(render_hr))
             handle_device_lost(render_hr);
+    } else if (output_client_size().kind == Dx12ClientSizeKind::usable) {
+        // Nothing asks to draw: the hook is alive and could have drawn into this present.
+        presents_serviced_.fetch_add(1u, std::memory_order_relaxed);
     }
 
     if (screenshot_pending_.load(std::memory_order_acquire) &&
@@ -5994,8 +6010,15 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
         }
     }
 
-    if (message == WM_NCDESTROY)
+    if (message == WM_NCDESTROY) {
+        {
+            // Under the lock, so a hook onto another window that ran meanwhile stays unmarked.
+            SrwSharedLock lock(g_wndproc_lock);
+            if (hwnd_ == hwnd)
+                output_window_destroyed_.store(true, std::memory_order_release);
+        }
         unhook_wndproc();
+    }
 
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
     if (message != WM_NCDESTROY &&

@@ -50,28 +50,57 @@ enum class ExternalHudMode : std::uint8_t {
     return false;
 }
 
-// How many external polls with an unchanged DX12 present count mean the
+// How many external polls with no present serviced by the DX12 hook mean the
 // in-process hook is not the picture on screen (LMB 0.9.1 binds the Luau HUD
 // bridge, then presents the menu on a different swap chain).
 inline constexpr std::uint32_t kExternalHudIdlePolls = 30u;
 
-// `idle_polls` is how many polls have seen the same `frames_rendered`.
-// A DX12 hook that never presents gives the menu overlay the HUD. Once that
-// hook does present, it owns the HUD again. Frame-gen external mode (no DX12
-// hook) stays external.
+// `presents_serviced` is Dx12ImGuiStats::presents_serviced: presents the overlay
+// drew into, or could have drawn into and had nothing to draw for. Frames drawn
+// would not do, because a healthy hook with an idle HUD draws none. `idle_polls`
+// is how many polls have seen the same count.
+// A DX12 hook that never services a present gives the menu overlay the HUD.
+// Once that hook does service one, it owns the HUD again. The count also reads
+// 0 after the hook's output window was destroyed, so that hook hands over too.
+// A hook that stops servicing presents on a live window keeps the HUD.
+// Frame-gen external mode (no DX12 hook) stays external.
 [[nodiscard]] constexpr ExternalHudMode external_hud_mode_after_present_sample(
     ExternalHudMode mode,
-    std::uint64_t frames_rendered,
+    std::uint64_t presents_serviced,
     std::uint32_t idle_polls,
     bool promoted_because_idle) noexcept
 {
-    if (mode == ExternalHudMode::dx12_active && frames_rendered == 0u &&
+    if (mode == ExternalHudMode::dx12_active && presents_serviced == 0u &&
         idle_polls >= kExternalHudIdlePolls)
         return ExternalHudMode::external_active;
-    if (mode == ExternalHudMode::external_active && promoted_because_idle && frames_rendered > 0u)
+    if (mode == ExternalHudMode::external_active && promoted_because_idle && presents_serviced > 0u)
         return ExternalHudMode::dx12_active;
     return mode;
 }
+
+// What the external polls remember about the in-process hook. Takes one sample
+// of its serviced-present count per poll and returns the mode to be in.
+struct ExternalHudPresentWatch {
+    std::uint64_t seen = 0u;
+    std::uint32_t idle_polls = 0u;
+    bool promoted_because_idle = false;
+
+    [[nodiscard]] constexpr ExternalHudMode sample(ExternalHudMode mode,
+                                                   std::uint64_t presents_serviced) noexcept
+    {
+        if (presents_serviced != seen) {
+            seen = presents_serviced;
+            idle_polls = 0u;
+        } else if (idle_polls < kExternalHudIdlePolls) {
+            ++idle_polls;
+        }
+        const ExternalHudMode next = external_hud_mode_after_present_sample(
+            mode, presents_serviced, idle_polls, promoted_because_idle);
+        if (next != mode)
+            promoted_because_idle = next == ExternalHudMode::external_active;
+        return next;
+    }
+};
 
 class ExternalHudBuffer;
 

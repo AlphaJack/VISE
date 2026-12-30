@@ -339,28 +339,20 @@ public:
             buffer.set_viewport_size(io_poll->viewport_width, io_poll->viewport_height);
 
         if (attached_.load(std::memory_order_acquire)) {
-            std::uint64_t frames = 0u;
+            std::uint64_t presents_serviced = 0u;
             bool have_overlay = false;
             {
                 std::lock_guard<std::mutex> overlay_lock(g_active_overlay_mutex);
                 if (g_active_dx12_overlay != nullptr) {
                     have_overlay = true;
-                    frames = g_active_dx12_overlay->stats().frames_rendered;
+                    presents_serviced = g_active_dx12_overlay->stats().presents_serviced;
                 }
             }
             if (have_overlay) {
-                if (frames != dx12_frames_seen_) {
-                    dx12_frames_seen_ = frames;
-                    dx12_idle_polls_ = 0u;
-                } else if (dx12_idle_polls_ < vise::core::kExternalHudIdlePolls) {
-                    ++dx12_idle_polls_;
-                }
-                const auto next = vise::core::external_hud_mode_after_present_sample(
-                    buffer.mode(), frames, dx12_idle_polls_, hud_promoted_from_idle_dx12_);
-                if (next != buffer.mode()) {
-                    hud_promoted_from_idle_dx12_ = next == vise::core::ExternalHudMode::external_active;
+                const auto mode = buffer.mode();
+                const auto next = dx12_present_watch_.sample(mode, presents_serviced);
+                if (next != mode)
                     buffer.set_mode(next);
-                }
             }
         }
 
@@ -472,9 +464,7 @@ private:
     uint64_t image_base_ = 0u;
     vise::core::GameUiRuntime* game_ui_ = nullptr;
     vise::core::ExternalHudCaptureContext capture_{};
-    std::uint64_t dx12_frames_seen_ = 0u;
-    std::uint32_t dx12_idle_polls_ = 0u;
-    bool hud_promoted_from_idle_dx12_ = false;
+    vise::core::ExternalHudPresentWatch dx12_present_watch_{};
 };
 
 ExternalHudHost& external_hud_host() noexcept
