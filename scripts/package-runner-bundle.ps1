@@ -501,6 +501,17 @@ if ($includeVfsBool) {
             Bytes      = $null
             IsPeX64    = $true
         })
+        $tableMergeHelperPath = Join-Path $BuildRoot "plugins/vise-vfs/$Config/vise_table_merge.dll"
+        if (Test-Path -LiteralPath $tableMergeHelperPath -PathType Leaf) {
+            $items.Add([PSCustomObject]@{
+                RelPath    = 'plugins/vise_table_merge.dll'
+                SourcePath = $tableMergeHelperPath
+                Bytes      = $null
+                IsPeX64    = $true
+            })
+        } else {
+            Write-Warning "vise_table_merge.dll not found at '$tableMergeHelperPath'; table merge helper omitted from runner bundle."
+        }
         $items.Add([PSCustomObject]@{
             RelPath    = 'mods/README.txt'
             SourcePath = $null

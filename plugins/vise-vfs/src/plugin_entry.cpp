@@ -6,7 +6,6 @@
 #include "runtime_shutdown.hpp"
 #include "stream_hook.hpp"
 #include "stream_index.hpp"
-#include "table_merge.hpp"
 #include "vfs_config.hpp"
 #include "vfs_index.hpp"
 #include "xml_patch_store.hpp"
@@ -15,6 +14,7 @@
 #include <vise.hpp>
 #include <vise/mod_package.hpp>
 #include <vise_startup_vfs.h>
+#include <vise_table_merge_abi.h>
 #include <vise_vfs_anim.h>
 
 static vise_vfs::AnimStreamCatalog g_anim_catalog{};
@@ -275,9 +275,11 @@ struct VfsRuntime {
     // Merged tables the title opens by path, in mods/.vise_cache/table-paths/ and served as
     // the first package overrides root. Title thread only.
     bool table_paths_served = false;
-    // The stock entries the merge read from the game folder, kept across Rescans.
-    bool stock_source_logged = false;
-    std::map<std::string, std::pair<std::vector<std::uint8_t>, std::string>> stock_entries;
+#ifdef _WIN32
+    HMODULE table_merge_dll = nullptr;
+    vise_table_merge_run_v1_fn table_merge_run_fn = nullptr;
+    bool table_merge_dll_missing_logged = false;
+#endif
     vise_vfs::VfsConfig config{};
     vise_vfs::VfsIndex index{};
     vise_vfs::XmlPatchStore patch_store{};
@@ -815,12 +817,17 @@ void log_patch_scan(VfsRuntime& rt, const vise_vfs::PatchScanStats& st) {
     }
 }
 
+struct PackageTablesRoot {
+    std::string package_id;
+    std::filesystem::path tables_dir;
+};
+
 struct PackageVfsRoots {
     std::vector<std::filesystem::path> overrides;
     std::vector<std::filesystem::path> stream;
     std::vector<vise_vfs::xml_presets::PresetRoot> patches;
     std::vector<vise_vfs::byte_ranges::PackageRanges> ranges;
-    std::vector<vise_vfs::table_merge::PackageTables> tables;
+    std::vector<PackageTablesRoot> tables;
 };
 
 PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
@@ -851,7 +858,7 @@ PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
             roots.ranges.push_back(vise_vfs::byte_ranges::PackageRanges{entry.id, std::move(dir)});
         }
         if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "tables"); !dir.empty()) {
-            roots.tables.push_back(vise_vfs::table_merge::PackageTables{entry.id, std::move(dir)});
+            roots.tables.push_back(PackageTablesRoot{entry.id, std::move(dir)});
         }
     }
     return roots;
@@ -955,13 +962,63 @@ void scan_byte_ranges(VfsRuntime& rt, const std::vector<vise_vfs::byte_ranges::P
     install_range_hooks(rt);
 }
 
-bool has_title_exe(const std::filesystem::path& dir) {
-    std::error_code ec;
-    return dir.is_absolute() && std::filesystem::is_regular_file(dir / vise_vfs::rpf9::Title::kExeName, ec);
+constexpr const char* kTitleExeName = "game_scarlett_master.exe";
+
+std::string path_to_utf8(const std::filesystem::path& p) {
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
+bool has_title_exe(const std::filesystem::path& dir) {
+    std::error_code ec;
+    return dir.is_absolute() && std::filesystem::is_regular_file(dir / kTitleExeName, ec);
+}
+
+void VISE_TMG_CALL on_table_merge_log(void* user, int32_t level, const char* message_utf8) {
+    auto* rt = static_cast<VfsRuntime*>(user);
+    if (rt == nullptr || message_utf8 == nullptr) return;
+    const vise_log_level_t lv = level >= 2 ? VISE_LOG_ERROR : (level == 1 ? VISE_LOG_WARN : VISE_LOG_INFO);
+    log_msg(rt->host, lv, message_utf8);
+}
+
+#ifdef _WIN32
+vise_table_merge_run_v1_fn resolve_table_merge_helper(VfsRuntime& rt) {
+    if (rt.table_merge_run_fn != nullptr) {
+        return rt.table_merge_run_fn;
+    }
+    const std::filesystem::path dll_path = rt.plugin_dir / L"vise_table_merge.dll";
+    HMODULE mod = LoadLibraryW(dll_path.c_str());
+    if (mod == nullptr) {
+        mod = LoadLibraryW(L"vise_table_merge.dll");
+    }
+    if (mod == nullptr) {
+        if (!rt.table_merge_dll_missing_logged) {
+            rt.table_merge_dll_missing_logged = true;
+            log_msg(rt.host, VISE_LOG_WARN,
+                    "[vise-vfs] table merge: helper vise_table_merge.dll not found next to vise-vfs.asi; skipping table merge");
+        }
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<vise_table_merge_run_v1_fn>(
+        GetProcAddress(mod, "vise_table_merge_run_v1"));
+    if (fn == nullptr) {
+        FreeLibrary(mod);
+        if (!rt.table_merge_dll_missing_logged) {
+            rt.table_merge_dll_missing_logged = true;
+            log_msg(rt.host, VISE_LOG_WARN,
+                    "[vise-vfs] table merge: vise_table_merge.dll missing vise_table_merge_run_v1 export");
+        }
+        return nullptr;
+    }
+    rt.table_merge_dll = mod;
+    rt.table_merge_run_fn = fn;
+    return fn;
+}
+#endif
+
 // Merges the packages' shared-table contributions into copies of the stock entries,
-// read from the title's own archives, and writes them to mods/.vise_cache/tables/.
+// read from the title's own archives via the companion vise_table_merge.dll helper,
+// and writes them to mods/.vise_cache/tables/.
 // Returns the package stream roots with that folder first when it serves anything, so
 // a merged table wins over a package's whole copy and loses to a loose mods/stream/ file.
 // Where the merged tables the title opens by path go (a Layer 1 root: <mount>/<path>).
@@ -981,102 +1038,82 @@ std::vector<std::filesystem::path> override_roots(const VfsRuntime& rt,
 }
 
 std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfsRoots& roots, const char* label) {
-    namespace tmg = vise_vfs::table_merge;
     std::vector<std::filesystem::path> stream = roots.stream;
     const std::filesystem::path out_dir = rt.mods_dir / ".vise_cache" / "tables";
-    std::vector<tmg::BuiltEntry> built;
-    tmg::LoadReport report;
-    if (rt.config.enable_table_merge && !roots.tables.empty()) {
+    const std::filesystem::path paths_dir = table_paths_dir(rt);
+    const bool had_any = rt.tables_served || rt.table_paths_served;
+    const bool need_helper = (rt.config.enable_table_merge && !roots.tables.empty()) || had_any;
+    if (!need_helper) {
+        std::error_code ec;
+        if (std::filesystem::exists(out_dir, ec) && !vise::mod_package::is_link_or_reparse_point(out_dir)) {
+            std::filesystem::remove_all(out_dir, ec);
+        }
+        if (std::filesystem::exists(paths_dir, ec) && !vise::mod_package::is_link_or_reparse_point(paths_dir)) {
+            std::filesystem::remove_all(paths_dir, ec);
+        }
+        rt.tables_served = false;
+        rt.table_paths_served = false;
+        return stream;
+    }
+
+    if (rt.config.enable_table_merge && !roots.tables.empty() && rt.title_root.empty()) {
+        std::string tried;
+        rt.title_root = find_title_root(rt, tried);
         if (rt.title_root.empty()) {
-            std::string tried;
-            rt.title_root = find_title_root(rt, tried);
-            if (rt.title_root.empty()) {
-                log_msg(rt.host, VISE_LOG_WARN,
-                        "[vise-vfs] table merge: game folder not found; set VISE_GAME_DIR to it; tried:" + tried);
-            }
-        }
-        if (!rt.title_root.empty() && !rt.stock_source_logged) {
-            rt.stock_source_logged = true;
-            if (has_title_exe(rt.title_root)) {
-                log_msg(rt.host, VISE_LOG_INFO,
-                        "[vise-vfs] table merge: stock entries from " + tmg::detail::path_utf8(rt.title_root));
-            } else {
-                log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] table merge: no game_scarlett_master.exe in " +
-                                                    tmg::detail::path_utf8(rt.title_root));
-            }
-        }
-        // The title's archives are opened only for entries not read before.
-        std::unique_ptr<vise_vfs::rpf9::Title> title;
-        const tmg::StockReader stock = [&rt, &title](const tmg::StockRef& ref, tmg::Bytes& loose, std::string& ext,
-                                                     std::string& why) {
-            const std::string key = ref.describe() + "/0x" + tmg::detail::hex64(ref.entry);
-            if (const auto it = rt.stock_entries.find(key); it != rt.stock_entries.end()) {
-                loose = it->second.first;
-                ext = it->second.second;
-                return true;
-            }
-            if (!has_title_exe(rt.title_root)) {
-                why = "game folder not found";
-                return false;
-            }
-            if (!title) {
-                title = std::make_unique<vise_vfs::rpf9::Title>(rt.title_root);
-            }
-            if (!tmg::title_reader(*title, tmg::kMaxFileBytes)(ref, loose, ext, why)) {
-                return false;
-            }
-            rt.stock_entries.emplace(key, std::make_pair(loose, ext));
-            return true;
-        };
-        try {
-            built = tmg::load(roots.tables, stock, report);
-        } catch (const std::exception& ex) {
-            log_msg(rt.host, VISE_LOG_WARN, std::string("[vise-vfs] table merge (") + label + "): failed (" +
-                                                ex.what() + "); no merged tables served");
-            built.clear();
-        }
-    }
-    // Tables the title opens by path go to a Layer 1 root, the others to a stream root.
-    std::vector<tmg::BuiltEntry> by_path;
-    for (auto it = built.begin(); it != built.end();) {
-        if (it->by_path()) {
-            by_path.push_back(std::move(*it));
-            it = built.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    std::string error;
-    bool published = false;
-    try {
-        published = tmg::publish(out_dir, built, error) && tmg::publish(table_paths_dir(rt), by_path, error);
-    } catch (const std::exception& ex) {
-        error = ex.what();
-    }
-    if (!published) {
-        log_msg(rt.host, VISE_LOG_WARN, std::string("[vise-vfs] table merge (") + label +
-                                            "): cannot write mods/.vise_cache (" + error +
-                                            "); no merged tables served");
-        built.clear();
-        by_path.clear();
-    }
-    rt.table_paths_served = !by_path.empty();
-    const bool had = rt.tables_served;
-    rt.tables_served = !built.empty();
-    if (report.manifests > 0u || had) {
-        const bool problems = report.skipped > 0u || report.bad_manifests > 0u;
-        log_msg(rt.host, problems ? VISE_LOG_WARN : VISE_LOG_INFO, tmg::format_summary(report, label));
-        for (const std::string& line : report.built) {
-            log_msg(rt.host, VISE_LOG_INFO, "[vise-vfs] table merge: " + line);
-        }
-        for (const std::string& message : report.messages) {
-            log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] table merge: " + message);
-        }
-        if (report.dropped_messages > 0u) {
             log_msg(rt.host, VISE_LOG_WARN,
-                    "[vise-vfs] table merge: " + std::to_string(report.dropped_messages) + " more line(s) not shown");
+                    "[vise-vfs] table merge: game folder not found; set VISE_GAME_DIR to it; tried:" + tried);
         }
     }
+
+#ifdef _WIN32
+    auto run_fn = resolve_table_merge_helper(rt);
+    if (run_fn == nullptr) {
+        rt.tables_served = false;
+        rt.table_paths_served = false;
+        return stream;
+    }
+
+    const std::string title_root_u8 = path_to_utf8(rt.title_root);
+    const std::string out_dir_u8 = path_to_utf8(out_dir);
+    const std::string paths_dir_u8 = path_to_utf8(paths_dir);
+    std::vector<std::string> dir_storage;
+    dir_storage.reserve(roots.tables.size());
+    std::vector<vise_table_merge_pkg_v1> pkg_views;
+    pkg_views.reserve(roots.tables.size());
+    for (const auto& p : roots.tables) {
+        dir_storage.push_back(path_to_utf8(p.tables_dir));
+    }
+    for (size_t i = 0; i < roots.tables.size(); ++i) {
+        pkg_views.push_back(vise_table_merge_pkg_v1{
+            roots.tables[i].package_id.c_str(),
+            dir_storage[i].c_str(),
+        });
+    }
+
+    vise_table_merge_request_v1 req{};
+    req.struct_size = sizeof(req);
+    req.abi_version = VISE_TABLE_MERGE_ABI_VERSION;
+    req.title_root_utf8 = title_root_u8.c_str();
+    req.out_dir_utf8 = out_dir_u8.c_str();
+    req.table_paths_dir_utf8 = paths_dir_u8.c_str();
+    req.label_utf8 = label;
+    req.packages = pkg_views.empty() ? nullptr : pkg_views.data();
+    req.package_count = pkg_views.size();
+    req.enable_table_merge = rt.config.enable_table_merge ? 1 : 0;
+    req.had_tables_served = had_any ? 1 : 0;
+    req.log_fn = &on_table_merge_log;
+    req.log_user = &rt;
+
+    vise_table_merge_result_v1 res{};
+    res.struct_size = sizeof(res);
+    const int32_t ok = run_fn(&req, &res);
+    rt.tables_served = (ok != 0 && res.tables_served != 0);
+    rt.table_paths_served = (ok != 0 && res.table_paths_served != 0);
+#else
+    rt.tables_served = false;
+    rt.table_paths_served = false;
+#endif
+
     if (rt.tables_served) {
         stream.insert(stream.begin(), out_dir);
     }
@@ -1967,6 +2004,13 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
             vise::Host(host).unregister_tick(runtime.tick_handle);
             runtime.tick_handle = {};
         }
+#ifdef _WIN32
+        runtime.table_merge_run_fn = nullptr;
+        if (runtime.table_merge_dll != nullptr) {
+            FreeLibrary(runtime.table_merge_dll);
+            runtime.table_merge_dll = nullptr;
+        }
+#endif
         if (log_status && (runtime.hook.installed() || runtime.stream_hook.installed())) {
             try {
                 log_status_snapshot(runtime);
