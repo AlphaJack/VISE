@@ -148,6 +148,10 @@ title's own Settings screen (native tabs, section headers, switches, int/float s
 lists, action rows, bottom descriptions, sounds, Restore Default / Restore All, and the stock
 Settings backdrop) without installing competing hooks or embedding game RVAs in plugins.
 
+Start with the [one-switch plugin](../../README.md#add-native-settings-to-a-c-mod).
+For multiple tabs, retries, older hosts and C++/Luau persistence, follow the
+[advanced settings guide](advanced-settings.md).
+
 ### C ABI (`vise_gameui_api_v1`)
 
 Check `vise_gameui_api_v1.size` before calling the appended `settings_page_*` functions

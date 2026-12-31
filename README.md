@@ -429,6 +429,10 @@ the pause menu and open another mod before your next script tick. Releasing the 
 immediately gives its rows back to the shared pool of 512. Keep the pause entry registered
 so players can reopen the page with their last values.
 
+For a multi-tab mod, follow the **[advanced settings guide](docs/ui/advanced-settings.md)**.
+It covers sliders and lists, repeated visits while paused, older hosts, failed reads and
+cleanup, and saving edits from C++ or Luau. The example below covers one in-memory switch.
+
 <details>
 <summary><strong>Windows C++20 example — add an Enabled switch and remember it between visits</strong></summary>
 
@@ -683,6 +687,7 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 - [Luau Mod Starter Pack & Helper Library](scripts/examples/README.md) — [`scripts/lib/`](scripts/lib/) stdlib + all showcase `.luau` mods and hotkeys
 - [Native Game UI Reference (`vise_gameui_api_v1` / `vise.gameui`)](docs/ui/README.md) — Native HUD notices, prompts, pictures, alert pages, pause/settings rows, phone wallpaper/apps, and radio wheel integration
 - [Add native settings to a C++ mod](#add-native-settings-to-a-c-mod) — Register a VISE Plugins entry, open a settings page and read changes while paused
+- [Advanced native settings](docs/ui/advanced-settings.md) — Manage multiple tabs, batch edits, support older hosts and persist settings in C++ or Luau
 - [Game Function Hooks (C ABI 1.6)](docs/hooks.md) — `register_hook` / `unregister_hook`: put a C/C++ detour in front of a game function by its image offset, with expected-byte checks and automatic removal
 - [C++20 Game Function Hook Example](examples/cpp-hook-mod/README.md) — Standalone C++20 `.asi` that hooks the `MISC::GET_GAME_TIMER` handler and counts the game's calls to it
 - [C++20 Native Mod Template](examples/cpp-native-mod/README.md) — Standalone C++20 `.asi` template with `<vise_game.hpp>` and `<vise_natives.hpp>`
