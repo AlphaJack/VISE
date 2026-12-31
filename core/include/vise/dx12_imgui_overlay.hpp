@@ -434,6 +434,11 @@ struct Dx12OverlayStatus {
 struct Dx12ImGuiStats {
     uint64_t frames_rendered = 0u;
     uint64_t present_calls = 0u;
+    // Presents on the bound swap chain that the overlay drew into, or could have
+    // drawn into and had nothing to draw for. present_calls also counts presents
+    // on other swap chains and on a window without a client area. Reads 0 from
+    // the moment the output window is destroyed until the overlay has a window again.
+    uint64_t presents_serviced = 0u;
     uint64_t execute_lists_calls = 0u;
     uint32_t width = 0u;
     uint32_t height = 0u;
@@ -744,6 +749,8 @@ private:
                                 ID3D12CommandQueue* command_queue) noexcept;
     HRESULT create_render_targets(uint32_t new_buffer_count) noexcept;
     HRESULT recreate_render_targets() noexcept;
+    // The client area of the output window; `minimized` when there is no window.
+    Dx12ClientSize output_client_size() const noexcept;
     bool should_render_frame() const noexcept;
     HRESULT ensure_frame_command_list_open() noexcept;
     HRESULT render_imgui_frame() noexcept;
@@ -893,6 +900,7 @@ private:
     HWND hwnd_ = nullptr;
     WNDPROC original_wndproc_ = nullptr;
     std::atomic<bool> wndproc_hooked_{false};
+    std::atomic<bool> output_window_destroyed_{false};
 
     CRITICAL_SECTION imgui_lock_{};
     mutable std::mutex config_mutex_{};
@@ -980,6 +988,7 @@ private:
 
     std::atomic<uint64_t> frames_rendered_{0u};
     std::atomic<uint64_t> present_calls_{0u};
+    std::atomic<uint64_t> presents_serviced_{0u};
     std::atomic<uint64_t> execute_lists_calls_{0u};
     std::atomic<uint32_t> width_{0u};
     std::atomic<uint32_t> height_{0u};
