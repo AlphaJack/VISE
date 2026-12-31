@@ -67,6 +67,10 @@ bool vicehook_image_info(const std::string& utf8_path, int& width, int& height, 
 bool vicehook_write_png_bgra(const std::wstring& path, uint32_t width, uint32_t height,
                              const uint8_t* bgra) noexcept;
 
+// Marks DLL_PROCESS_DETACH with lpReserved != nullptr so ~ViceHookRaster skips
+// locks and Direct2D teardown after Windows has already ended the worker thread.
+void vicehook_raster_note_process_terminating() noexcept;
+
 class ViceHookRaster {
 public:
     using Command = CompatOverlayState::DrawCommand;

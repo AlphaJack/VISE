@@ -38,11 +38,38 @@ fn main() {
         env.insert("LOCALAPPDATA".into(), tmp.to_string_lossy().to_string());
         let bridge = ManagerBridge::new(Some(env), None, None);
         let state = bridge.get_state();
-        if state.get("app").and_then(|a| a.get("version")).is_some() {
+        let i18n = bridge.get_i18n();
+        let active_code = state
+            .get("i18n")
+            .and_then(|i| i.get("active"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let has_active_meta = state
+            .get("i18n")
+            .and_then(|i| i.get("locales"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .any(|entry| entry.get("code").and_then(|c| c.as_str()) == Some(active_code))
+            })
+            .unwrap_or(false);
+        let i18n_ok = !active_code.is_empty()
+            && has_active_meta
+            && i18n
+                .get("messages")
+                .and_then(|m| m.as_object())
+                .map(|m| !m.is_empty())
+                .unwrap_or(false)
+            && i18n
+                .get("fallback_messages")
+                .and_then(|m| m.as_object())
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+        if state.get("app").and_then(|a| a.get("version")).is_some() && i18n_ok {
             println!("self-test OK");
             return;
         }
-        eprintln!("self-test FAILED: invalid state payload");
+        eprintln!("self-test FAILED: invalid state or i18n payload");
         std::process::exit(1);
     }
 

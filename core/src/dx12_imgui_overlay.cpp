@@ -3274,6 +3274,21 @@ uint32_t Dx12ImGuiOverlay::game_atlas_stores() const noexcept
     return game_atlas_stores_.load(std::memory_order_relaxed);
 }
 
+uint32_t Dx12ImGuiOverlay::canvas_upload_buffer_count() const noexcept
+{
+    std::lock_guard<std::mutex> lock(canvas_mutex_);
+    uint32_t count = 0u;
+    const auto add = [&count](const CanvasUploads& uploads) {
+        for (const CanvasUpload& upload : uploads)
+            count += upload.buffer ? 1u : 0u;
+    };
+    for (const LiveCanvas& canvas : canvases_)
+        add(canvas.uploads);
+    for (const RetiredCanvas& retired : retired_canvases_)
+        add(retired.uploads);
+    return count;
+}
+
 bool Dx12ImGuiOverlay::upload_game_backdrop_bc7(uint32_t preset, const uint8_t* blocks,
                                                 std::size_t byte_len, uint32_t width, uint32_t height)
 {
@@ -3443,6 +3458,68 @@ bool Dx12ImGuiOverlay::update_canvas(uint32_t canvas_id, const uint8_t* rgba,
     return false;
 }
 
+bool Dx12ImGuiOverlay::create_canvas_upload(UINT64 bytes, CanvasUpload& out) noexcept
+{
+    if (!device_ || bytes == 0u)
+        return false;
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1u;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1u;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    heap.CreationNodeMask = 1u;
+    heap.VisibleNodeMask = 1u;
+
+    ComPtr<ID3D12Resource> buffer;
+    HRESULT hr = device_->CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer));
+    if (FAILED(hr) || !buffer)
+        return false;
+    const D3D12_RANGE read_none{0u, 0u};
+    void* mapped = nullptr;
+    hr = buffer->Map(0u, &read_none, &mapped);
+    if (FAILED(hr) || mapped == nullptr)
+        return false;
+
+    out.buffer = std::move(buffer);
+    out.mapped = static_cast<uint8_t*>(mapped);
+    out.busy_until = 0u;
+    return true;
+}
+
+Dx12ImGuiOverlay::CanvasUpload* Dx12ImGuiOverlay::acquire_canvas_upload(
+    CanvasUploads& uploads, UINT64 bytes, UINT64 completed, UINT64 latest_submitted) noexcept
+{
+    CanvasUpload* empty = nullptr;
+    for (CanvasUpload& upload : uploads) {
+        if (!upload.buffer) {
+            if (empty == nullptr)
+                empty = &upload;
+        } else if (overlay_canvas_upload_is_free(upload.busy_until, completed, latest_submitted)) {
+            return &upload;
+        }
+    }
+    return empty != nullptr && create_canvas_upload(bytes, *empty) ? empty : nullptr;
+}
+
+void Dx12ImGuiOverlay::release_canvas_uploads(CanvasUploads& uploads) noexcept
+{
+    for (CanvasUpload& upload : uploads) {
+        if (upload.buffer)
+            upload.buffer->Unmap(0u, nullptr);
+        upload = CanvasUpload{};
+    }
+}
+
 bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
@@ -3515,47 +3592,12 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
         }
     }
 
-    D3D12_RESOURCE_DESC upload_desc{};
-    upload_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    upload_desc.Width = total_size;
-    upload_desc.Height = 1u;
-    upload_desc.DepthOrArraySize = 1u;
-    upload_desc.MipLevels = 1u;
-    upload_desc.Format = DXGI_FORMAT_UNKNOWN;
-    upload_desc.SampleDesc.Count = 1u;
-    upload_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    D3D12_HEAP_PROPERTIES upload_heap{};
-    upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    upload_heap.CreationNodeMask = 1u;
-    upload_heap.VisibleNodeMask = 1u;
-
-    std::array<ComPtr<ID3D12Resource>, frame_ring_size> uploads{};
-    std::array<uint8_t*, frame_ring_size> mapped{};
-    const D3D12_RANGE read_none{0u, 0u};
-    for (uint32_t i = 0u; i < frame_ring_size; ++i) {
-        hr = device_->CreateCommittedResource(
-            &upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploads[i]));
-        if (FAILED(hr) || !uploads[i]) {
-            for (uint32_t j = 0u; j < i; ++j) {
-                if (mapped[j] != nullptr)
-                    uploads[j]->Unmap(0u, nullptr);
-            }
-            canvas.gpu_failed = true;
-            return false;
-        }
-        void* ptr = nullptr;
-        hr = uploads[i]->Map(0u, &read_none, &ptr);
-        if (FAILED(hr) || ptr == nullptr) {
-            for (uint32_t j = 0u; j < i; ++j) {
-                if (mapped[j] != nullptr)
-                    uploads[j]->Unmap(0u, nullptr);
-            }
-            canvas.gpu_failed = true;
-            return false;
-        }
-        mapped[i] = static_cast<uint8_t*>(ptr);
+    // Later buffers are added on demand. This one is free for the first flush, which must not be
+    // skipped: a draw is already queued and only that flush takes the texture out of COPY_DEST.
+    CanvasUploads uploads{};
+    if (!create_canvas_upload(total_size, uploads[0])) {
+        canvas.gpu_failed = true;
+        return false;
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
@@ -3564,10 +3606,7 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
     info.UserData = this;
     alloc_srv_descriptor(&info, &cpu, &gpu);
     if (cpu.ptr == 0u) {
-        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
-            if (mapped[i] != nullptr)
-                uploads[i]->Unmap(0u, nullptr);
-        }
+        release_canvas_uploads(uploads);
         return false;
     }
 
@@ -3579,8 +3618,8 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
     device_->CreateShaderResourceView(texture.Get(), &srv, cpu);
 
     canvas.texture = std::move(texture);
-    canvas.upload_buffers = std::move(uploads);
-    canvas.upload_mapped = mapped;
+    canvas.uploads = std::move(uploads);
+    canvas.upload_bytes = total_size;
     canvas.footprint = footprint;
     canvas.srv_cpu = cpu;
     canvas.srv_gpu = gpu;
@@ -3659,8 +3698,8 @@ void Dx12ImGuiOverlay::retire_canvas_locked(std::vector<LiveCanvas>::iterator it
             retired.needs_flush = true;
         }
         retired.texture = std::move(it->texture);
-        retired.upload_buffers = std::move(it->upload_buffers);
-        retired.upload_mapped = it->upload_mapped;
+        retired.uploads = std::move(it->uploads);
+        retired.upload_bytes = it->upload_bytes;
         retired.srv_cpu = it->srv_cpu;
         retired.srv_gpu = it->srv_gpu;
         retired.retire_fence = next_fence_value_.load(std::memory_order_acquire) + 1u;
@@ -3669,28 +3708,26 @@ void Dx12ImGuiOverlay::retire_canvas_locked(std::vector<LiveCanvas>::iterator it
     canvases_.erase(it);
 }
 
-bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
+bool Dx12ImGuiOverlay::flush_live_canvases() noexcept
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
-    (void)frame_slot;
     return false;
 #else
-    if (!command_list_ || frame_slot >= frame_ring_size)
+    if (!command_list_)
         return false;
 
     bool recorded_commands = false;
     const UINT64 completed = fence_ ? fence_->GetCompletedValue() : 0u;
+    // The frame being recorded signals this value plus one if it is submitted.
+    const UINT64 latest_submitted = next_fence_value_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(canvas_mutex_);
 
     if (!retired_canvases_.empty()) {
         // Flush any canvas that was drawn and destroyed in the same frame so its queued
         // draw receives uploaded pixels and transitions COPY_DEST -> PIXEL_SHADER_RESOURCE.
         for (RetiredCanvas& retired : retired_canvases_) {
-            if (!retired.needs_flush || !retired.texture ||
-                !retired.upload_buffers[frame_slot] ||
-                retired.upload_mapped[frame_slot] == nullptr) {
+            if (!retired.needs_flush || !retired.texture)
                 continue;
-            }
             const std::size_t tight_row = retired.bc7_unorm
                 ? (static_cast<std::size_t>(retired.width / 4u) * 16u)
                 : (static_cast<std::size_t>(retired.width) * 4u);
@@ -3699,10 +3736,15 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
                 static_cast<std::size_t>(retired.footprint.Footprint.RowPitch);
             if (!retired.staging.empty() &&
                 retired.staging.size() >= tight_row * static_cast<std::size_t>(copy_rows)) {
+                // Buffers only get busy with an upload, so a canvas that finds none has an older
+                // picture on its texture and the queued draw stays valid.
+                CanvasUpload* const upload =
+                    acquire_canvas_upload(retired.uploads, retired.upload_bytes, completed, latest_submitted);
+                if (upload == nullptr)
+                    continue;
                 if (FAILED(ensure_frame_command_list_open()))
                     return recorded_commands;
-                uint8_t* dst_ptr = retired.upload_mapped[frame_slot] +
-                                   static_cast<std::size_t>(retired.footprint.Offset);
+                uint8_t* dst_ptr = upload->mapped + static_cast<std::size_t>(retired.footprint.Offset);
                 for (uint32_t row = 0u; row < copy_rows; ++row) {
                     std::memcpy(dst_ptr + static_cast<std::size_t>(row) * dst_pitch,
                                 retired.staging.data() + static_cast<std::size_t>(row) * tight_row,
@@ -3723,11 +3765,12 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
                 dst_loc.SubresourceIndex = 0u;
 
                 D3D12_TEXTURE_COPY_LOCATION src_loc{};
-                src_loc.pResource = retired.upload_buffers[frame_slot].Get();
+                src_loc.pResource = upload->buffer.Get();
                 src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                 src_loc.PlacedFootprint = retired.footprint;
 
                 command_list_->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
+                upload->busy_until = latest_submitted + 1u;
                 retired.resource_is_psr = false;
                 recorded_commands = true;
             }
@@ -3757,12 +3800,7 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
         auto it = retired_canvases_.begin();
         while (it != retired_canvases_.end()) {
             if (completed >= it->retire_fence) {
-                for (uint32_t i = 0u; i < frame_ring_size; ++i) {
-                    if (it->upload_buffers[i] && it->upload_mapped[i] != nullptr) {
-                        it->upload_buffers[i]->Unmap(0u, nullptr);
-                        it->upload_mapped[i] = nullptr;
-                    }
-                }
+                release_canvas_uploads(it->uploads);
                 if (it->srv_cpu.ptr != 0u)
                     free_srv_descriptor(&info, it->srv_cpu, it->srv_gpu);
                 it = retired_canvases_.erase(it);
@@ -3773,10 +3811,14 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
     }
 
     for (LiveCanvas& canvas : canvases_) {
-        if (!canvas.gpu_ready || !canvas.dirty || !canvas.texture ||
-            !canvas.upload_buffers[frame_slot] || canvas.upload_mapped[frame_slot] == nullptr) {
+        if (!canvas.gpu_ready || !canvas.dirty || !canvas.texture)
             continue;
-        }
+        // Without a buffer the canvas stays dirty: the old picture is drawn once more and the
+        // next rendered frame tries again.
+        CanvasUpload* const upload =
+            acquire_canvas_upload(canvas.uploads, canvas.upload_bytes, completed, latest_submitted);
+        if (upload == nullptr)
+            continue;
         if (FAILED(ensure_frame_command_list_open()))
             return recorded_commands;
 
@@ -3785,7 +3827,7 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
             : (static_cast<std::size_t>(canvas.width) * 4u);
         const uint32_t copy_rows = canvas.bc7_unorm ? (canvas.height / 4u) : canvas.height;
         const std::size_t dst_pitch = static_cast<std::size_t>(canvas.footprint.Footprint.RowPitch);
-        uint8_t* dst_ptr = canvas.upload_mapped[frame_slot] + static_cast<std::size_t>(canvas.footprint.Offset);
+        uint8_t* dst_ptr = upload->mapped + static_cast<std::size_t>(canvas.footprint.Offset);
         for (uint32_t row = 0u; row < copy_rows; ++row) {
             std::memcpy(dst_ptr + static_cast<std::size_t>(row) * dst_pitch,
                         canvas.staging.data() + static_cast<std::size_t>(row) * tight_row,
@@ -3808,11 +3850,12 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
         dst_loc.SubresourceIndex = 0u;
 
         D3D12_TEXTURE_COPY_LOCATION src_loc{};
-        src_loc.pResource = canvas.upload_buffers[frame_slot].Get();
+        src_loc.pResource = upload->buffer.Get();
         src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         src_loc.PlacedFootprint = canvas.footprint;
 
         command_list_->CopyTextureRegion(&dst_loc, 0u, 0u, 0u, &src_loc, nullptr);
+        upload->busy_until = latest_submitted + 1u;
 
         D3D12_RESOURCE_BARRIER to_psr{};
         to_psr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -3836,13 +3879,7 @@ void Dx12ImGuiOverlay::release_canvas_gpu_resources() noexcept
 {
     std::lock_guard<std::mutex> lock(canvas_mutex_);
     for (LiveCanvas& canvas : canvases_) {
-        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
-            if (canvas.upload_buffers[i] && canvas.upload_mapped[i] != nullptr) {
-                canvas.upload_buffers[i]->Unmap(0u, nullptr);
-                canvas.upload_mapped[i] = nullptr;
-            }
-            canvas.upload_buffers[i].Reset();
-        }
+        release_canvas_uploads(canvas.uploads);
         canvas.texture.Reset();
         canvas.srv_cpu.ptr = 0u;
         canvas.srv_gpu.ptr = 0u;
@@ -3852,13 +3889,7 @@ void Dx12ImGuiOverlay::release_canvas_gpu_resources() noexcept
         canvas.dirty = true;
     }
     for (RetiredCanvas& retired : retired_canvases_) {
-        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
-            if (retired.upload_buffers[i] && retired.upload_mapped[i] != nullptr) {
-                retired.upload_buffers[i]->Unmap(0u, nullptr);
-                retired.upload_mapped[i] = nullptr;
-            }
-            retired.upload_buffers[i].Reset();
-        }
+        release_canvas_uploads(retired.uploads);
         retired.texture.Reset();
     }
     retired_canvases_.clear();
@@ -5674,7 +5705,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         ImGui::Render();
         imgui_in_frame_ = false;
 
-        const bool canvases_flushed = flush_live_canvases(imgui_slot);
+        const bool canvases_flushed = flush_live_canvases();
 
         ImDrawData* draw_data = ImGui::GetDrawData();
         if (draw_data != nullptr && scale_xform.scale_draw_data) {
@@ -6657,14 +6688,26 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers1(IDXGISwapChain3* swap_ch
         SrwExclusiveLock lock(g_overlay_hook_lock);
         if (generation == g_overlay_generation && g_active_overlay) {
             g_overlay_resizing.store(false, std::memory_order_release);
-            if (is_dxgi_device_lost(hr))
-                lost_overlay = g_active_overlay;
-            else if (SUCCEEDED(hr))
+            if (is_dxgi_device_lost(hr)) {
+                // The loss is handled outside the lock. A lease makes uninstall()
+                // wait for that, so the overlay cannot be destroyed under it. No
+                // other detour holds one while g_overlay_resizing is set; if one
+                // does, the next Present finds the lost device itself.
+                uint32_t expected = 0u;
+                if (g_overlay_active_detours.compare_exchange_strong(
+                        expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    g_overlay_detour_tid.store(GetCurrentThreadId(), std::memory_order_release);
+                    lost_overlay = g_active_overlay;
+                }
+            } else if (SUCCEEDED(hr)) {
                 g_active_overlay->on_after_resize_succeeded();
+            }
         }
     }
-    if (lost_overlay != nullptr)
+    if (lost_overlay != nullptr) {
         lost_overlay->handle_device_lost(hr);
+        leave_overlay_detour();
+    }
     return hr;
 }
 
@@ -6721,14 +6764,26 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers(IDXGISwapChain* swap_chai
         SrwExclusiveLock lock(g_overlay_hook_lock);
         if (generation == g_overlay_generation && g_active_overlay) {
             g_overlay_resizing.store(false, std::memory_order_release);
-            if (is_dxgi_device_lost(hr))
-                lost_overlay = g_active_overlay;
-            else if (SUCCEEDED(hr))
+            if (is_dxgi_device_lost(hr)) {
+                // The loss is handled outside the lock. A lease makes uninstall()
+                // wait for that, so the overlay cannot be destroyed under it. No
+                // other detour holds one while g_overlay_resizing is set; if one
+                // does, the next Present finds the lost device itself.
+                uint32_t expected = 0u;
+                if (g_overlay_active_detours.compare_exchange_strong(
+                        expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    g_overlay_detour_tid.store(GetCurrentThreadId(), std::memory_order_release);
+                    lost_overlay = g_active_overlay;
+                }
+            } else if (SUCCEEDED(hr)) {
                 g_active_overlay->on_after_resize_succeeded();
+            }
         }
     }
-    if (lost_overlay != nullptr)
+    if (lost_overlay != nullptr) {
         lost_overlay->handle_device_lost(hr);
+        leave_overlay_detour();
+    }
     return hr;
 }
 

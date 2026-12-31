@@ -107,8 +107,9 @@ struct Game {
         wc.lpszClassName = L"ViseMenuBackendTestWindow";
         if (RegisterClassExW(&wc) == 0u)
             return false;
-        hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"VISE menu backend test",
-                               WS_POPUP, 0, 0, static_cast<int>(kWidth), static_cast<int>(kHeight), nullptr, nullptr,
+        // The D3D11 overlay looks for a plain top-level window.
+        hwnd = CreateWindowExW(0u, wc.lpszClassName, L"VISE menu backend test", WS_POPUP, 0, 0,
+                               static_cast<int>(kWidth), static_cast<int>(kHeight), nullptr, nullptr,
                                wc.hInstance, nullptr);
         if (hwnd == nullptr)
             return false;
@@ -191,6 +192,7 @@ struct Menu {
     LogHost log;
     std::atomic<int> exits{0};
     std::atomic<int> drawn_in_process{0};
+    std::atomic<int> polled_by_window{0};
     // Declared last: its worker threads use everything above.
     vise_menu::MenuOverlay overlay;
 
@@ -199,8 +201,7 @@ struct Menu {
         return overlay.start(
             &ui,
             [this, present_thread] {
-                if (GetCurrentThreadId() == present_thread)
-                    drawn_in_process.fetch_add(1);
+                (GetCurrentThreadId() == present_thread ? drawn_in_process : polled_by_window).fetch_add(1);
                 return vise_menu::HudState{};
             },
             {}, [this] { exits.fetch_add(1); }, &log.api);
@@ -224,7 +225,9 @@ void test_hook_policies() {
     constexpr auto skip = FrameGenInstallDecision::skip_shared_vtable;
     CHECK(decide(FrameGenCompatMode::automatic, Dx12HookPolicy::automatic) == skip);
     CHECK(decide(FrameGenCompatMode::automatic, Dx12HookPolicy::required) == hook);
+    CHECK(decide(FrameGenCompatMode::automatic, Dx12HookPolicy::follow_core) == hook);
     CHECK(decide(FrameGenCompatMode::safe, Dx12HookPolicy::required) == skip);
+    CHECK(decide(FrameGenCompatMode::safe, Dx12HookPolicy::follow_core) == skip);
     CHECK(decide(FrameGenCompatMode::off, Dx12HookPolicy::automatic) == hook);
 
     // A skip is a setting at work: its text says so and does not call it a failure.
@@ -235,6 +238,59 @@ void test_hook_policies() {
           "vise-menu: deferred DX12 overlay failed to start (hr=0x887A0004)");
 }
 
+// Only auto next to frame generation leaves the choice to vise_core. Every other
+// native host starts the D3D11 window at once.
+void test_which_hosts_follow_core() {
+    using vise::core::FrameGenCompatMode;
+    vise::core::FrameGenSignals signals{};
+    CHECK(!vise_menu::menu_follows_core_hook(signals));
+    signals.module_beside_host = true;
+    CHECK(vise_menu::menu_follows_core_hook(signals));
+    signals.mode = FrameGenCompatMode::safe;
+    CHECK(!vise_menu::menu_follows_core_hook(signals));
+    signals.mode = FrameGenCompatMode::off;
+    CHECK(!vise_menu::menu_follows_core_hook(signals));
+}
+
+void test_core_hook_decision() {
+    using vise_menu::CoreHookAnswer;
+    using vise_menu::core_hook_answer_limit_ms;
+    using vise_menu::decide_core_hook;
+    using vise_menu::FollowCoreStep;
+
+    // "No" needs no device and no game window, so it does not wait for either.
+    CHECK(decide_core_hook(CoreHookAnswer::no, false, false, 0u) == FollowCoreStep::use_window);
+    CHECK(decide_core_hook(CoreHookAnswer::no, true, true, 0u) == FollowCoreStep::use_window);
+
+    // "Yes" installs, but never before the boot settled and the game window is up.
+    CHECK(decide_core_hook(CoreHookAnswer::yes, false, false, 0u) == FollowCoreStep::wait);
+    CHECK(decide_core_hook(CoreHookAnswer::yes, true, true, 0u) == FollowCoreStep::install);
+    CHECK(decide_core_hook(CoreHookAnswer::yes, true, true, core_hook_answer_limit_ms) == FollowCoreStep::install);
+    CHECK(decide_core_hook(CoreHookAnswer::yes, true, false, core_hook_answer_limit_ms - 1u) == FollowCoreStep::wait);
+    CHECK(decide_core_hook(CoreHookAnswer::yes, true, false, core_hook_answer_limit_ms) == FollowCoreStep::use_window);
+
+    // An older vise_core never answers. The limit starts when the boot has settled.
+    CHECK(decide_core_hook(CoreHookAnswer::unknown, false, false, 0u) == FollowCoreStep::wait);
+    CHECK(decide_core_hook(CoreHookAnswer::unknown, true, true, 0u) == FollowCoreStep::wait);
+    CHECK(decide_core_hook(CoreHookAnswer::unknown, true, true, core_hook_answer_limit_ms - 1u) ==
+          FollowCoreStep::wait);
+    CHECK(decide_core_hook(CoreHookAnswer::unknown, true, true, core_hook_answer_limit_ms) ==
+          FollowCoreStep::use_window);
+    static_assert(core_hook_answer_limit_ms == 3000u);
+}
+
+void test_in_process_proof() {
+    using vise_menu::decide_in_process_proof;
+    using vise_menu::in_process_proof_limit_ms;
+    using vise_menu::InProcessProof;
+    CHECK(decide_in_process_proof(0u, 0u) == InProcessProof::pending);
+    CHECK(decide_in_process_proof(0u, in_process_proof_limit_ms - 1u) == InProcessProof::pending);
+    CHECK(decide_in_process_proof(0u, in_process_proof_limit_ms) == InProcessProof::failed);
+    CHECK(decide_in_process_proof(1u, 0u) == InProcessProof::proven);
+    CHECK(decide_in_process_proof(1u, in_process_proof_limit_ms) == InProcessProof::proven);
+    static_assert(in_process_proof_limit_ms == 5000u);
+}
+
 void test_automatic_policy_stays_off_next_to_frame_generation(Game& game) {
     void* const unhooked = game.present_entry();
     vise_menu::MenuUi ui;
@@ -242,7 +298,11 @@ void test_automatic_policy_stays_off_next_to_frame_generation(Game& game) {
     std::atomic<std::uint32_t> failure{0u};
     vise_menu::OverlayDx12 overlay;
     CHECK(overlay.start(&ui, vise_menu::Dx12HookPolicy::automatic, [] { return vise_menu::HudState{}; }, {},
-                        [&exits] { exits.fetch_add(1); }, [&failure](std::uint32_t hr) { failure.store(hr); }));
+                        [&exits] { exits.fetch_add(1); },
+                        [&failure](vise_menu::Dx12StartOutcome outcome, std::uint32_t hr) {
+                            if (outcome == vise_menu::Dx12StartOutcome::install_failed)
+                                failure.store(hr);
+                        }));
     CHECK(wait_for(20s, [&] { game.frame(); }, [&] { return failure.load() != 0u; }));
     CHECK(vise::core::is_frame_gen_safe_skip(failure.load()));
     CHECK(!overlay.is_running());
@@ -279,6 +339,125 @@ void test_override_draws_in_process_next_to_frame_generation(Game& game) {
     SetEnvironmentVariableA("VISE_MENU_OVERLAY", nullptr);
 }
 
+void check_undecided(const Menu& menu) {
+    // This menu takes its answer from vise_core. If it also asked for the hook, both would
+    // wait on each other's yes and every frame generation host would end up hooked.
+    CHECK(!menu.overlay.dx12_required());
+    CHECK(menu.backend() == "DX12 or D3D11");
+    CHECK(!menu.overlay.is_running());
+    CHECK(menu.overlay.dx12_install_pending());
+}
+
+void test_follows_core_into_the_frame(Game& game) {
+    void* const unhooked = game.present_entry();
+    Menu menu;
+    CHECK(menu.start());
+    check_undecided(menu);
+    menu.overlay.note_core_dx12_hook(true);
+    CHECK(wait_for(20s, [&] { game.frame(); }, [&] { return !menu.overlay.dx12_install_pending(); }));
+    CHECK(menu.backend() == "DX12");
+    CHECK(menu.overlay.is_running());
+    CHECK(menu.drawn_in_process.load() > 0);
+    CHECK(menu.polled_by_window.load() == 0);
+    CHECK(game.present_entry() != unhooked);
+    CHECK(wait_for(5s, [] {}, [&] { return menu.log.count(VISE_LOG_INFO) == 1u; }));
+    CHECK(menu.log.count(VISE_LOG_WARN) == 0u);
+
+    menu.overlay.stop();
+    CHECK(menu.exits.load() == 1);
+    CHECK(game.present_entry() == unhooked);
+    CHECK(!menu.overlay.dx12_install_pending());
+}
+
+void check_window(Game& game, Menu& menu, void* unhooked) {
+    CHECK(menu.backend() == "D3D11");
+    CHECK(menu.overlay.is_running());
+    CHECK(!menu.overlay.dx12_install_pending());
+    CHECK(game.present_entry() == unhooked);
+    CHECK(wait_for(10s, [&] { game.frame(); }, [&] { return menu.polled_by_window.load() > 0; }));
+    CHECK(menu.drawn_in_process.load() == 0);
+    CHECK(wait_for(5s, [] {}, [&] { return menu.log.count(VISE_LOG_INFO) == 1u; }));
+}
+
+void test_opens_the_window_when_core_keeps_no_hook(Game& game) {
+    void* const unhooked = game.present_entry();
+    Menu menu;
+    CHECK(menu.start());
+    check_undecided(menu);
+    menu.overlay.note_core_dx12_hook(false);
+    // Well before the limit for a vise_core that does not answer.
+    CHECK(wait_for(2s, [&] { game.frame(); }, [&] { return menu.backend() == "D3D11"; }));
+    check_window(game, menu, unhooked);
+    CHECK(menu.log.count(VISE_LOG_WARN) == 0u);
+    CHECK(menu.exits.load() == 0);
+    menu.overlay.stop();
+    CHECK(menu.exits.load() == 1);
+}
+
+void test_opens_the_window_when_core_does_not_answer(Game& game) {
+    void* const unhooked = game.present_entry();
+    Menu menu;
+    CHECK(menu.start());
+    CHECK(!wait_for(1s, [&] { game.frame(); }, [&] { return !menu.overlay.dx12_install_pending(); }));
+    check_undecided(menu);
+    CHECK(wait_for(10s, [&] { game.frame(); }, [&] { return menu.backend() == "D3D11"; }));
+    check_window(game, menu, unhooked);
+    CHECK(menu.log.count(VISE_LOG_WARN) == 0u);
+    menu.overlay.stop();
+    CHECK(menu.exits.load() == 1);
+}
+
+// The game never presents through the hook: it has to come off again before
+// vise_core may install its own, and the window takes over.
+void test_removes_a_hook_that_services_no_present(Game& game) {
+    void* const unhooked = game.present_entry();
+    Menu menu;
+    CHECK(menu.start());
+    menu.overlay.note_core_dx12_hook(true);
+    CHECK(wait_for(20s, [&] { game.pump_messages(); }, [&] { return game.present_entry() != unhooked; }));
+    check_undecided(menu);
+    CHECK(wait_for(20s, [&] { game.pump_messages(); }, [&] { return !menu.overlay.dx12_install_pending(); }));
+    CHECK(game.present_entry() == unhooked);
+    CHECK(wait_for(5s, [&] { game.pump_messages(); }, [&] { return menu.backend() == "D3D11"; }));
+    check_window(game, menu, unhooked);
+    CHECK(menu.log.count(VISE_LOG_WARN) == 1u);
+    // The window took over: the worker did not end, and whoever listens (the
+    // control pipe) must not shut down.
+    CHECK(menu.exits.load() == 0);
+    menu.overlay.stop();
+    CHECK(menu.exits.load() == 1);
+}
+
+void test_stop_before_the_backend_is_decided(Game& game) {
+    void* const unhooked = game.present_entry();
+    {
+        Menu menu;
+        CHECK(menu.start());
+        menu.overlay.stop();
+        CHECK(!menu.overlay.dx12_install_pending());
+        CHECK(menu.exits.load() == 0);
+        CHECK(menu.log.count(VISE_LOG_INFO) + menu.log.count(VISE_LOG_WARN) == 0u);
+    }
+    {
+        Menu menu;
+        CHECK(menu.start());
+        menu.overlay.note_core_dx12_hook(true);
+        CHECK(wait_for(20s, [&] { game.pump_messages(); }, [&] { return game.present_entry() != unhooked; }));
+        menu.overlay.stop();
+        CHECK(game.present_entry() == unhooked);
+        CHECK(!menu.overlay.dx12_install_pending());
+        CHECK(!menu.overlay.is_running());
+        CHECK(menu.exits.load() == 1);
+        CHECK(menu.log.count(VISE_LOG_INFO) + menu.log.count(VISE_LOG_WARN) == 0u);
+
+        // vise_core has its own hook in by now, so its old answer no longer counts.
+        CHECK(menu.start());
+        CHECK(!wait_for(1s, [&] { game.frame(); }, [&] { return game.present_entry() != unhooked; }));
+        check_undecided(menu);
+        menu.overlay.stop();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -290,9 +469,18 @@ int main() {
         std::fprintf(stderr, "vise_menu_overlay_backend_tests: no window with a WARP swap chain\n");
         return 1;
     }
+    SetEnvironmentVariableA("VISE_MENU_OVERLAY", nullptr);
     test_hook_policies();
+    test_which_hosts_follow_core();
+    test_core_hook_decision();
+    test_in_process_proof();
     test_automatic_policy_stays_off_next_to_frame_generation(game);
     test_override_draws_in_process_next_to_frame_generation(game);
+    test_follows_core_into_the_frame(game);
+    test_opens_the_window_when_core_keeps_no_hook(game);
+    test_opens_the_window_when_core_does_not_answer(game);
+    test_removes_a_hook_that_services_no_present(game);
+    test_stop_before_the_backend_is_decided(game);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "vise_menu_overlay_backend_tests FAILED (%d failure(s))\n", g_failures);

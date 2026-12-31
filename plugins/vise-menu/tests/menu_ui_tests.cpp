@@ -9426,6 +9426,31 @@ struct TrainerTestAccess {
         trainer.apply_self_tick(ped, 0.016);
     }
 
+    static void apply_weapon_tick(Trainer& trainer, vise::NativeHandle ped) {
+        trainer.apply_weapon_tick(ped, 0.016);
+    }
+
+    static void set_inventory_child_submit_fn(Trainer& trainer, Trainer::InventoryChildSubmitFn fn) noexcept {
+        trainer.set_inventory_child_submit_fn_for_test(fn);
+    }
+
+    static void save_current_weapon_loadout(Trainer& trainer, vise::NativeHandle ped) {
+        trainer.save_current_weapon_loadout(ped);
+    }
+
+    static void apply_saved_weapon_loadout(Trainer& trainer, vise::NativeHandle ped) {
+        trainer.apply_saved_weapon_loadout(ped);
+    }
+
+    static void apply_loadout_preset(Trainer& trainer, const LoadoutPreset& preset) {
+        trainer.apply_loadout_preset(preset);
+    }
+
+    static void set_loadout_clear_existing(Trainer& trainer, bool clear_existing) {
+        std::lock_guard<std::mutex> lk(trainer.state_mutex_);
+        trainer.weapon_.loadout_clear_existing = clear_existing;
+    }
+
     static chaos_logic::Runtime& chaos_runtime(Trainer& trainer) noexcept {
         return trainer.chaos_rt_;
     }
@@ -19624,6 +19649,396 @@ void test_external_language_sync() {
     (void)i18n.set_language(prev_lang);
 }
 
+void test_weapon_loadout_attachment_preserve_and_restore() {
+    using namespace vise_menu;
+
+    constexpr uint32_t kKlose = 0x5875B5DCu;   // Klose K17 (pistol)
+    constexpr uint32_t kDuke556 = 0x298D4E30u; // Duke 556 (rifle)
+    constexpr uint32_t kAmmo9mm = 0x77000001u;
+
+    constexpr uint32_t kPistolSupp = 0x10010001u;
+    constexpr uint32_t kPistolMag = 0x10010002u;
+    constexpr uint32_t kPistolUnusedComp = 0x10010003u; // Owned in shop, NOT worn
+
+    constexpr uint32_t kRifleOptic = 0x20020001u;
+    constexpr uint32_t kRifleSupp = 0x20020002u;
+    constexpr uint32_t kRifleGrip = 0x20020003u;
+    constexpr uint32_t kRifleMag = 0x20020004u;
+    constexpr uint32_t kRifleLaser = 0x20020005u;
+    constexpr uint32_t kRejectedComp = 0x20020099u; // Rejected by CAN_WEAPON_GUID_ACCEPT_COMPONENT
+
+    constexpr uint32_t kSlotMuzzle = 0xB1000001u;
+    constexpr uint32_t kSlotMag = 0xB1000002u;
+    constexpr uint32_t kSlotOptic = 0xB1000003u;
+    constexpr uint32_t kSlotGrip = 0xB1000004u;
+    constexpr uint32_t kSlotTac = 0xB1000005u;
+
+    struct InvItemRec {
+        uint64_t guid[2]{};
+        uint32_t item_hash = 0u;
+        uint64_t parent_guid[2]{};
+        uint32_t slot_hash = 0u;
+        bool worn = false;
+        std::vector<InvItemRec> children;
+    };
+
+    struct PedMockInv {
+        vise::NativeHandle ped{};
+        int32_t inv_id = -1;
+        uint32_t active_weapon = 0u;
+        std::vector<InvItemRec> weapons;
+    };
+
+    struct SubmittedChild {
+        vise::NativeHandle ped{};
+        uint64_t parent_guid[2]{};
+        uint32_t item_hash = 0u;
+        uint32_t slot_hash = 0u;
+    };
+
+    struct AttachMock {
+        PedMockInv jason{
+            {0xAA01u, 0x01u}, static_cast<int32_t>(0xC0000003u), kDuke556, {}};
+        PedMockInv lucia{
+            {0xBB02u, 0x02u}, static_cast<int32_t>(0xC0000002u), kKlose, {}};
+        PedMockInv npc{
+            {0xCC03u, 0x03u}, static_cast<int32_t>(0xA3000042u), kKlose, {}};
+        vise::NativeHandle current_player_ped{0xAA01u, 0x01u};
+        std::vector<SubmittedChild> submitted;
+        std::vector<std::pair<int32_t, uint32_t>> equipped_children;
+        std::vector<uint64_t> reselected_guid_lo;
+        uint64_t next_child_guid_lo = 0x90000001u;
+
+        PedMockInv* find_ped(vise::NativeHandle h) {
+            if (h == jason.ped) return &jason;
+            if (h == lucia.ped) return &lucia;
+            if (h == npc.ped) return &npc;
+            return nullptr;
+        }
+        PedMockInv* find_inv(int32_t id) {
+            if (id == jason.inv_id) return &jason;
+            if (id == lucia.inv_id) return &lucia;
+            if (id == npc.inv_id) return &npc;
+            return nullptr;
+        }
+        static InvItemRec* find_rec(PedMockInv& p, const uint64_t g[2]) {
+            for (auto& w : p.weapons) {
+                if (w.guid[0] == g[0] && w.guid[1] == g[1]) return &w;
+                for (auto& c : w.children) {
+                    if (c.guid[0] == g[0] && c.guid[1] == g[1]) return &c;
+                }
+            }
+            return nullptr;
+        }
+        static void write_rec128(uint8_t* dst, const InvItemRec& rec) {
+            std::memset(dst, 0, 128u);
+            std::memcpy(dst + 0x00u, rec.guid, 16u);
+            std::memcpy(dst + 0x10u, &rec.item_hash, 4u);
+            std::memcpy(dst + 0x14u, rec.parent_guid, 16u);
+            std::memcpy(dst + 0x24u, &rec.slot_hash, 4u);
+            dst[0x28u] = rec.worn ? 1u : 0u;
+            const uint32_t nkids = static_cast<uint32_t>(rec.children.size());
+            std::memcpy(dst + 0x38u, &nkids, 4u);
+        }
+
+        static void log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t query_cap_fn(void*, vise_str_view_t, int32_t* out) {
+            if (out) *out = 1;
+            return VISE_OK;
+        }
+
+        static vise_status_t invoke_fn(void* ctx, uint64_t hash, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<AttachMock*>(ctx);
+            nc->return_count = 0u;
+            auto ret_u64 = [&](uint64_t v) { nc->returns[0] = v; nc->return_count = 1u; };
+            auto ret_handle = [&](vise::NativeHandle h) {
+                nc->returns[0] = h.lo;
+                nc->returns[1] = h.hi;
+                nc->return_count = 2u;
+            };
+            auto arg_ped = [&](uint32_t idx) -> vise::NativeHandle {
+                return nc->arg_count >= idx + 2u
+                    ? vise::NativeHandle{nc->args[idx], nc->args[idx + 1u]}
+                    : vise::NativeHandle{};
+            };
+
+            if (hash == natives::hash::PLAYER_PED_ID || hash == natives::hash::GET_PLAYER_PED) {
+                ret_handle(st->current_player_ped);
+            } else if (hash == natives::hash::DOES_ENTITY_EXIST) {
+                ret_u64(st->find_ped(arg_ped(0u)) != nullptr ? 1u : 0u);
+            } else if (hash == natives::hash::IS_WEAPON_VALID) {
+                const uint32_t w = nc->arg_count >= 1u ? static_cast<uint32_t>(nc->args[0]) : 0u;
+                ret_u64((w == kKlose || w == kDuke556) ? 1u : 0u);
+            } else if (hash == natives::hash::IS_AMMO_VALID) {
+                const uint32_t a = nc->arg_count >= 1u ? static_cast<uint32_t>(nc->args[0]) : 0u;
+                ret_u64(a == kAmmo9mm ? 1u : 0u);
+            } else if (hash == natives::hash::IS_PED_CARRYING_WEAPON ||
+                       hash == natives::hash::HAS_PED_GOT_WEAPON) {
+                auto* p = st->find_ped(arg_ped(0u));
+                const uint32_t key = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 0u;
+                bool has = false;
+                if (p != nullptr) {
+                    for (const auto& w : p->weapons) {
+                        if (w.item_hash == key) { has = true; break; }
+                    }
+                }
+                ret_u64(has ? 1u : 0u);
+            } else if (hash == natives::hash::GET_CURRENT_PED_WEAPON) {
+                auto* p = st->find_ped(arg_ped(0u));
+                auto* out_w = nc->arg_count >= 3u ? reinterpret_cast<uint32_t*>(nc->args[2]) : nullptr;
+                if (p != nullptr && out_w != nullptr && p->active_weapon != 0u) {
+                    *out_w = p->active_weapon;
+                    ret_u64(1u);
+                } else {
+                    ret_u64(0u);
+                }
+            } else if (hash == natives::hash::SET_CURRENT_PED_WEAPON) {
+                auto* p = st->find_ped(arg_ped(0u));
+                const uint32_t key = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 0u;
+                if (p != nullptr && key != 0u) {
+                    p->active_weapon = key;
+                }
+            } else if (hash == natives::hash::SET_CURRENT_PED_WEAPON_BY_GUID) {
+                auto* p = st->find_ped(arg_ped(0u));
+                const auto* g = nc->arg_count >= 3u ? reinterpret_cast<const uint64_t*>(nc->args[2]) : nullptr;
+                if (p != nullptr && g != nullptr) {
+                    st->reselected_guid_lo.push_back(g[0]);
+                    if (auto* rec = find_rec(*p, g)) {
+                        p->active_weapon = rec->item_hash;
+                    }
+                }
+            } else if (hash == natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED) {
+                auto* p = st->find_ped(arg_ped(0u));
+                ret_u64(static_cast<uint64_t>(static_cast<int64_t>(p != nullptr ? p->inv_id : -1)));
+            } else if (hash == natives::hash::GET_CURRENT_PED_WEAPON_GUID) {
+                auto* p = st->find_ped(arg_ped(0u));
+                auto* out_g = nc->arg_count >= 3u ? reinterpret_cast<uint64_t*>(nc->args[2]) : nullptr;
+                bool ok = false;
+                if (p != nullptr && out_g != nullptr) {
+                    for (const auto& w : p->weapons) {
+                        if (w.item_hash == p->active_weapon) {
+                            out_g[0] = w.guid[0];
+                            out_g[1] = w.guid[1];
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                ret_u64(ok ? 1u : 0u);
+            } else if (hash == natives::hash::INVENTORY_GUID_FROM_ITEM) {
+                const int32_t inv_id = nc->arg_count >= 1u ? static_cast<int32_t>(nc->args[0]) : -1;
+                const auto* parent = nc->arg_count >= 2u ? reinterpret_cast<const uint64_t*>(nc->args[1]) : nullptr;
+                const uint32_t item = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 0u;
+                auto* out_g = nc->arg_count >= 5u ? reinterpret_cast<uint64_t*>(nc->args[4]) : nullptr;
+                auto* p = st->find_inv(inv_id);
+                bool ok = false;
+                if (p != nullptr && out_g != nullptr) {
+                    if (parent == nullptr || (parent[0] == 0u && parent[1] == 0u)) {
+                        for (const auto& w : p->weapons) {
+                            if (w.item_hash == item) {
+                                out_g[0] = w.guid[0];
+                                out_g[1] = w.guid[1];
+                                ok = true;
+                                break;
+                            }
+                        }
+                    } else if (auto* w = find_rec(*p, parent)) {
+                        for (const auto& c : w->children) {
+                            if (c.item_hash == item) {
+                                out_g[0] = c.guid[0];
+                                out_g[1] = c.guid[1];
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                ret_u64(ok ? 1u : 0u);
+            } else if (hash == natives::hash::INVENTORY_GET_INVENTORY_ITEM) {
+                const int32_t inv_id = nc->arg_count >= 1u ? static_cast<int32_t>(nc->args[0]) : -1;
+                const auto* g = nc->arg_count >= 2u ? reinterpret_cast<const uint64_t*>(nc->args[1]) : nullptr;
+                auto* out_buf = nc->arg_count >= 3u ? reinterpret_cast<uint8_t*>(nc->args[2]) : nullptr;
+                auto* p = st->find_inv(inv_id);
+                auto* rec = (p != nullptr && g != nullptr) ? find_rec(*p, g) : nullptr;
+                if (rec != nullptr && out_buf != nullptr) {
+                    write_rec128(out_buf, *rec);
+                    ret_u64(1u);
+                } else {
+                    ret_u64(0u);
+                }
+            } else if (hash == natives::hash::INVENTORY_GET_ITEM_CHILD) {
+                const int32_t inv_id = nc->arg_count >= 1u ? static_cast<int32_t>(nc->args[0]) : -1;
+                const auto* g = nc->arg_count >= 2u ? reinterpret_cast<const uint64_t*>(nc->args[1]) : nullptr;
+                const int32_t idx = nc->arg_count >= 3u ? static_cast<int32_t>(nc->args[2]) : -1;
+                auto* out_buf = nc->arg_count >= 4u ? reinterpret_cast<uint8_t*>(nc->args[3]) : nullptr;
+                auto* p = st->find_inv(inv_id);
+                auto* rec = (p != nullptr && g != nullptr) ? find_rec(*p, g) : nullptr;
+                if (rec != nullptr && out_buf != nullptr && idx >= 0 &&
+                    static_cast<std::size_t>(idx) < rec->children.size()) {
+                    write_rec128(out_buf, rec->children[static_cast<std::size_t>(idx)]);
+                    ret_u64(1u);
+                } else {
+                    ret_u64(0u);
+                }
+            } else if (hash == natives::hash::INVENTORY_EQUIP_ITEM_WITH_GUID) {
+                const int32_t inv_id = nc->arg_count >= 1u ? static_cast<int32_t>(nc->args[0]) : -1;
+                const auto* g = nc->arg_count >= 2u ? reinterpret_cast<const uint64_t*>(nc->args[1]) : nullptr;
+                const bool on = nc->arg_count >= 3u && nc->args[2] != 0u;
+                auto* p = st->find_inv(inv_id);
+                auto* rec = (p != nullptr && g != nullptr) ? find_rec(*p, g) : nullptr;
+                if (rec != nullptr) {
+                    rec->worn = on;
+                    st->equipped_children.push_back({inv_id, rec->item_hash});
+                    ret_u64(1u);
+                } else {
+                    ret_u64(0u);
+                }
+            } else if (hash == natives::hash::CAN_WEAPON_GUID_ACCEPT_COMPONENT) {
+                const uint32_t comp = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 0u;
+                ret_u64(comp != kRejectedComp ? 1u : 0u);
+            }
+            return VISE_OK;
+        }
+    };
+
+    static AttachMock* s_active_mock = nullptr;
+    auto submit_child_mock = [](vise::NativeHandle ped,
+                                const uint64_t parent_guid[2],
+                                uint32_t item_hash,
+                                uint32_t slot_hash,
+                                uint32_t) noexcept -> bool {
+        if (s_active_mock == nullptr || parent_guid == nullptr) return false;
+        auto* p = s_active_mock->find_ped(ped);
+        if (p == nullptr) return false;
+        auto* parent = AttachMock::find_rec(*p, parent_guid);
+        if (parent == nullptr) return false;
+        s_active_mock->submitted.push_back(SubmittedChild{
+            ped, {parent_guid[0], parent_guid[1]}, item_hash, slot_hash});
+        InvItemRec child{};
+        child.guid[0] = s_active_mock->next_child_guid_lo++;
+        child.guid[1] = 0x77u;
+        child.item_hash = item_hash;
+        child.parent_guid[0] = parent_guid[0];
+        child.parent_guid[1] = parent_guid[1];
+        child.slot_hash = effective_attachment_slot(slot_hash);
+        child.worn = false; // Engine inserts child; restorer equips it on next tick.
+        parent->children.push_back(std::move(child));
+        return true;
+    };
+
+    AttachMock mock{};
+    s_active_mock = &mock;
+
+    // Seed Jason with customized Klose K17 (2 worn attachments + 1 unworn shop item + 1 ammo child)
+    // and Duke 556 (5 worn attachments + 1 rejected component to verify rate limiting & compatibility).
+    {
+        InvItemRec klose{{0x1101u, 0xA1u}, kKlose, {0u, 0u}, 0u, true, {}};
+        klose.children.push_back({{0x1110u, 0xA1u}, kAmmo9mm, {0x1101u, 0xA1u}, 0u, true, {}});
+        klose.children.push_back({{0x1111u, 0xA1u}, kPistolSupp, {0x1101u, 0xA1u}, kSlotMuzzle, true, {}});
+        klose.children.push_back({{0x1112u, 0xA1u}, kPistolUnusedComp, {0x1101u, 0xA1u}, kSlotMuzzle, false, {}});
+        klose.children.push_back({{0x1113u, 0xA1u}, kPistolMag, {0x1101u, 0xA1u}, kSlotMag, true, {}});
+        mock.jason.weapons.push_back(std::move(klose));
+
+        InvItemRec duke{{0x1201u, 0xA1u}, kDuke556, {0u, 0u}, 0u, true, {}};
+        duke.children.push_back({{0x1211u, 0xA1u}, kRifleOptic, {0x1201u, 0xA1u}, kSlotOptic, true, {}});
+        duke.children.push_back({{0x1212u, 0xA1u}, kRifleSupp, {0x1201u, 0xA1u}, kSlotMuzzle, true, {}});
+        duke.children.push_back({{0x1213u, 0xA1u}, kRifleGrip, {0x1201u, 0xA1u}, kSlotGrip, true, {}});
+        duke.children.push_back({{0x1214u, 0xA1u}, kRifleMag, {0x1201u, 0xA1u}, kSlotMag, true, {}});
+        duke.children.push_back({{0x1215u, 0xA1u}, kRifleLaser, {0x1201u, 0xA1u}, kSlotTac, true, {}});
+        duke.children.push_back({{0x1216u, 0xA1u}, kRejectedComp, {0x1201u, 0xA1u}, 0u, true, {}});
+        mock.jason.weapons.push_back(std::move(duke));
+    }
+    // Seed Lucia and morphed NPC with bare stock weapons (zero attachments, distinct GUIDs).
+    mock.lucia.weapons.push_back({{0x2101u, 0xB2u}, kKlose, {0u, 0u}, 0u, true, {}});
+    mock.lucia.weapons.push_back({{0x2201u, 0xB2u}, kDuke556, {0u, 0u}, 0u, true, {}});
+    mock.npc.weapons.push_back({{0x3101u, 0xC3u}, kKlose, {0u, 0u}, 0u, true, {}});
+
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &mock;
+    host.log = &AttachMock::log_fn;
+    host.query_capability = &AttachMock::query_cap_fn;
+    host.invoke_native = &AttachMock::invoke_fn;
+
+    Trainer trainer;
+    std::vector<std::string> toasts;
+    trainer.set_toast_sink([&](std::string msg) { toasts.push_back(std::move(msg)); });
+    trainer.attach_host(&host);
+    TrainerTestAccess::set_inventory_child_submit_fn(trainer, submit_child_mock);
+
+    // 1. Save current weapon loadout on Jason -> captures worn non-ammo attachments only.
+    TrainerTestAccess::save_current_weapon_loadout(trainer, mock.jason.ped);
+    const auto saved_keys = trainer.saved_weapon_loadout_snapshot();
+    const auto saved_entries = trainer.saved_weapon_loadout_entries_snapshot();
+    CHECK(saved_keys.size() == 2u);
+    CHECK(saved_entries.size() == 2u);
+    CHECK(saved_entries[0].weapon_key == kKlose);
+    CHECK(saved_entries[0].attachments.size() == 2u);
+    CHECK(saved_entries[0].attachments[0] == (WeaponAttachment{kPistolSupp, kSlotMuzzle}));
+    CHECK(saved_entries[0].attachments[1] == (WeaponAttachment{kPistolMag, kSlotMag}));
+    CHECK(saved_entries[1].weapon_key == kDuke556);
+    CHECK(saved_entries[1].attachments.size() == 6u);
+    CHECK(!toasts.empty() && toasts.back().find("8 attachments") != std::string::npos);
+
+    // 2. Switch protagonist to Lucia and apply saved weapon loadout (with stock weapons owned).
+    mock.current_player_ped = mock.lucia.ped;
+    TrainerTestAccess::set_loadout_clear_existing(trainer, false);
+    TrainerTestAccess::apply_saved_weapon_loadout(trainer, mock.lucia.ped);
+
+    // Tick 1: rate cap enforces <= 4 attachment child submissions per tick; kRejectedComp skipped.
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
+    CHECK(mock.submitted.size() == kMaxWeaponAttachmentGrantsPerTick);
+    for (const auto& sub : mock.submitted) {
+        CHECK(sub.ped == mock.lucia.ped);
+        CHECK(sub.item_hash != kRejectedComp);
+        CHECK(sub.item_hash != kPistolUnusedComp);
+        CHECK(sub.item_hash != kAmmo9mm);
+        // Must target Lucia's weapon GUIDs (0x2101 / 0x2201), never Jason's (0x1101 / 0x1201).
+        CHECK(sub.parent_guid[0] == 0x2101u || sub.parent_guid[0] == 0x2201u);
+    }
+
+    // Tick 2 + Tick 3: remaining compatible attachments submitted and equipped on Lucia.
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
+    CHECK(mock.submitted.size() == 7u); // 2 pistol + 5 compatible rifle (kRejectedComp skipped)
+    CHECK(mock.lucia.weapons[0].children.size() == 2u);
+    CHECK(mock.lucia.weapons[1].children.size() == 5u);
+    for (const auto& c : mock.lucia.weapons[0].children) {
+        CHECK(c.worn);
+    }
+    for (const auto& c : mock.lucia.weapons[1].children) {
+        CHECK(c.worn);
+    }
+    // Active weapon (Duke 556, Lucia GUID 0x2201) re-selected after attachments finished.
+    CHECK(std::find(mock.reselected_guid_lo.begin(), mock.reselected_guid_lo.end(), 0x2201u) !=
+          mock.reselected_guid_lo.end());
+
+    // 3. Apply a JSON LoadoutPreset with primary_weapon_attachments onto a morphed NPC ped.
+    mock.current_player_ped = mock.npc.ped;
+    mock.submitted.clear();
+    LoadoutPreset preset{};
+    preset.name = "Stealth Pistol";
+    preset.primary_weapon_hash = kKlose;
+    preset.primary_weapon_attachments = {
+        {kPistolSupp, kSlotMuzzle},
+        {kPistolMag, kSlotMag},
+    };
+    TrainerTestAccess::apply_loadout_preset(trainer, preset);
+    trainer.on_script_tick(0.016); // executes enqueued apply_loadout_preset + first weapon tick
+    trainer.on_script_tick(0.016); // confirms & equips submitted children on NPC ped
+    CHECK(mock.submitted.size() == 2u);
+    CHECK(mock.npc.weapons[0].children.size() == 2u);
+    for (const auto& c : mock.npc.weapons[0].children) {
+        CHECK(c.worn);
+        CHECK(c.parent_guid[0] == 0x3101u);
+    }
+
+    s_active_mock = nullptr;
+    trainer.shutdown_restore();
+}
+
 int main() {
     // No PE at this address. The runtime must use Core's patched image directly.
     constexpr uintptr_t host_base = 0x170000000ull;
@@ -19704,6 +20119,7 @@ int main() {
     test_studio_i18n_all_11_locales();
     test_trainer_uses_the_ini_vise_core_loaded();
     test_external_language_sync();
+    test_weapon_loadout_attachment_preserve_and_restore();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

@@ -706,6 +706,101 @@ struct OverlayDx12::CjkGlyphAtlas {
     }
 };
 
+namespace {
+
+struct InstallResult {
+    Dx12StartOutcome outcome = Dx12StartOutcome::install_failed;
+    HRESULT hr = E_FAIL;
+};
+
+std::uint64_t ms_since(std::int64_t start_ms) noexcept {
+    const std::int64_t now = vise::core::overlay_steady_ms_now();
+    return now > start_ms ? static_cast<std::uint64_t>(now - start_ms) : 0u;
+}
+
+// Waits until the hook may go in, then installs it. A stop request ends it early:
+// the outcome then means nothing, and stop() takes out what is there.
+InstallResult install_hook(vise::core::Dx12ImGuiOverlay& overlay,
+                           const vise::core::Dx12ImGuiOverlay::Config& cfg,
+                           Dx12HookPolicy policy,
+                           const std::atomic<CoreHookAnswer>& core_hook,
+                           const std::stop_token& stop) {
+    InstallResult result{};
+    OverlayBootWait boot = OverlayBootWait::capture();
+    std::int64_t settled_ms = 0;
+    std::int64_t first_try_ms = 0;
+    while (!stop.stop_requested()) {
+        const bool settled = boot.settled();
+        const bool ready = settled && vise::core::dx12_overlay_ready();
+        if (policy == Dx12HookPolicy::follow_core) {
+            if (!settled) {
+                settled_ms = 0;
+            } else if (settled_ms == 0) {
+                settled_ms = vise::core::overlay_steady_ms_now();
+            }
+            const CoreHookAnswer answer = core_hook.load(std::memory_order_acquire);
+            const FollowCoreStep step =
+                decide_core_hook(answer, settled, ready, settled ? ms_since(settled_ms) : 0u);
+            if (step == FollowCoreStep::use_window) {
+                if (answer == CoreHookAnswer::yes) {
+                    result.hr = HRESULT_FROM_WIN32(ERROR_NOT_READY);
+                } else {
+                    result.outcome = answer == CoreHookAnswer::no ? Dx12StartOutcome::core_keeps_no_hook
+                                                                  : Dx12StartOutcome::core_did_not_answer;
+                }
+                return result;
+            }
+            if (step == FollowCoreStep::wait) {
+                Sleep(50);
+                continue;
+            }
+        } else if (!ready) {
+            Sleep(50);
+            continue;
+        }
+
+        if (first_try_ms == 0) {
+            first_try_ms = vise::core::overlay_steady_ms_now();
+        }
+        result.hr = overlay.install_auto_hook(cfg);
+        if (SUCCEEDED(result.hr)) {
+            result.outcome = Dx12StartOutcome::in_process;
+            return result;
+        }
+        if (!vise::core::overlay_device_failure_is_transient(static_cast<std::uint32_t>(result.hr))) {
+            return result;
+        }
+        // The window can draw where this overlay cannot, so follow_core does not retry forever.
+        if (policy == Dx12HookPolicy::follow_core && ms_since(first_try_ms) >= in_process_proof_limit_ms) {
+            return result;
+        }
+        std::uint32_t slept = 0u;
+        while (slept < vise::core::overlay_probe_retry_ms && !stop.stop_requested()) {
+            const std::uint32_t remain = vise::core::overlay_probe_retry_ms - slept;
+            const std::uint32_t slice = remain < 50u ? remain : 50u;
+            Sleep(static_cast<DWORD>(slice));
+            slept += slice;
+        }
+    }
+    return result;
+}
+
+// True once the hook has serviced a present of the game.
+bool proves_itself(const vise::core::Dx12ImGuiOverlay& overlay, const std::stop_token& stop) {
+    const std::int64_t installed_ms = vise::core::overlay_steady_ms_now();
+    while (!stop.stop_requested()) {
+        const InProcessProof proof =
+            decide_in_process_proof(overlay.stats().presents_serviced, ms_since(installed_ms));
+        if (proof != InProcessProof::pending) {
+            return proof == InProcessProof::proven;
+        }
+        Sleep(20);
+    }
+    return false;
+}
+
+} // namespace
+
 OverlayDx12::OverlayDx12() = default;
 
 OverlayDx12::~OverlayDx12() {
@@ -717,7 +812,7 @@ bool OverlayDx12::start(MenuUi* ui,
                         std::function<HudState()> hud_provider,
                         std::function<void()> on_quick_waypoint,
                         std::function<void()> on_worker_exit,
-                        std::function<void(std::uint32_t)> on_install_failed) {
+                        std::function<void(Dx12StartOutcome, std::uint32_t)> on_outcome) {
     if (!ui || installer_.joinable() || running_.load(std::memory_order_acquire)) {
         return false;
     }
@@ -819,12 +914,6 @@ bool OverlayDx12::start(MenuUi* ui,
     }
     overlay_->set_visible(true);
 
-    const auto discard = [this]() {
-        ui_->set_feedback_callback({});
-        ui_ = nullptr;
-        overlay_.reset();
-    };
-
     // Never call D3D12CreateDevice on the plugin-init thread. VODKA has a
     // visible window and D3D12Core loaded while boot shaders are still
     // compiling, and a synchronous probe deadlocks nvwgf2umx. The installer
@@ -832,47 +921,33 @@ bool OverlayDx12::start(MenuUi* ui,
     // transient E_OUTOFMEMORY instead of giving up.
     install_pending_.store(true, std::memory_order_release);
     try {
-        installer_ = std::jthread([this, cfg, discard, failed = std::move(on_install_failed)](
+        installer_ = std::jthread([this, cfg, policy, report = std::move(on_outcome)](
                                       std::stop_token stop) {
-            OverlayBootWait boot = OverlayBootWait::capture();
-            bool installed = false;
-            HRESULT hr = E_FAIL;
+            InstallResult result{};
             try {
-                while (!stop.stop_requested()) {
-                    if (!boot.settled() || !vise::core::dx12_overlay_ready()) {
-                        Sleep(50);
-                        continue;
-                    }
-                    hr = overlay_->install_auto_hook(cfg);
-                    if (SUCCEEDED(hr)) {
-                        running_.store(true, std::memory_order_release);
-                        installed = true;
-                        break;
-                    }
-                    if (vise::core::overlay_device_failure_is_transient(
-                            static_cast<std::uint32_t>(hr))) {
-                        std::uint32_t slept = 0u;
-                        while (slept < vise::core::overlay_probe_retry_ms &&
-                               !stop.stop_requested()) {
-                            const std::uint32_t remain = vise::core::overlay_probe_retry_ms - slept;
-                            const std::uint32_t slice = remain < 50u ? remain : 50u;
-                            Sleep(static_cast<DWORD>(slice));
-                            slept += slice;
-                        }
-                        continue;
-                    }
-                    break;
+                result = install_hook(*overlay_, cfg, policy, core_hook_, stop);
+                if (result.outcome == Dx12StartOutcome::in_process &&
+                    policy == Dx12HookPolicy::follow_core && !proves_itself(*overlay_, stop)) {
+                    result.outcome = Dx12StartOutcome::no_present_serviced;
                 }
             } catch (...) {
+                result.outcome = Dx12StartOutcome::install_failed;
+            }
+            // stop() is waiting for this thread. It takes out the hook, if there is
+            // one, before it clears install_pending_.
+            if (stop.stop_requested()) {
+                return;
+            }
+            if (result.outcome == Dx12StartOutcome::in_process) {
+                running_.store(true, std::memory_order_release);
+            } else {
+                // The other backend takes over from here: the menu's worker goes on.
+                release(false);
             }
             install_pending_.store(false, std::memory_order_release);
-            if (installed || stop.stop_requested())
-                return;
-
-            discard();
-            if (!stop.stop_requested() && failed) {
+            if (report) {
                 try {
-                    failed(static_cast<std::uint32_t>(hr));
+                    report(result.outcome, static_cast<std::uint32_t>(result.hr));
                 } catch (...) {
                 }
             }
@@ -882,7 +957,7 @@ bool OverlayDx12::start(MenuUi* ui,
         install_pending_.store(false, std::memory_order_release);
     }
 
-    discard();
+    release(true);
     return false;
 }
 
@@ -891,7 +966,17 @@ void OverlayDx12::stop() {
         installer_.request_stop();
         installer_.join();
     }
-    const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+    release(true);
+    install_pending_.store(false, std::memory_order_release);
+    // The answer is only good for the first start: by a later one vise_core has
+    // its hook in, and the menu's must not go on top of it.
+    core_hook_.store(CoreHookAnswer::unknown, std::memory_order_release);
+}
+
+void OverlayDx12::release(bool worker_ended) {
+    // A hook that is in may have drawn, even if it never proved itself.
+    const bool was_live = running_.exchange(false, std::memory_order_acq_rel) ||
+                          (overlay_ && overlay_->installed());
     if (overlay_) {
         overlay_->set_input_swallow(false);
         overlay_->set_text_input_active(false);
@@ -933,7 +1018,7 @@ void OverlayDx12::stop() {
     hud_provider_ = nullptr;
     on_quick_waypoint_ = nullptr;
     on_worker_exit_ = nullptr;
-    if (was_running && exit_cb) {
+    if (worker_ended && was_live && exit_cb) {
         try {
             exit_cb();
         } catch (...) {

@@ -11,6 +11,7 @@ pub const FALLBACK_FILE_NAME: &str = "settings.json";
 pub const DEFAULT_THEME: &str = "vice-dusk";
 pub const THEME_NAMES: &[&str] = &["vice-dusk", "midnight"];
 pub const DEFAULT_HUB_URL: &str = "https://vise.website";
+pub const DEFAULT_LANGUAGE: &str = "auto";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagerSettings {
@@ -26,6 +27,8 @@ pub struct ManagerSettings {
     pub ignored_runner_keys: Vec<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_language")]
+    pub language: String,
     #[serde(default)]
     pub window_geometry: String,
     #[serde(default)]
@@ -38,6 +41,10 @@ pub struct ManagerSettings {
 
 fn default_theme() -> String {
     DEFAULT_THEME.to_string()
+}
+
+fn default_language() -> String {
+    DEFAULT_LANGUAGE.to_string()
 }
 
 fn default_true() -> bool {
@@ -57,6 +64,7 @@ impl Default for ManagerSettings {
             custom_runners: Vec::new(),
             ignored_runner_keys: Vec::new(),
             theme: DEFAULT_THEME.to_string(),
+            language: DEFAULT_LANGUAGE.to_string(),
             window_geometry: String::new(),
             export_dir: String::new(),
             auto_check_updates: true,
@@ -83,9 +91,14 @@ pub fn normalize_hub_url(url: &str) -> String {
     }
 }
 
+pub fn normalize_language(lang: &str) -> String {
+    crate::i18n::normalize_language_setting(lang)
+}
+
 impl ManagerSettings {
     pub fn sanitize(&mut self) {
         self.theme = normalize_theme(&self.theme);
+        self.language = normalize_language(&self.language);
         self.hub_url = normalize_hub_url(&self.hub_url);
         self.game_dir = crate::runners::valid_game_dir(Path::new(self.game_dir.trim()))
             .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -192,12 +205,14 @@ mod tests {
 
         let mut s = ManagerSettings::default();
         s.theme = "MIDNIGHT".into();
+        s.language = "zh_cn".into();
         s.hub_url = "https://vise.website/".into();
         s.custom_runners = vec!["F:\\a".into(), "F:\\a".into(), "  ".into()];
         save_settings(&s, None, Some(&env)).unwrap();
 
         let loaded = load_settings(None, Some(&env));
         assert_eq!(loaded.theme, "midnight");
+        assert_eq!(loaded.language, "zh-CN");
         assert_eq!(loaded.hub_url, "https://vise.website");
         assert_eq!(loaded.custom_runners, vec!["F:\\a"]);
     }

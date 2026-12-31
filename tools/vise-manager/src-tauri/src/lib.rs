@@ -1,4 +1,5 @@
 pub mod models;
+pub mod i18n;
 pub mod settings;
 pub mod http_client;
 pub mod runners;
