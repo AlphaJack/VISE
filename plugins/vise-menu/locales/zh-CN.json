@@ -6608,5 +6608,7 @@
   "When: Always": "生效条件：始终生效",
   "When: On foot only": "生效条件：仅步行",
   "When: In a vehicle only": "生效条件：仅在载具中",
-  "Vehicle spawn cancelled: wrong vehicle model": "载具生成已取消：载具模型不匹配"
+  "Vehicle spawn cancelled: wrong vehicle model": "载具生成已取消：载具模型不匹配",
+  "Always Teleport to Waypoint": "总是传送到地图标点",
+  "Automatically teleports you the moment you place a new map waypoint.": "每当你在新地图上设置新标点时，立即自动传送到该处。"
 }

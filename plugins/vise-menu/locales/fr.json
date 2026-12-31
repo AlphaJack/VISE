@@ -206,5 +206,7 @@
   "Active": "Actif",
   "Standby": "En veille",
   "Disabled": "Désactivé",
-  "Error": "Erreur"
+  "Error": "Erreur",
+  "Always Teleport to Waypoint": "Toujours se téléporter au repère",
+  "Automatically teleports you the moment you place a new map waypoint.": "Vous téléporte immédiatement dès que vous placez un nouveau repère sur la carte."
 }

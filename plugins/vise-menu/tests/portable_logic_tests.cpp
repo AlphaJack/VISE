@@ -22,6 +22,7 @@
 #include "vise_version.h"
 #include "object_ped_catalog.hpp"
 #include "auto_drive_logic.hpp"
+#include "waypoint_tp_logic.hpp"
 #include "movement_freedom_logic.hpp"
 #include "pause_quit_logic.hpp"
 #include "ped_catalog_data.hpp"
@@ -6346,6 +6347,80 @@ void test_auto_drive_and_movement_logic() {
     CHECK(clear_blocking_spheres(true, std::numeric_limits<double>::quiet_NaN()));
 }
 
+void test_waypoint_tp_logic() {
+    using vise_menu::waypoint_tp::Point;
+    using vise_menu::waypoint_tp::Tracker;
+    using vise_menu::waypoint_tp::decide;
+
+    const Point pin_a{100.0f, 20.0f, 5.0f};
+    const Point pin_b{150.0f, -30.0f, 8.0f};
+    const Point pin_b_nearby{pin_b.x + 0.25f, pin_b.y, pin_b.z};
+    const Point bad{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+
+    // Off: no trigger and the tracker is cleared.
+    Tracker t{};
+    t.valid = true;
+    t.active = true;
+    t.point = pin_a;
+    auto d = decide(t, false, true, pin_b, false);
+    CHECK(!d.trigger);
+    CHECK(!d.tracker.valid && !d.tracker.active);
+
+    // First sample after switching on seeds an existing pin without firing.
+    d = decide(Tracker{}, true, true, pin_a, false);
+    CHECK(!d.trigger);
+    CHECK(d.tracker.valid && d.tracker.active);
+    CHECK(d.tracker.point.x == pin_a.x);
+
+    // The same pin on later ticks does not retrigger.
+    d = decide(d.tracker, true, true, pin_a, false);
+    CHECK(!d.trigger);
+    CHECK(d.tracker.active);
+
+    // Moving the pin to a new spot triggers once.
+    d = decide(d.tracker, true, true, pin_b, false);
+    CHECK(d.trigger);
+    CHECK(d.tracker.point.x == pin_b.x);
+    d = decide(d.tracker, true, true, pin_b, false);
+    CHECK(!d.trigger);
+    // A sub-epsilon jitter on the same pin does not trigger.
+    d = decide(d.tracker, true, true, pin_b_nearby, false);
+    CHECK(!d.trigger);
+
+    // Clearing the map pin is remembered; placing a pin again (same spot) fires.
+    d = decide(d.tracker, true, false, {}, false);
+    CHECK(!d.trigger);
+    CHECK(d.tracker.valid && !d.tracker.active);
+    d = decide(d.tracker, true, true, pin_b, false);
+    CHECK(d.trigger);
+    CHECK(d.tracker.valid && d.tracker.active);
+
+    // While a teleport is pending, the new pin stays pending (no trigger, tracker kept).
+    const Tracker before_busy = d.tracker;
+    d = decide(before_busy, true, true, pin_a, true);
+    CHECK(!d.trigger);
+    CHECK(d.tracker.active && d.tracker.point.x == before_busy.point.x);
+    d = decide(d.tracker, true, true, pin_a, false);
+    CHECK(d.trigger);
+
+    // An active pin with unreadable coordinates is ignored and keeps the tracker.
+    const Tracker held = d.tracker;
+    d = decide(held, true, true, bad, false);
+    CHECK(!d.trigger);
+    CHECK(d.tracker.valid == held.valid && d.tracker.active == held.active);
+    CHECK(d.tracker.point.x == held.point.x);
+
+    // Switching off between ticks forgets the pin so re-enabling only seeds again.
+    Tracker off{};
+    off.valid = true;
+    off.active = true;
+    off.point = pin_a;
+    d = decide(off, false, true, pin_a, false);
+    CHECK(!d.trigger && !d.tracker.valid);
+    d = decide(d.tracker, true, true, pin_b, false);
+    CHECK(!d.trigger);
+}
+
 void test_pause_quit_logic() {
     using namespace vise_menu::pause_quit;
 
@@ -7306,6 +7381,7 @@ int main() {
     test_tick_poll_guards();
     test_pause_quit_logic();
     test_auto_drive_and_movement_logic();
+    test_waypoint_tp_logic();
     test_world_chaos_logic();
     test_animal_controls_logic();
     test_npc_spawner_zh_cn_i18n();

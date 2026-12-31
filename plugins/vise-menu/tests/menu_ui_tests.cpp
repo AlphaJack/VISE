@@ -15629,6 +15629,8 @@ void test_menu_audit_fixes() {
         float ground_z = -12.0f; // sea bed
         float water_z = 0.0f;    // sea surface
         bool has_water = true;
+        bool waypoint_active = true;
+        vise::Vec3 waypoint_pos{450.0f, -320.0f, 0.0f};
         std::vector<AuditCall> calls;
 
         static void log_fn(void*, vise_log_level_t, vise_str_view_t) {}
@@ -15708,9 +15710,11 @@ void test_menu_audit_fixes() {
                        hash == natives::hash::IS_PROTAGONIST_PED_READY_FOR_SWITCH ||
                        hash == natives::hash::HAS_COLLISION_LOADED_AT_POS ||
                        hash == natives::hash::IS_LOAD_SCENE_LOADED ||
-                       hash == natives::hash::LOAD_SCENE_START_SPHERE ||
-                       hash == natives::hash::IS_WAYPOINT_ACTIVE) {
+                       hash == natives::hash::LOAD_SCENE_START_SPHERE) {
                 nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::IS_WAYPOINT_ACTIVE) {
+                nc->returns[0] = st->waypoint_active ? 1u : 0u;
                 nc->return_count = 1u;
             } else if (hash == natives::hash::GET_PERSCHAR_PED_INDEX) {
                 const auto p = (nc->args[0] == 0xAA02ULL) ? st->lucia : st->jason;
@@ -15718,7 +15722,7 @@ void test_menu_audit_fixes() {
                 nc->returns[1] = p.hi;
                 nc->return_count = 2u;
             } else if (hash == natives::hash::GET_WAYPOINT_COORDS) {
-                ret_vec3(nc, {450.0f, -320.0f, 0.0f});
+                ret_vec3(nc, st->waypoint_pos);
             } else if (hash == natives::hash::GET_GROUND_Z_AND_NORMAL) {
                 if (nc->arg_count >= 3u && nc->args[2] != 0u) {
                     *reinterpret_cast<float*>(static_cast<uintptr_t>(nc->args[2])) = st->ground_z;
@@ -15913,6 +15917,89 @@ void test_menu_audit_fixes() {
         CHECK(checked_water);
         CHECK(landed_above_water);
         CHECK(zeroed_vel);
+    }
+
+    // 5a. "Always Teleport to Waypoint" toggle lives on the Teleport page and
+    //     teleports as soon as a new map waypoint is marked, without any menu action.
+    {
+        auto unpack_vec3 = [](uint64_t lo, uint64_t hi) noexcept -> vise::Vec3 {
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            const uint32_t bx = static_cast<uint32_t>(lo & 0xFFFFFFFFu);
+            const uint32_t by = static_cast<uint32_t>(lo >> 32u);
+            const uint32_t bz = static_cast<uint32_t>(hi & 0xFFFFFFFFu);
+            std::memcpy(&x, &bx, sizeof(x));
+            std::memcpy(&y, &by, sizeof(y));
+            std::memcpy(&z, &bz, sizeof(z));
+            return {x, y, z};
+        };
+
+        auto has_call = [&](uint64_t hash) {
+            return std::any_of(mock.calls.begin(), mock.calls.end(),
+                               [&](const AuditCall& c) { return c.hash == hash; });
+        };
+        auto last_call = [&](uint64_t hash) -> const AuditCall* {
+            for (auto it = mock.calls.rbegin(); it != mock.calls.rend(); ++it) {
+                if (it->hash == hash) return &*it;
+            }
+            return nullptr;
+        };
+
+        const MenuPage tp_pg = trainer.build_page("teleport");
+        const MenuRow* always = find_row(tp_pg, "Always Teleport to Waypoint");
+        CHECK(always != nullptr && always->kind == RowKind::Toggle && always->on_toggle);
+        CHECK(always != nullptr && !always->bool_val);
+        if (always && always->on_toggle) {
+            mock.calls.clear();
+            mock.waypoint_active = true;
+            mock.waypoint_pos = {450.0f, -320.0f, 0.0f};
+
+            // Switched on with a pin already on the map: record it, do not teleport.
+            always->on_toggle(true);
+            trainer.on_script_tick(0.1);
+            CHECK(has_call(natives::hash::IS_WAYPOINT_ACTIVE));
+            CHECK(!has_call(natives::hash::LOAD_SCENE_START_SPHERE));
+            // Holding the same pin keeps waiting.
+            trainer.on_script_tick(0.1);
+            CHECK(!has_call(natives::hash::LOAD_SCENE_START_SPHERE));
+
+            // Clear the pin, then mark a new one: the teleport fires immediately.
+            mock.waypoint_active = false;
+            trainer.on_script_tick(0.1);
+            mock.waypoint_active = true;
+            mock.waypoint_pos = {900.0f, -800.0f, 0.0f};
+            mock.calls.clear();
+            trainer.on_script_tick(0.1);
+            CHECK(has_call(natives::hash::LOAD_SCENE_START_SPHERE));
+            const AuditCall* focus = last_call(natives::hash::SET_FOCUS_POS_AND_VEL);
+            CHECK(focus != nullptr);
+            if (focus) {
+                const vise::Vec3 fp = unpack_vec3(focus->args[0], focus->args[1]);
+                CHECK(std::fabs(fp.x - 900.0f) < 0.01f && std::fabs(fp.y + 800.0f) < 0.01f);
+            }
+
+            // Finish the ground-sweep teleport; holding the same pin does not retrigger.
+            for (int i = 0; i < 10; ++i) {
+                trainer.on_script_tick(0.08);
+            }
+            mock.calls.clear();
+            for (int i = 0; i < 3; ++i) {
+                trainer.on_script_tick(0.08);
+            }
+            CHECK(!has_call(natives::hash::LOAD_SCENE_START_SPHERE));
+
+            // Turning the toggle off stops automatic waypoint teleports.
+            always->on_toggle(false);
+            mock.waypoint_active = false;
+            trainer.on_script_tick(0.1);
+            mock.waypoint_active = true;
+            mock.waypoint_pos = {1200.0f, 100.0f, 0.0f};
+            mock.calls.clear();
+            trainer.on_script_tick(0.1);
+            CHECK(!has_call(natives::hash::LOAD_SCENE_START_SPHERE));
+
+            mock.waypoint_active = true;
+            mock.waypoint_pos = {450.0f, -320.0f, 0.0f};
+        }
     }
 
     // 6. Restore Character (Failsafe) row exists in Model Changer and resets visibility/props/control.

@@ -4582,5 +4582,7 @@
   "Type to filter Service & Workers NPC models.": "서비스 및 근로자 NPC 모델을 검색합니다.",
   "Browse & search 809 Mission & Other models to spawn as NPCs.": "임무 및 기타 모델 809종을 둘러보거나 검색해 NPC로 소환합니다.",
   "Mission & Other NPCS (809)  [/ SEARCH]": "임무 및 기타 NPC (809)  [/ 검색]",
-  "Type to filter Mission & Other NPC models.": "임무 및 기타 NPC 모델을 검색합니다."
+  "Type to filter Mission & Other NPC models.": "임무 및 기타 NPC 모델을 검색합니다.",
+  "Always Teleport to Waypoint": "항상 웨이포인트로 순간이동",
+  "Automatically teleports you the moment you place a new map waypoint.": "지도에 새 웨이포인트를 설정하는 즉시 자동으로 순간이동합니다."
 }

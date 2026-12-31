@@ -965,6 +965,7 @@ private:
     struct TeleportState {
         int forward_distance = 15;
         int up_distance = 50;
+        bool always_waypoint_tp = false; // "Always Teleport to Waypoint" toggle
         bool has_undo = false;
         vise::Vec3 undo_pos{};
         float undo_heading = 0.0f;
@@ -1556,6 +1557,7 @@ private:
     void apply_atmosphere_preset(std::size_t preset_index);
     void reset_atmosphere_to_live();
     void begin_waypoint_teleport(vise::NativeHandle ped);
+    void poll_auto_waypoint_teleport(vise::NativeHandle ped);
     void teleport_to_nearest_road(vise::NativeHandle ped);
     void begin_ground_sweep_teleport(vise::NativeHandle ped, float x, float y,
                                      const std::string& label, float fallback_z = 200.0f,

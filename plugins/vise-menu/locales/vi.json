@@ -4386,5 +4386,7 @@
   "Line-delimited JSON commands (ping, status, list_rows, list_binds, invoke, toggle) on \\\\.\\pipe\\VISE-Menu-Control.": "Lệnh JSON theo từng dòng (ping, status, list_rows, list_binds, invoke, toggle) qua \\\\.\\pipe\\VISE-Menu-Control.",
   "Active": "Đang chạy",
   "Standby": "Đang chờ",
-  "Error": "Lỗi"
+  "Error": "Lỗi",
+  "Always Teleport to Waypoint": "Luôn dịch chuyển đến điểm đánh dấu",
+  "Automatically teleports you the moment you place a new map waypoint.": "Tự động dịch chuyển ngay khi bạn đặt điểm đánh dấu mới trên bản đồ."
 }

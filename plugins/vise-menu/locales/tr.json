@@ -2868,5 +2868,7 @@
   "Save this vehicle with its current preset, kit and installed parts.": "Bu aracı mevcut ön ayarı, kiti ve takılı parçalarıyla kaydeder.",
   "Copy this vehicle beside you using its installed parts, paint, plate and lights.": "Bu aracı takılı parçaları, boyası, plakası ve ışıklarıyla yanınıza kopyalar.",
   "Updated factory preset: ": "Fabrika ön ayarı güncellendi: ",
-  "Could not update garage entry": "Garaj girdisi güncellenemedi"
+  "Could not update garage entry": "Garaj girdisi güncellenemedi",
+  "Always Teleport to Waypoint": "Her Zaman Haritadaki İşarete Işınlan",
+  "Automatically teleports you the moment you place a new map waypoint.": "Haritaya yeni bir işaret koyduğunuz anda sizi otomatik olarak oraya ışınlar."
 }

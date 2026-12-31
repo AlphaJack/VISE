@@ -206,5 +206,7 @@
   "Active": "Ativo",
   "Standby": "Em espera",
   "Disabled": "Desativado",
-  "Error": "Erro"
+  "Error": "Erro",
+  "Always Teleport to Waypoint": "Sempre teletransportar para o marcador",
+  "Automatically teleports you the moment you place a new map waypoint.": "Teletransporta você na hora assim que você coloca um novo marcador no mapa."
 }

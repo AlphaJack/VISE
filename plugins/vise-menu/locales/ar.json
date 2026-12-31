@@ -1152,5 +1152,7 @@
   "Front Suspension Height": "ارتفاع التعليق الأمامي",
   "Rear Suspension Height": "ارتفاع التعليق الخلفي",
   "Front Track Width": "تباعد العجلات الأمامية",
-  "Rear Track Width": "تباعد العجلات الخلفية"
+  "Rear Track Width": "تباعد العجلات الخلفية",
+  "Always Teleport to Waypoint": "دائمًا الانتقال إلى علامة الخريطة",
+  "Automatically teleports you the moment you place a new map waypoint.": "ينقلك تلقائيًا إلى علامة الخريطة فور وضع علامة جديدة."
 }

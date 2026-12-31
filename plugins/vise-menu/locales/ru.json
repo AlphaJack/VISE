@@ -206,5 +206,7 @@
   "Active": "Активен",
   "Standby": "Ожидание",
   "Disabled": "Отключён",
-  "Error": "Ошибка"
+  "Error": "Ошибка",
+  "Always Teleport to Waypoint": "Всегда телепортироваться к метке",
+  "Automatically teleports you the moment you place a new map waypoint.": "Мгновенно телепортирует вас, как только вы ставите новую метку на карте."
 }

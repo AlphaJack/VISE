@@ -621,5 +621,7 @@
   "Active": "運作中",
   "Standby": "待命",
   "Disabled": "已停用",
-  "Error": "錯誤"
+  "Error": "錯誤",
+  "Always Teleport to Waypoint": "總是傳送到地圖標點",
+  "Automatically teleports you the moment you place a new map waypoint.": "每當你在新地圖上設定新標點時，立即自動傳送到該處。"
 }
