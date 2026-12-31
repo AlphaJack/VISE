@@ -675,6 +675,7 @@ struct WeaponAttachmentJob {
     std::string display_name;
     bool reselect_when_done = false;
     uint16_t ticks_left = 90u;
+    std::size_t next_item_index = 0u;
     std::vector<WeaponAttachmentItemState> items;
 
     [[nodiscard]] bool has_guid() const noexcept {
@@ -736,10 +737,12 @@ struct WeaponAttachmentRestorer {
 
     vise::NativeHandle ped{};
     std::vector<WeaponAttachmentJob> pending;
+    std::size_t next_job_index = 0u;
     ChildSubmitFn submit_fn = &scarlett::submit_inventory_child_item;
 
     void clear_pending() noexcept {
         pending.clear();
+        next_job_index = 0u;
         ped = {};
     }
 
@@ -832,10 +835,16 @@ struct WeaponAttachmentRestorer {
 
         // Shared per-tick transaction budget covering both child equips
         // (INVENTORY_EQUIP_ITEM_WITH_GUID -> 0x02ED7000) and new child grants
-        // (SubmitAddItemTx -> 0x01B111B0).
+        // (SubmitAddItemTx -> 0x01B111B0), scheduled round-robin across jobs and
+        // unfinished items so repeated invalid tx IDs cannot starve later attachments.
         std::size_t tx_ops_this_tick = 0u;
+        const std::size_t job_count = pending.size();
+        const std::size_t job_start = (job_count > 0u) ? (next_job_index % job_count) : 0u;
+        bool rotated_job = false;
 
-        for (auto& job : pending) {
+        for (std::size_t j_off = 0u; j_off < job_count; ++j_off) {
+            const std::size_t job_idx = (job_start + j_off) % job_count;
+            auto& job = pending[job_idx];
             if (!job.has_guid()) {
                 if (!scarlett::resolve_ped_weapon_guid(
                         inv, ped, inv_id, job.weapon_key, current == job.weapon_key, job.weapon_guid)) {
@@ -860,7 +869,11 @@ struct WeaponAttachmentRestorer {
                 }
             }
 
-            for (auto& item : job.items) {
+            const std::size_t item_count = job.items.size();
+            const std::size_t item_start = (item_count > 0u) ? (job.next_item_index % item_count) : 0u;
+            for (std::size_t i_off = 0u; i_off < item_count; ++i_off) {
+                const std::size_t item_idx = (item_start + i_off) % item_count;
+                auto& item = job.items[item_idx];
                 if (item.done) {
                     continue;
                 }
@@ -873,9 +886,18 @@ struct WeaponAttachmentRestorer {
                         continue;
                     }
                     if (tx_ops_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
+                        if (!rotated_job) {
+                            next_job_index = job_idx;
+                            rotated_job = true;
+                        }
                         continue;
                     }
                     ++tx_ops_this_tick;
+                    job.next_item_index = (item_idx + 1u) % item_count;
+                    if (!rotated_job && tx_ops_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
+                        next_job_index = (job_idx + 1u) % job_count;
+                        rotated_job = true;
+                    }
                     const int32_t equip_tx = scarlett::set_wardrobe_guid_equipped(
                         inv, inv_id, child_guid, true, kWeaponAttachmentAddReason);
                     if (scarlett::is_valid_inventory_tx(equip_tx)) {
@@ -887,14 +909,23 @@ struct WeaponAttachmentRestorer {
                     continue;
                 }
                 if (tx_ops_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
+                    if (!rotated_job) {
+                        next_job_index = job_idx;
+                        rotated_job = true;
+                    }
                     continue;
                 }
                 const bool ok = submit_fn != nullptr &&
                                 submit_fn(ped, job.weapon_guid, item.spec.item_hash,
                                           item.spec.slot_hash, kWeaponAttachmentAddReason);
+                job.next_item_index = (item_idx + 1u) % item_count;
                 if (ok) {
                     item.submitted = true;
                     ++tx_ops_this_tick;
+                    if (!rotated_job && tx_ops_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
+                        next_job_index = (job_idx + 1u) % job_count;
+                        rotated_job = true;
+                    }
                     char sbuf[192]{};
                     std::snprintf(sbuf, sizeof(sbuf),
                                   "[vise-menu] Queued attachment 0x%08X (slot=0x%08X) for %s (0x%08X, inv_id=0x%X)",
@@ -917,7 +948,7 @@ struct WeaponAttachmentRestorer {
                 }
                 const auto hashes = job.active_component_hashes();
                 const bool obj_synced = scarlett::apply_weapon_object_components(
-                    inv, ped, inv_id, job.weapon_guid, is_active, hashes);
+                    inv, ped, inv_id, job.weapon_guid, current == job.weapon_key, hashes);
                 ammo.request(ped, job.weapon_key);
                 const std::string name =
                     resolve_weapon_display_name(job.weapon_key, job.display_name);
@@ -959,6 +990,11 @@ struct WeaponAttachmentRestorer {
         }
 
         std::erase_if(pending, [](const WeaponAttachmentJob& job) { return job.ticks_left == 0u; });
+        if (pending.empty()) {
+            next_job_index = 0u;
+        } else {
+            next_job_index %= pending.size();
+        }
         return result;
     }
 };
@@ -7803,9 +7839,13 @@ void Trainer::begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index) {
         notify("Player or natives unavailable");
         return;
     }
+    if (!release_pending_weapon()) {
+        notify("Weapon request already pending");
+        return;
+    }
+    pending_weapon_kit_queue_.clear();
     runtime_ext_->weapon_attachments.clear_pending();
     const auto& kit = kCuratedWeaponKits[kit_index];
-    pending_weapon_kit_queue_.clear();
     pending_kit_name_ = kit.name;
     pending_kit_granted_ = 0;
 
@@ -12639,23 +12679,30 @@ void Trainer::apply_loadout_preset(const LoadoutPreset& raw_preset) {
 
         // 1. Equip saved primary weapon if owned, or acquire it safely (preserving saved attachments).
         if (preset.primary_weapon_hash != 0u) {
-            runtime_ext_->weapon_attachments.clear_pending();
-            if (inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON, ped, preset.primary_weapon_hash,
-                                static_cast<int32_t>(0), false)) {
-                inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ped, preset.primary_weapon_hash,
-                                true, static_cast<int32_t>(0), false, false, static_cast<int32_t>(0));
-                if (!preset.primary_weapon_attachments.empty()) {
-                    runtime_ext_->weapon_attachments.request(
-                        ped,
-                        preset.primary_weapon_hash,
-                        preset.primary_weapon_attachments,
-                        true,
-                        resolve_weapon_display_name(preset.primary_weapon_hash));
-                }
+            if (!release_pending_weapon()) {
+                notify("Weapon request already pending");
             } else {
-                begin_weapon_acquire(ped, preset.primary_weapon_hash,
-                                     resolve_weapon_display_name(preset.primary_weapon_hash), 250u,
-                                     preset.primary_weapon_attachments);
+                pending_weapon_kit_queue_.clear();
+                pending_kit_name_.clear();
+                pending_kit_granted_ = 0;
+                runtime_ext_->weapon_attachments.clear_pending();
+                if (inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON, ped, preset.primary_weapon_hash,
+                                    static_cast<int32_t>(0), false)) {
+                    inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ped, preset.primary_weapon_hash,
+                                    true, static_cast<int32_t>(0), false, false, static_cast<int32_t>(0));
+                    if (!preset.primary_weapon_attachments.empty()) {
+                        runtime_ext_->weapon_attachments.request(
+                            ped,
+                            preset.primary_weapon_hash,
+                            preset.primary_weapon_attachments,
+                            true,
+                            resolve_weapon_display_name(preset.primary_weapon_hash));
+                    }
+                } else {
+                    begin_weapon_acquire(ped, preset.primary_weapon_hash,
+                                         resolve_weapon_display_name(preset.primary_weapon_hash), 250u,
+                                         preset.primary_weapon_attachments);
+                }
             }
         }
 
@@ -17388,6 +17435,13 @@ MenuPage Trainer::build_weapon_page() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
                 if (ped.valid()) {
+                    if (!release_pending_weapon()) {
+                        notify("Weapon request already pending");
+                        return;
+                    }
+                    pending_weapon_kit_queue_.clear();
+                    pending_kit_name_.clear();
+                    pending_kit_granted_ = 0;
                     runtime_ext_->weapon_attachments.clear_pending();
                     for (int32_t carry_class = 1; carry_class <= 3; ++carry_class) {
                         inv_.call<void>(natives::hash::REMOVE_ALL_PED_WEAPONS_OF_CATEGORY, ped, carry_class);
