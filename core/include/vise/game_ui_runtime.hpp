@@ -620,7 +620,9 @@ struct GameUiRuntime {
     std::array<float, max_settings_page_rows> settings_page_float_values{};
     uint32_t settings_page_pending_id = 0u;
     uint64_t settings_page_pending_ms = 0u;
-    uint32_t settings_page_active_id = 0u;
+    // The game tick can skip settings_pages_mutex when no page is active.
+    // Read the rest of the page state only under the mutex.
+    std::atomic<uint32_t> settings_page_active_id{0u};
     void* settings_page_active_screen = nullptr;
     uint64_t settings_page_active_last_ms = 0u;
     bool settings_page_rendered = false;
