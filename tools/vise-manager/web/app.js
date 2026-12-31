@@ -2451,12 +2451,25 @@
     return true;
   }
 
+  function renderDownloadDirHtml(downloadDir, defaultDownloadDir) {
+    if (downloadDir) {
+      return `<span class="path-ltr" dir="ltr">${esc(downloadDir)}</span>`;
+    }
+    const marker = "\u0000PATH\u0000";
+    const rendered = t("pref.download_dir_desc", { path: marker });
+    const idx = rendered.indexOf(marker);
+    if (idx === -1) return esc(rendered);
+    const before = rendered.slice(0, idx);
+    const after = rendered.slice(idx + marker.length);
+    return `${esc(before)}<span class="path-ltr" dir="ltr">${esc(defaultDownloadDir)}</span>${esc(after)}`;
+  }
+
   function refreshDownloadDirRow() {
     const dlDir = (state.data && state.data.settings && state.data.settings.download_dir) || "";
     const defDir = (state.data && state.data.default_download_dir) || "";
     const label = $("#pref-download-path");
     if (label) {
-      label.textContent = dlDir || t("pref.download_dir_desc", { path: defDir });
+      label.innerHTML = renderDownloadDirHtml(dlDir, defDir);
     }
     const resetBtn = $("#pref-download-reset");
     if (resetBtn) resetBtn.hidden = !dlDir;
@@ -2543,7 +2556,7 @@
       <div class="cfg-row">
         <div style="min-width:0">
           <div class="cfg-title">${esc(t("pref.download_dir"))}</div>
-          <div class="cfg-desc" id="pref-download-path" style="overflow-wrap:anywhere">${esc(downloadDir || t("pref.download_dir_desc", { path: defaultDownloadDir }))}</div>
+          <div class="cfg-desc" id="pref-download-path" style="overflow-wrap:anywhere">${renderDownloadDirHtml(downloadDir, defaultDownloadDir)}</div>
         </div>
         <div class="pref-actions">
           <button type="button" class="btn-outline btn-xs" id="pref-download-open">${esc(t("common.open"))}</button>
@@ -2553,11 +2566,11 @@
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">${esc(t("pref.keep_downloaded_mods"))}</div>
-          <div class="cfg-desc">${esc(t("pref.keep_downloaded_mods_desc"))}</div>
+          <div class="cfg-title" id="pref-keep-downloads-title">${esc(t("pref.keep_downloaded_mods"))}</div>
+          <div class="cfg-desc" id="pref-keep-downloads-desc">${esc(t("pref.keep_downloaded_mods_desc"))}</div>
         </div>
         <label class="geo-switch">
-          <input type="checkbox" id="pref-keep-downloads" ${keepDownloads ? "checked" : ""}>
+          <input type="checkbox" id="pref-keep-downloads" aria-labelledby="pref-keep-downloads-title" aria-describedby="pref-keep-downloads-desc" ${keepDownloads ? "checked" : ""}>
           <span class="geo-track"></span>
         </label>
       </div>
@@ -2655,8 +2668,22 @@
       if (res && !res.ok && res.error) showToast(res.error, "error");
     };
     $("#pref-keep-downloads").onchange = async (e) => {
-      const res = await callApi("update_preferences", { keep_downloaded_mods: e.target.checked });
-      if (res.ok) state.data = res.state;
+      const input = e.currentTarget || e.target;
+      const prev = Boolean(state.data?.settings?.keep_downloaded_mods);
+      const next = Boolean(input.checked);
+      input.disabled = true;
+      try {
+        const res = await callApi("update_preferences", { keep_downloaded_mods: next });
+        if (res && res.ok) {
+          state.data = res.state;
+          input.checked = Boolean(state.data?.settings?.keep_downloaded_mods);
+        } else {
+          input.checked = Boolean(state.data?.settings?.keep_downloaded_mods ?? prev);
+          showToast((res && res.error) || t("common.bridge_unavailable"), "error");
+        }
+      } finally {
+        input.disabled = false;
+      }
     };
     $("#pref-language").onchange = async (e) => {
       const selectEl = e.currentTarget;
@@ -3347,6 +3374,9 @@
         if (!res.ok) return showToast(res.error || t("profiles.collection_install_failed"), "error");
         state.selectedProfile = res.id || "";
         showToast(t("profiles.collection_installed"), "success");
+        if (Array.isArray(res.warnings) && res.warnings.length) {
+          showToast(res.warnings[0], "warn");
+        }
         const fresh = await callApi("get_state");
         if (fresh && fresh.app) state.data = fresh;
         renderGlobal();

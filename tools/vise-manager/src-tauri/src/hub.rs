@@ -622,14 +622,23 @@ fn sanitize_download_filename(file_name: &str) -> ViseResult<String> {
 pub fn kept_archive_filename(slug: &str, version: &str, file_name: &str) -> ViseResult<String> {
     let clean_slug = validate_slug(slug)?;
     let safe_fn = sanitize_download_filename(file_name)?;
-    let clean_ver: String = version
-        .trim()
+    let raw_ver = version.trim();
+    let clean_ver: String = raw_ver
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         .take(32)
         .collect::<String>()
         .trim_matches(|c| c == '.' || c == '-')
         .to_string();
+
+    let mut hasher = Sha256::new();
+    hasher.update(clean_slug.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(raw_ver.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(safe_fn.to_ascii_lowercase().as_bytes());
+    let id_hex = hex::encode(hasher.finalize());
+    let id_suffix = format!("-{}", &id_hex[..8]);
 
     let low_fn = safe_fn.to_ascii_lowercase();
     let (stem, ext) = if low_fn.ends_with(".vpatch.json") {
@@ -663,8 +672,13 @@ pub fn kept_archive_filename(slug: &str, version: &str, file_name: &str) -> Vise
         format!("{}-{}", clean_slug, stem)
     };
 
-    let max_stem = 180usize.saturating_sub(ext.len()).max(1);
-    let clamped_stem: String = if candidate_stem.len() > max_stem {
+    let effective_ext = if ext.len() + id_suffix.len() + 1 <= 180 {
+        ext
+    } else {
+        ""
+    };
+    let max_stem = 180usize - effective_ext.len() - id_suffix.len();
+    let mut clamped_stem = if candidate_stem.len() > max_stem {
         let mut s = String::new();
         for ch in candidate_stem.chars() {
             if s.len() + ch.len_utf8() > max_stem {
@@ -676,8 +690,11 @@ pub fn kept_archive_filename(slug: &str, version: &str, file_name: &str) -> Vise
     } else {
         candidate_stem
     };
+    if clamped_stem.is_empty() {
+        clamped_stem.push_str("mod");
+    }
 
-    let final_name = format!("{}{}", clamped_stem, ext);
+    let final_name = format!("{}{}{}", clamped_stem, id_suffix, effective_ext);
     sanitize_download_filename(&final_name)
 }
 
@@ -3448,30 +3465,52 @@ mod tests {
 
     #[test]
     fn kept_archive_filename_preserves_extensions_and_avoids_collisions() {
+        let drift = kept_archive_filename("vice-drift", "1.2.0", "vice-drift-1.2.0.zip").unwrap();
+        assert!(drift.starts_with("vice-drift-1.2.0-"));
+        assert!(drift.ends_with(".zip"));
         assert_eq!(
-            kept_archive_filename("vice-drift", "1.2.0", "vice-drift-1.2.0.zip").unwrap(),
-            "vice-drift-1.2.0.zip"
+            drift,
+            kept_archive_filename("vice-drift", "1.2.0", "vice-drift-1.2.0.zip").unwrap()
         );
-        assert_eq!(
-            kept_archive_filename("vice-drift", "1.2.0", "release.zip").unwrap(),
-            "vice-drift-1.2.0-release.zip"
-        );
-        assert_eq!(
-            kept_archive_filename("speedometer", "2.0", "speedometer.luau").unwrap(),
-            "speedometer-2.0.luau"
-        );
-        assert_eq!(
-            kept_archive_filename("drift-tune", "1.0", "drift-tune.vpatch.json").unwrap(),
-            "drift-tune-1.0.vpatch.json"
-        );
-        assert_eq!(
-            kept_archive_filename("speedometer", "", "script.luau").unwrap(),
-            "speedometer-script.luau"
-        );
-        let long_name = format!("{}.zip", "a".repeat(170));
-        let clamped = kept_archive_filename("my-mod", "1.0.0", &long_name).unwrap();
-        assert!(clamped.len() <= 180);
-        assert!(clamped.ends_with(".zip"));
+
+        let release = kept_archive_filename("vice-drift", "1.2.0", "release.zip").unwrap();
+        assert!(release.starts_with("vice-drift-1.2.0-release-"));
+        assert!(release.ends_with(".zip"));
+        assert_ne!(drift, release);
+
+        let luau = kept_archive_filename("speedometer", "2.0", "speedometer.luau").unwrap();
+        assert!(luau.starts_with("speedometer-2.0-"));
+        assert!(luau.ends_with(".luau"));
+
+        let vpatch = kept_archive_filename("drift-tune", "1.0", "drift-tune.vpatch.json").unwrap();
+        assert!(vpatch.starts_with("drift-tune-1.0-"));
+        assert!(vpatch.ends_with(".vpatch.json"));
+
+        let no_ver = kept_archive_filename("speedometer", "", "script.luau").unwrap();
+        assert!(no_ver.starts_with("speedometer-script-"));
+        assert!(no_ver.ends_with(".luau"));
+
+        // Distinct slugs that both prefix-match the same filename must not collide.
+        let slug_a = kept_archive_filename("foo", "1", "foo-bar.zip").unwrap();
+        let slug_b = kept_archive_filename("foo-bar", "1", "foo-bar.zip").unwrap();
+        assert_ne!(slug_a.to_ascii_lowercase(), slug_b.to_ascii_lowercase());
+
+        // Distinct versions where one is a substring of the filename must not collide.
+        let ver_a = kept_archive_filename("speedometer", "1", "speedometer-1.0.zip").unwrap();
+        let ver_b = kept_archive_filename("speedometer", "1.0", "speedometer-1.0.zip").unwrap();
+        assert_ne!(ver_a.to_ascii_lowercase(), ver_b.to_ascii_lowercase());
+
+        // Long names reserve space for the identity hash before truncating the stem.
+        let long_a = format!("{}a.zip", "a".repeat(169));
+        let long_b = format!("{}b.zip", "a".repeat(169));
+        let clamped_a = kept_archive_filename("my-mod", "1.0.0", &long_a).unwrap();
+        let clamped_b = kept_archive_filename("my-mod", "1.0.0", &long_b).unwrap();
+        assert!(clamped_a.len() <= 180);
+        assert!(clamped_b.len() <= 180);
+        assert!(clamped_a.ends_with(".zip"));
+        assert!(clamped_b.ends_with(".zip"));
+        assert_ne!(clamped_a.to_ascii_lowercase(), clamped_b.to_ascii_lowercase());
+
         assert!(kept_archive_filename("my-mod", "1.0.0", "../evil.zip").is_err());
         assert!(kept_archive_filename("my-mod", "1.0.0", "CON.zip").is_err());
     }
