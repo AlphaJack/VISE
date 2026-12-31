@@ -107,6 +107,41 @@ void test_install_decisions()
     }
 }
 
+// The case vise_core logs as "keeping DX12 overlay enabled", and the only one in
+// which VISE Menu may follow it into the frame.
+void test_overlay_keeps_hook()
+{
+    using namespace vise::core;
+
+    FrameGenSignals kept{};
+    kept.mode = FrameGenCompatMode::automatic;
+    kept.host_is_vodka_runner = true;
+    kept.in_process_overlay_required = true;
+    CHECK(frame_gen_overlay_keeps_hook(kept));
+
+    // Any of the three signs of frame generation counts.
+    FrameGenSignals other_sign = kept;
+    other_sign.host_is_vodka_runner = false;
+    CHECK(!frame_gen_overlay_keeps_hook(other_sign));
+    other_sign.module_loaded = true;
+    CHECK(frame_gen_overlay_keeps_hook(other_sign));
+    other_sign.module_loaded = false;
+    other_sign.module_beside_host = true;
+    CHECK(frame_gen_overlay_keeps_hook(other_sign));
+
+    // Nothing draws in process, so auto leaves the shared functions alone.
+    FrameGenSignals unused = kept;
+    unused.in_process_overlay_required = false;
+    CHECK(!frame_gen_overlay_keeps_hook(unused));
+
+    // safe never hooks them. off hooks them whether or not frame generation is there.
+    FrameGenSignals other_mode = kept;
+    other_mode.mode = FrameGenCompatMode::safe;
+    CHECK(!frame_gen_overlay_keeps_hook(other_mode));
+    other_mode.mode = FrameGenCompatMode::off;
+    CHECK(!frame_gen_overlay_keeps_hook(other_mode));
+}
+
 void test_module_and_slot_classification()
 {
     using namespace vise::core;
@@ -148,6 +183,7 @@ int main()
 {
     test_config_parsing();
     test_install_decisions();
+    test_overlay_keeps_hook();
     test_module_and_slot_classification();
     if (g_failures != 0) {
         std::fprintf(stderr, "frame_gen_compat_tests: %d failure(s)\n", g_failures);
