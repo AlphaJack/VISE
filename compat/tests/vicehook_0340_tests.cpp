@@ -623,13 +623,13 @@ int main()
     CHECK(GetModuleFileNameW(dll, dll_path_w, static_cast<DWORD>(std::size(dll_path_w))) > 0);
     const std::filesystem::path dll_dir = std::filesystem::path(dll_path_w).parent_path();
 
-    // 1. Check the 0.34.0 version, full PE export count, and ordinals @284..@315.
-    CHECK(getHookVersion() == 0x002200u);
+    // 1. Check the 0.38.1 version, full PE export count, and ordinals @284..@315.
+    CHECK(getHookVersion() == 0x002601u);
     char build_buf[128]{};
     CHECK(getHookBuild(build_buf, static_cast<int>(sizeof(build_buf))) > 0);
-    CHECK(std::string_view(build_buf).starts_with("0.34.0 dev "));
+    CHECK(std::string_view(build_buf).starts_with("0.38.1 dev "));
 
-    CHECK(count_pe_exports(dll) == 356u);
+    CHECK(count_pe_exports(dll) == 363u);
     CHECK(GetProcAddress(dll, "vehiclePedal") == GetProcAddress(dll, MAKEINTRESOURCEA(283)));
 
     constexpr const char* kExports034[] = {
@@ -1113,6 +1113,6 @@ int main()
     }
 
     attachment.detach();
-    std::puts("ViceHook 0.34.0 compatibility tests PASSED");
+    std::puts("ViceHook 0.38.1 compatibility tests PASSED");
     return 0;
 }
