@@ -173,6 +173,15 @@ void test_find_entry() {
     check(is_find_entry(code), "lookup with a redirected thread-block load accepted");
     code[10] = 0x90;
     check(!is_find_entry(code), "unknown redirect rejected");
+    const std::uint8_t redirect_nop4[]{0xE8, 0x12, 0x34, 0x56, 0xFF, 0x90, 0x90, 0x90, 0x90};
+    std::memcpy(code + 5, redirect_nop4, sizeof(redirect_nop4));
+    check(is_find_entry(code), "lookup with plain-nop call redirect accepted");
+    const std::uint8_t redirect_call_rip[]{0xFF, 0x15, 0x10, 0x20, 0x00, 0x00, 0x90, 0x90, 0x90};
+    std::memcpy(code + 5, redirect_call_rip, sizeof(redirect_call_rip));
+    check(is_find_entry(code), "lookup with indirect-call TLS redirect accepted");
+    const std::uint8_t redirect_mov_rip[]{0x48, 0x8B, 0x05, 0x10, 0x20, 0x00, 0x00, 0x66, 0x90};
+    std::memcpy(code + 5, redirect_mov_rip, sizeof(redirect_mov_rip));
+    check(is_find_entry(code), "lookup with RIP-relative TLS load redirect accepted");
     std::memcpy(code, stock, sizeof(code));
     code[14] = 0xCC;
     check(!is_find_entry(code), "different lookup code rejected");
