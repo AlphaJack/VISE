@@ -2193,6 +2193,7 @@ void OverlayD3D11::thread_main() {
     Clock::time_point last_hud_poll{};
     bool prev_menu_open = false;
     bool last_any_content = false;
+    BYTE last_hwnd_alpha = 0u;
 
     try {
     bool quit = false;
@@ -2225,6 +2226,7 @@ void OverlayD3D11::thread_main() {
             hwnd = nullptr;
             graphics_ready = false;
             overlay_visible = false;
+            last_hwnd_alpha = 0u;
             next_device_retry = now;
         }
 
@@ -2395,8 +2397,9 @@ void OverlayD3D11::thread_main() {
             if (init_ok) {
                 graphics_ready = true;
                 last_overlay_rect = RECT{0, 0, 0, 0};
-                if (d3d.mode == RenderMode::HwndFallback && !ui_->is_open()) {
-                    // In HWND-fallback mode (Wine/DXVK), only render while the menu is open.
+                last_hwnd_alpha = 0u;
+                if (d3d.mode == RenderMode::HwndFallback && !ui_->is_open() && !studio_curtain_active) {
+                    // In HWND-fallback mode (Wine/DXVK), only render while the menu or curtain is open.
                     Sleep(16);
                     continue;
                 }
@@ -2455,7 +2458,7 @@ void OverlayD3D11::thread_main() {
         }
 
         if (rect_changed || became_visible) {
-            ensure_click_through_styles(hwnd, d3d.mode == RenderMode::DirectComposition);
+            ensure_click_through_styles(hwnd, d3d.mode == RenderMode::DirectComposition || studio_curtain_active);
             const bool want_topmost = wine_runtime || game_foreground;
             sync_overlay_topmost_style(hwnd, want_topmost);
             SetWindowPos(
@@ -2475,6 +2478,13 @@ void OverlayD3D11::thread_main() {
         } else if (foreground_changed || owner_mismatch || z_due) {
             raise_overlay_above_game(hwnd, target_hwnd, wine_runtime, game_foreground, false);
             last_z_raise = now;
+        }
+        if (d3d.mode == RenderMode::HwndFallback && hwnd && IsWindow(hwnd)) {
+            const BYTE desired_alpha = studio_curtain_active ? 255u : 244u;
+            if (desired_alpha != last_hwnd_alpha) {
+                (void)SetLayeredWindowAttributes(hwnd, 0, desired_alpha, LWA_ALPHA);
+                last_hwnd_alpha = desired_alpha;
+            }
         }
         last_game_foreground = game_foreground;
 

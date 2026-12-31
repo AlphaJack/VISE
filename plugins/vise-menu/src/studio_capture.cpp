@@ -21,7 +21,10 @@ constexpr std::size_t kMaxLoadedModels = 3u;
 constexpr double kCurtainGrabTimeoutSec = 1.5;
 constexpr double kCurtainWaitTimeoutSec = 0.25;
 constexpr double kModelLoadTimeoutSec = 4.5;
+constexpr double kBackstageSubmitRetryTimeoutSec = 3.0;
+constexpr double kBackstageSpawnTimeoutSec = 8.0;
 constexpr double kProbeTimeoutSec = 2.5;
+constexpr int kMaxEmptyStageAttempts = 3;
 constexpr double kSaveTimeoutSec = 3.0;
 constexpr double kDrainSavesTimeoutSec = 10.0;
 
@@ -154,6 +157,7 @@ bool StudioPresetCapture::start_custom(std::vector<StudioCaptureItem> items,
     curtain_rgba_.reset();
     last_thumb_rgba_.reset();
     empty_stage_captured_ = false;
+    empty_stage_attempts_ = 0;
     empty_stage_rgba_.reset();
     probe_a_rgba_.clear();
     warm_bays_.clear();
@@ -161,6 +165,8 @@ bool StudioPresetCapture::start_custom(std::vector<StudioCaptureItem> items,
     spawn_cursor_ = 0u;
     spawning_item_index_ = 0u;
     spawning_model_wait_ = 0.0;
+    spawning_submit_wait_ = 0.0;
+    spawning_task_elapsed_ = 0.0;
     bay_slot_counter_ = 0u;
     last_stage_radius_ = 3.0f;
     if (bridge_ != nullptr) {
@@ -274,6 +280,39 @@ void StudioPresetCapture::drain_async_saves() {
         steady_start_shots_ = done_shots;
     }
     publish_overlay();
+}
+
+void StudioPresetCapture::abandon_current_task(const natives::Invoker& inv) {
+    if (!task_.active && !scarlett::async_entity_task_pinned(task_)) {
+        task_ = {};
+        task_abandoned_ = false;
+        return;
+    }
+    vise::NativeHandle spawned{};
+    bool refused = false;
+    if (tasks_.poll(task_, spawned, refused) > 0 && entity_exists(inv, spawned)) {
+        inv.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, spawned);
+        if (entity_exists(inv, spawned)) {
+            natives::delete_vehicle_safe(inv, spawned);
+        }
+    }
+    if (task_.active || scarlett::async_entity_task_pinned(task_)) {
+        constexpr std::size_t kMaxAbandonedStudioTasks = 32u;
+        if (abandoned_tasks_.size() < kMaxAbandonedStudioTasks) {
+            abandoned_tasks_.push_back(task_);
+            task_ = {};
+            task_abandoned_ = false;
+        } else if (scarlett::retire_async_entity_task(task_)) {
+            task_abandoned_ = false;
+        } else {
+            // Keep task_ pinned in place, marked abandoned so a later item or session
+            // can never overwrite its holder or attach its resolved entity.
+            task_abandoned_ = true;
+        }
+    } else {
+        task_ = {};
+        task_abandoned_ = false;
+    }
 }
 
 void StudioPresetCapture::poll_abandoned_tasks(const natives::Invoker& inv) {
@@ -664,6 +703,7 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
 
     // 2. Poll any in-flight async vehicle spawn task owned by this session.
     if (task_.active && !task_abandoned_) {
+        spawning_task_elapsed_ += step;
         vise::NativeHandle spawned{};
         bool refused = false;
         const int poll_rc = tasks_.poll(task_, spawned, refused);
@@ -693,6 +733,22 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
             warm_bays_.push_back(bay);
             spawn_cursor_ = spawning_item_index_ + 1u;
             spawning_model_wait_ = 0.0;
+            spawning_submit_wait_ = 0.0;
+            spawning_task_elapsed_ = 0.0;
+        } else if (spawning_task_elapsed_ >= kBackstageSpawnTimeoutSec) {
+            abandon_current_task(inv);
+            const auto& item = queue_[spawning_item_index_];
+            WarmBay failed_bay{};
+            failed_bay.item_index = spawning_item_index_;
+            failed_bay.model_hash = item.model_hash;
+            failed_bay.preset = item.preset;
+            failed_bay.other_kit = item.other_kit;
+            failed_bay.failed = true;
+            warm_bays_.push_back(failed_bay);
+            spawn_cursor_ = spawning_item_index_ + 1u;
+            spawning_model_wait_ = 0.0;
+            spawning_submit_wait_ = 0.0;
+            spawning_task_elapsed_ = 0.0;
         }
     }
 
@@ -727,6 +783,7 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
             art::global_preset_preview_store().tier(next.preset) == art::PresetCaptureTier::Studio) {
             ++spawn_cursor_;
             spawning_model_wait_ = 0.0;
+            spawning_submit_wait_ = 0.0;
             continue;
         }
         if (!ensure_model_requested(inv, next.model_hash)) {
@@ -739,6 +796,7 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
             warm_bays_.push_back(failed_bay);
             ++spawn_cursor_;
             spawning_model_wait_ = 0.0;
+            spawning_submit_wait_ = 0.0;
             continue;
         }
         if (!inv.call<bool>(natives::hash::HAS_MODEL_LOADED, next.model_hash)) {
@@ -753,6 +811,7 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
                 warm_bays_.push_back(failed_bay);
                 ++spawn_cursor_;
                 spawning_model_wait_ = 0.0;
+                spawning_submit_wait_ = 0.0;
                 continue;
             }
             break;
@@ -765,7 +824,24 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
         if (tasks_.submit(inv, target, spawning_bay_pos_, stage_heading_, task_, transient_retry)) {
             spawning_item_index_ = spawn_cursor_;
             spawning_model_wait_ = 0.0;
-        } else if (!transient_retry) {
+            spawning_submit_wait_ = 0.0;
+            spawning_task_elapsed_ = 0.0;
+        } else if (transient_retry) {
+            spawning_submit_wait_ += step;
+            if (spawning_submit_wait_ >= kBackstageSubmitRetryTimeoutSec) {
+                WarmBay failed_bay{};
+                failed_bay.item_index = spawn_cursor_;
+                failed_bay.model_hash = next.model_hash;
+                failed_bay.preset = next.preset;
+                failed_bay.other_kit = next.other_kit;
+                failed_bay.failed = true;
+                warm_bays_.push_back(failed_bay);
+                ++spawn_cursor_;
+                spawning_model_wait_ = 0.0;
+                spawning_submit_wait_ = 0.0;
+                continue;
+            }
+        } else {
             WarmBay failed_bay{};
             failed_bay.item_index = spawn_cursor_;
             failed_bay.model_hash = next.model_hash;
@@ -775,6 +851,7 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
             warm_bays_.push_back(failed_bay);
             ++spawn_cursor_;
             spawning_model_wait_ = 0.0;
+            spawning_submit_wait_ = 0.0;
             continue;
         }
         break;
@@ -803,35 +880,7 @@ bool StudioPresetCapture::apply_fresh_own_kit_preset(const natives::Invoker& inv
 }
 
 void StudioPresetCapture::teardown_world(const natives::Invoker& inv) {
-    if (task_.active || scarlett::async_entity_task_pinned(task_)) {
-        vise::NativeHandle spawned{};
-        bool refused = false;
-        if (tasks_.poll(task_, spawned, refused) > 0 && entity_exists(inv, spawned)) {
-            inv.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, spawned);
-            if (entity_exists(inv, spawned)) {
-                natives::delete_vehicle_safe(inv, spawned);
-            }
-        }
-        if (task_.active || scarlett::async_entity_task_pinned(task_)) {
-            constexpr std::size_t kMaxAbandonedStudioTasks = 32u;
-            if (abandoned_tasks_.size() < kMaxAbandonedStudioTasks) {
-                abandoned_tasks_.push_back(task_);
-                task_ = {};
-                task_abandoned_ = false;
-            } else if (scarlett::retire_async_entity_task(task_)) {
-                task_abandoned_ = false;
-            } else {
-                // Keep task_ pinned in place, marked abandoned so a later session
-                // can never assign its resolved entity to queue_[0].
-                task_abandoned_ = true;
-            }
-        } else {
-            task_ = {};
-            task_abandoned_ = false;
-        }
-    } else {
-        task_abandoned_ = false;
-    }
+    abandon_current_task(inv);
     poll_abandoned_tasks(inv);
     delete_studio_vehicle(inv);
     delete_all_warm_bays(inv);
@@ -878,10 +927,14 @@ void StudioPresetCapture::teardown_world(const natives::Invoker& inv) {
     }
     owner_ped_ = {};
     empty_stage_captured_ = false;
+    empty_stage_attempts_ = 0;
     empty_stage_rgba_.reset();
     probe_a_rgba_.clear();
     pending_save_car_rgba_.clear();
     pending_save_preset_ = 0u;
+    spawning_model_wait_ = 0.0;
+    spawning_submit_wait_ = 0.0;
+    spawning_task_elapsed_ = 0.0;
     if (bridge_ != nullptr) {
         bridge_->clear();
     }
@@ -1136,6 +1189,27 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
             --settle_ticks_;
             return;
         }
+        auto fail_empty_stage = [&]() {
+            probe_job_seq_ = 0u;
+            empty_stage_rgba_.reset();
+            empty_stage_captured_ = false;
+            if (cancelled || ++empty_stage_attempts_ >= kMaxEmptyStageAttempts) {
+                // Never authorize Studio captures or uncomposited raw saves without a valid
+                // empty-stage baseline: abort cleanly through Teardown.
+                if (!cancelled) {
+                    ++failed_;
+                }
+                phase_ = Phase::Teardown;
+                phase_elapsed_ = 0.0;
+                publish_overlay();
+                return;
+            }
+            // Retry empty-stage capture within bounded attempt budget.
+            settle_ticks_ = 2;
+            phase_elapsed_ = 0.0;
+            publish_overlay();
+        };
+
         if (probe_job_seq_ == 0u) {
             if (worker_ != nullptr && !worker_->is_busy()) {
                 probe_job_seq_ = worker_->request_probe_frame(kStudioCrop);
@@ -1148,9 +1222,14 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
             ProbeFrameResult res{};
             if (worker_->take_probe_result(res) && res.seq == probe_job_seq_) {
                 probe_job_seq_ = 0u;
-                if (res.ok && !res.rgba_512x256.empty()) {
-                    empty_stage_rgba_ = std::make_shared<std::vector<std::uint32_t>>(std::move(res.rgba_512x256));
+                constexpr std::size_t kExpectedPixels =
+                    static_cast<std::size_t>(art::PresetPreviewStore::kWidth) *
+                    static_cast<std::size_t>(art::PresetPreviewStore::kHeight);
+                if (!res.ok || res.rgba_512x256.size() != kExpectedPixels) {
+                    fail_empty_stage();
+                    return;
                 }
+                empty_stage_rgba_ = std::make_shared<std::vector<std::uint32_t>>(std::move(res.rgba_512x256));
                 empty_stage_captured_ = true;
                 phase_ = cancelled ? Phase::Teardown : Phase::NextItem;
                 phase_elapsed_ = 0.0;
@@ -1165,11 +1244,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
                 return;
             }
         }
-        probe_job_seq_ = 0u;
-        empty_stage_captured_ = true;
-        phase_ = cancelled ? Phase::Teardown : Phase::NextItem;
-        phase_elapsed_ = 0.0;
-        publish_overlay();
+        fail_empty_stage();
         return;
     }
 

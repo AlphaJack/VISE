@@ -117,6 +117,7 @@ private:
 
     void publish_overlay();
     void drain_async_saves();
+    void abandon_current_task(const natives::Invoker& inv);
     void poll_abandoned_tasks(const natives::Invoker& inv);
     void teardown_world(const natives::Invoker& inv);
     void delete_vehicle_handle(const natives::Invoker& inv, vise::NativeHandle& veh);
@@ -169,6 +170,7 @@ private:
     std::shared_ptr<const std::vector<std::uint32_t>> last_thumb_rgba_{};
 
     bool empty_stage_captured_ = false;
+    int empty_stage_attempts_ = 0;
     std::shared_ptr<const std::vector<std::uint32_t>> empty_stage_rgba_{};
     std::vector<std::uint32_t> probe_a_rgba_{};
     std::uint64_t probe_job_seq_ = 0u;
@@ -203,6 +205,8 @@ private:
     std::size_t spawning_item_index_ = 0u;
     vise::Vec3 spawning_bay_pos_{};
     double spawning_model_wait_ = 0.0;
+    double spawning_submit_wait_ = 0.0;
+    double spawning_task_elapsed_ = 0.0;
     std::uint32_t bay_slot_counter_ = 0u;
     scarlett::AsyncEntityTask task_{};
     bool task_abandoned_ = false;

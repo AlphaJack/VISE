@@ -2162,32 +2162,136 @@ void Dx12ImGuiOverlay::cancel_pending_screenshots(const char* reason) noexcept
     abort_pending_screenshot(reason != nullptr ? reason : "DX12 overlay screenshots cancelled");
 }
 
-void Dx12ImGuiOverlay::release_screenshot_gpu_resources() noexcept
+namespace {
+
+struct RetiredScreenshotBundle {
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12GraphicsCommandList> cmd_list;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    HANDLE fence_event = nullptr;
+    UINT64 target_value = 0u;
+};
+
+std::mutex& retired_screenshot_mutex() noexcept
 {
-    if (screenshot_fence_ && screenshot_fence_value_ > 0u) {
-        const bool lost = device_lost_.load(std::memory_order_acquire) ||
-                          (device_ && is_dxgi_device_lost(device_->GetDeviceRemovedReason()));
-        if (!lost) {
-            const UINT64 done = screenshot_fence_->GetCompletedValue();
-            if (done != (std::numeric_limits<UINT64>::max)() && done < screenshot_fence_value_) {
-                HANDLE wait_event = screenshot_fence_event_;
-                bool temp_event = false;
-                if (wait_event == nullptr) {
-                    wait_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                    temp_event = (wait_event != nullptr);
+    static auto* mtx = new std::mutex();
+    return *mtx;
+}
+
+std::vector<RetiredScreenshotBundle>& retired_screenshot_bundles() noexcept
+{
+    // Intentionally immortal: never destructed under DLL loader lock during ExitProcess.
+    static auto* bundles = new std::vector<RetiredScreenshotBundle>();
+    return *bundles;
+}
+
+void reap_retired_screenshot_bundles() noexcept
+{
+    try {
+        std::vector<RetiredScreenshotBundle> ready;
+        {
+            std::lock_guard<std::mutex> lock(retired_screenshot_mutex());
+            auto& list = retired_screenshot_bundles();
+            for (auto it = list.begin(); it != list.end();) {
+                bool done = (it->fence == nullptr);
+                if (!done && it->device &&
+                    is_dxgi_device_lost(it->device->GetDeviceRemovedReason())) {
+                    done = true;
                 }
-                if (wait_event != nullptr) {
-                    if (SUCCEEDED(screenshot_fence_->SetEventOnCompletion(
-                            screenshot_fence_value_, wait_event))) {
-                        (void)WaitForSingleObject(wait_event, 500u);
+                if (!done && it->fence) {
+                    const UINT64 completed = it->fence->GetCompletedValue();
+                    if (completed == (std::numeric_limits<UINT64>::max)() ||
+                        completed >= it->target_value) {
+                        done = true;
                     }
-                    if (temp_event) {
-                        CloseHandle(wait_event);
-                    }
+                }
+                if (done) {
+                    ready.push_back(std::move(*it));
+                    it = list.erase(it);
+                } else {
+                    ++it;
                 }
             }
         }
+        for (auto& b : ready) {
+            if (b.fence_event != nullptr) {
+                CloseHandle(b.fence_event);
+                b.fence_event = nullptr;
+            }
+            b.readback.Reset();
+            b.cmd_list.Reset();
+            b.allocator.Reset();
+            b.fence.Reset();
+            b.device.Reset();
+        }
+    } catch (...) {
     }
+}
+
+} // namespace
+
+void Dx12ImGuiOverlay::release_screenshot_gpu_resources() noexcept
+{
+    reap_retired_screenshot_bundles();
+
+    bool still_in_flight = false;
+    if (screenshot_fence_ && screenshot_fence_value_ > 0u) {
+        auto is_lost = [&]() noexcept {
+            return device_lost_.load(std::memory_order_acquire) ||
+                   (device_ && is_dxgi_device_lost(device_->GetDeviceRemovedReason()));
+        };
+        if (!is_lost()) {
+            UINT64 done = screenshot_fence_->GetCompletedValue();
+            if (done != (std::numeric_limits<UINT64>::max)() && done < screenshot_fence_value_) {
+                if (screenshot_fence_event_ == nullptr) {
+                    screenshot_fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                }
+                if (screenshot_fence_event_ != nullptr &&
+                    SUCCEEDED(screenshot_fence_->SetEventOnCompletion(
+                        screenshot_fence_value_, screenshot_fence_event_))) {
+                    (void)WaitForSingleObject(screenshot_fence_event_, 500u);
+                }
+                done = screenshot_fence_->GetCompletedValue();
+                still_in_flight = !is_lost() &&
+                                  done != (std::numeric_limits<UINT64>::max)() &&
+                                  done < screenshot_fence_value_;
+            }
+        }
+    }
+
+    if (still_in_flight) {
+        // Keep the full resource bundle (including the armed fence event) alive until the
+        // GPU copy completes or the device is removed; never free live GPU resources early.
+        try {
+            RetiredScreenshotBundle bundle{};
+            bundle.device = device_;
+            bundle.fence = std::move(screenshot_fence_);
+            bundle.readback = std::move(screenshot_readback_);
+            bundle.cmd_list = std::move(screenshot_cmd_list_);
+            bundle.allocator = std::move(screenshot_allocator_);
+            bundle.fence_event = screenshot_fence_event_;
+            bundle.target_value = screenshot_fence_value_;
+            screenshot_fence_event_ = nullptr;
+            screenshot_readback_bytes_ = 0u;
+            screenshot_fence_value_ = 0u;
+            std::lock_guard<std::mutex> lock(retired_screenshot_mutex());
+            retired_screenshot_bundles().push_back(std::move(bundle));
+            return;
+        } catch (...) {
+            // Even on OOM, leak references rather than freeing resources still referenced by GPU.
+            (void)screenshot_readback_.Detach();
+            (void)screenshot_cmd_list_.Detach();
+            (void)screenshot_allocator_.Detach();
+            (void)screenshot_fence_.Detach();
+            screenshot_fence_event_ = nullptr;
+            screenshot_readback_bytes_ = 0u;
+            screenshot_fence_value_ = 0u;
+            return;
+        }
+    }
+
     if (screenshot_fence_event_ != nullptr) {
         CloseHandle(screenshot_fence_event_);
         screenshot_fence_event_ = nullptr;
@@ -2290,6 +2394,7 @@ Dx12ScreenshotResult Dx12ImGuiOverlay::capture_backbuffer_scaled(uint32_t timeou
 
 void Dx12ImGuiOverlay::process_pending_screenshot(bool for_pre_overlay) noexcept
 {
+    reap_retired_screenshot_bundles();
     uint64_t job_seq = 0u;
     auto finish = [this, &job_seq](Dx12ScreenshotResult out) noexcept {
         try {

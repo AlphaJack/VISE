@@ -42,7 +42,7 @@ inline void render_studio_capture_curtain(
     }
     if (!curtain_drawn) {
         dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(screen_w, screen_h),
-                          IM_COL32(10, 14, 22, 244));
+                          IM_COL32(10, 14, 22, 255));
     } else {
         // Subtle vignette wash on top of the frosted game frame.
         dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(screen_w, screen_h),

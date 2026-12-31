@@ -516,6 +516,7 @@ void test_studio_curtain_cjk_fallback_and_null_provider() {
         &fb);
 
     CHECK(!thumb_called);
+    CHECK(dl->VtxBuffer.Size >= 4 && ((dl->VtxBuffer[0].col >> 24u) == 255u));
     CHECK(spy.calls > 0u);
     CHECK(draw_list_has_tex(dl, static_cast<ImTextureID>(kFakeAtlasTex)));
 

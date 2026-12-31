@@ -19386,8 +19386,8 @@ void test_studio_i18n_all_11_locales() {
     };
     static constexpr std::array<DynamicCase, 9> kDynamicCases = {{
         {
-            "Remaining: 120 presets (~1 min; 5 already saved will be skipped). Captures in high-altitude studio with loading verification; blocks input behind a freeze-frame curtain; press Esc/B anytime to stop and resume later.",
-            {"120", "1", "5"},
+            "Remaining: 120 presets (~37 min; 59 already saved will be skipped). Captures in high-altitude studio with loading verification; blocks input behind a freeze-frame curtain; press Esc/B anytime to stop and resume later.",
+            {"120", "37", "59"},
             {nullptr, nullptr, nullptr},
         },
         {
@@ -19396,23 +19396,23 @@ void test_studio_i18n_all_11_locales() {
             {nullptr, nullptr, nullptr},
         },
         {
-            "Studio capture started: 12 to shoot (3 skipped). Press Esc/B to cancel.",
-            {"12", "3", nullptr},
+            "Studio capture started: 47 to shoot (19 skipped). Press Esc/B to cancel.",
+            {"47", "19", nullptr},
             {nullptr, nullptr, nullptr},
         },
         {
-            "Studio capture done: 8 saved, 2 skipped, 1 failed",
-            {"8", "2", "1"},
+            "Studio capture done: 83 saved, 29 skipped, 14 failed",
+            {"83", "29", "14"},
             {" saved", " skipped", " failed"},
         },
         {
-            "Studio capture cancelled: 4 saved, 1 skipped",
-            {"4", "1", nullptr},
+            "Studio capture cancelled: 41 saved, 17 skipped",
+            {"41", "17", nullptr},
             {" saved", " skipped", nullptr},
         },
         {
-            "Cleared 16 cached preset 2D previews",
-            {"16", nullptr, nullptr},
+            "Cleared 68 cached preset 2D previews",
+            {"68", nullptr, nullptr},
             {nullptr, nullptr, nullptr},
         },
         {
@@ -19478,7 +19478,8 @@ void test_studio_i18n_all_11_locales() {
             }
         }
 
-        // Verify all 12 dynamic template keys exist in the locale file as non-empty UTF-8.
+        // Verify all 12 dynamic template keys exist in the locale file as non-empty UTF-8
+        // and carry every required placeholder token before substitution.
         for (const char* tmpl_key : kTemplateKeys) {
             const auto it = parsed.find(tmpl_key);
             const bool has_tmpl = (it != parsed.end() && !it->second.empty() && is_valid_utf8(it->second));
@@ -19486,6 +19487,17 @@ void test_studio_i18n_all_11_locales() {
                 std::fprintf(stderr, "studio i18n [%s]: missing/invalid template key \"%s\"\n", code, tmpl_key);
             }
             CHECK(has_tmpl);
+            if (has_tmpl) {
+                const std::string_view key_sv(tmpl_key);
+                const std::string& val = it->second;
+                CHECK(val.find("{0}") != std::string::npos);
+                if (key_sv == "studio.desc.remaining") {
+                    CHECK(val.find("{1}") != std::string::npos);
+                    CHECK(val.find("{2}") != std::string::npos);
+                } else if (key_sv == "studio.toast.started") {
+                    CHECK(val.find("{1}") != std::string::npos);
+                }
+            }
         }
 
         // 2. All 6 dynamic groups (9 strings) localize with embedded values and no leftover placeholders.

@@ -2323,6 +2323,128 @@ void test_studio_curtain_photo_booth_and_cancel_cleanup() {
         worker.shutdown();
     }
 
+    // 6) Major #5 (review 6570198539): Empty-stage baseline failure retries within bounded
+    //    budget and aborts through Teardown without saving any unverified raw frame.
+    {
+        constexpr uint32_t kNoBaselinePreset = 0x77770020u;
+        Mock mock;
+        mock.model_loaded = true;
+        mock.result_ready = true;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+
+        std::atomic<int> grab_calls{0};
+        PresetCaptureWorker worker;
+        worker.set_frame_grabber([&](uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
+            const int g = grab_calls.fetch_add(1);
+            if (g == 0) {
+                // Curtain grab succeeds; all subsequent empty-stage probes fail.
+                w = 320u;
+                h = 180u;
+                rgba.assign(320u * 180u * 4u, 128u);
+                return true;
+            }
+            return false;
+        });
+
+        StudioOverlayBridge bridge;
+        StudioPresetCapture studio({&Mock::submit, &Mock::poll});
+        studio.set_capture_worker(&worker);
+        studio.set_overlay_bridge(&bridge);
+
+        CHECK(studio.start_custom(
+            {{coq_hash, "coquette4", "Invetero Coquette D10", kNoBaselinePreset, "NoBase", true, 0xC5D61E8Bu}},
+            true, "NoBaseline"));
+        for (int i = 0; i < 100 && !bridge.curtain_visible(); ++i) {
+            studio.tick(inv, kPed, 0.016, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        bridge.note_curtain_frame_rendered();
+        bridge.note_curtain_frame_rendered();
+        for (int i = 0; i < 300 && studio.active(); ++i) {
+            studio.tick(inv, kPed, 0.050, false);
+            if (worker.is_busy()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(!studio.active());
+        CHECK(!bridge.curtain_visible());
+        CHECK(grab_calls.load() == 4); // 1 curtain + 3 bounded empty-stage attempts
+        CHECK(mock.submissions == 0);  // Never spawned or captured without valid baseline!
+        CHECK(studio.debug_state().saved == 0u && studio.debug_state().failed == 1u);
+        CHECK(art::global_preset_preview_store().tier(kNoBaselinePreset) == art::PresetCaptureTier::None);
+        CHECK(!mock.cam_exists && !mock.script_cams_active && mock.hud_enabled && mock.ped_visible);
+        worker.shutdown();
+    }
+
+    // 7) Minor #3 + #4 (review 6570198539): Bounded transient backstage submission retry timeout
+    //    AND accepted backstage spawn completion deadline both mark item failed and advance queue.
+    {
+        constexpr uint32_t kTransientFailPreset = 0x77770021u;
+        constexpr uint32_t kHungSpawnPreset = 0x77770022u;
+        Mock mock;
+        mock.model_loaded = true;
+        mock.manual_task_completion = true;
+        mock.pin_mock_tasks = true;
+        mock.transient_failures_left = 1000; // Forces item 0 to hit 3.0s submit retry deadline
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+
+        PresetCaptureWorker worker;
+        worker.set_frame_grabber([](uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
+            w = 640u;
+            h = 360u;
+            rgba.assign(640u * 360u * 4u, 180u);
+            return true;
+        });
+
+        StudioOverlayBridge bridge;
+        StudioPresetCapture studio({&Mock::submit, &Mock::poll});
+        studio.set_capture_worker(&worker);
+        studio.set_overlay_bridge(&bridge);
+
+        CHECK(studio.start_custom(
+            {
+                {coq_hash, "coquette4", "Invetero Coquette D10", kTransientFailPreset, "TransientFail", true, 0xC5D61E8Bu},
+                {coq_hash, "coquette4", "Invetero Coquette D10", kHungSpawnPreset, "HungSpawn", true, 0xC5D61E8Bu},
+            },
+            true, "TimeoutRecovery"));
+        for (int i = 0; i < 100 && !bridge.curtain_visible(); ++i) {
+            studio.tick(inv, kPed, 0.016, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        bridge.note_curtain_frame_rendered();
+        bridge.note_curtain_frame_rendered();
+        // Let empty stage complete, then let item 0 hit 3.0s transient submit deadline.
+        for (int i = 0; i < 120 && studio.debug_state().failed == 0u; ++i) {
+            studio.tick(inv, kPed, 0.100, false);
+            if (worker.is_busy()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(studio.active() && studio.debug_state().failed == 1u);
+        // Clear transient failures so item 1 submits an accepted task that never completes,
+        // then advance past the 8.0s backstage spawn deadline.
+        mock.transient_failures_left = 0;
+        for (int i = 0; i < 200 && studio.active(); ++i) {
+            studio.tick(inv, kPed, 0.100, false);
+            if (worker.is_busy()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(!studio.active());
+        CHECK(studio.debug_state().saved == 0u && studio.debug_state().failed == 2u);
+        CHECK(studio.has_pinned_task()); // Hung spawn task remained pinned in abandoned_tasks_!
+        // Late completion of the hung spawn task drains and deletes its vehicle cleanly.
+        for (int tid = 1; tid <= mock.submissions; ++tid) {
+            mock.ready_task_ids.insert(static_cast<uint32_t>(tid));
+        }
+        studio.tick(inv, kPed, 0.016, false);
+        CHECK(!studio.has_pinned_task() && mock.entities.empty());
+        studio.shutdown(inv);
+        worker.shutdown();
+    }
+
     art::global_preset_preview_store().clear_directory_override();
     std::filesystem::remove_all(tmp_dir, ec);
 }
