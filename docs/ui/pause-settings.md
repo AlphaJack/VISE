@@ -179,6 +179,52 @@ the full extended surface on x64):
   their header, and hidden rows keep their values. Set rules before opening the page. Check the API
   table size through this member before calling it.
 
+### Closing a native settings page
+
+Register `on_settings_page_closed(ctx, page_id, callback, user)` after creating the page
+and before opening it. ViSE calls the registered function once per exit, including when
+focus returns to the pause menu and script ticks are still stopped. At that point
+`settings_page_is_open` reports false. Poll changed rows before destroying the page
+to return its slots to the shared 512-row pool immediately.
+
+```cpp
+struct Settings {
+    const vise_gameui_api_v1* ui;
+    uint32_t enabled_row;
+    bool enabled;
+};
+
+static void VISE_CALL closed(void* user, uint32_t page_id)
+{
+    auto& settings = *static_cast<Settings*>(user);
+    const auto* ui = settings.ui;
+    int32_t value = 0, changed = 0;
+    if (ui->settings_page_row_poll(ui->ctx, settings.enabled_row, &value,
+                                   nullptr, &changed) == VISE_OK && changed)
+        settings.enabled = value != 0;
+    ui->settings_page_destroy(ui->ctx, page_id);
+}
+
+static bool watch_page(Settings& settings, uint32_t page_id)
+{
+    const auto* ui = settings.ui;
+    return ui->size >= offsetof(vise_gameui_api_v1, on_settings_page_closed)
+                       + sizeof(ui->on_settings_page_closed) &&
+           ui->on_settings_page_closed &&
+           ui->on_settings_page_closed(ui->ctx, page_id, closed, &settings) == VISE_OK;
+}
+```
+
+Keep the context alive through the callback. It runs synchronously on the game UI
+path, so keep it short, synchronize shared state and defer script-only work. On older
+v1 tables, keep polling from script ticks as a fallback. Check the table size even
+when the API version matches.
+
+Each page has one registration. Registering again replaces it. If you reuse the
+page, the registration survives reopening. Pass a null callback to unregister.
+Unregister or destroy the page before freeing the context or unloading the plugin.
+Explicit destruction and shutdown do not generate close events.
+
 ### Defaults, Restore Default, & Restore All
 
 Each mod owns its own defaults by filling `int_default` or `float_default` in

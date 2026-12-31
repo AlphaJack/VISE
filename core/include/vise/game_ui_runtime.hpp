@@ -560,6 +560,8 @@ struct GameUiRuntime {
         uint32_t id = 0u;
         uint32_t title_hash = 0u;
         std::string title;
+        vise_gameui_settings_page_closed_fn on_closed = nullptr;
+        void* on_closed_user = nullptr;
     };
     struct SettingsTabEntry {
         bool active = false;
