@@ -1747,14 +1747,14 @@ class ViseManageTests(unittest.TestCase):
     def test_validate_forwards_max_source_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             big = Path(tmp) / "big.luau"
-            big.write_bytes(b"-- " + b"a" * (300 * 1024 - 3))
+            big.write_bytes(b"-- " + b"a" * (1200 * 1024 - 3))
 
             res_default = run_cli("validate", str(big), "--strict", "--json")
             self.assertEqual(res_default.returncode, 1, res_default.stdout + res_default.stderr)
-            self.assertIn("262144-byte", res_default.stdout)
+            self.assertIn("1048576-byte", res_default.stdout)
 
             res_raised = run_cli(
-                "validate", str(big), "--strict", "--json", "--max-source-bytes", "524288"
+                "validate", str(big), "--strict", "--json", "--max-source-bytes", "2097152"
             )
             self.assertEqual(res_raised.returncode, 0, res_raised.stdout + res_raised.stderr)
             self.assertTrue(json.loads(res_raised.stdout)["passed"])
@@ -3375,9 +3375,9 @@ local api = require( --[[ shared API ]] "api")
                 encoding="utf-8",
             )
 
-            # Oversized script exceeding 262,144 B watcher cap.
+            # Oversized script exceeding 1,048,576 B watcher cap.
             (scripts_dir / "oversized_script.luau").write_text(
-                "-- " + ("X" * 270000) + "\nvise.log('big')\n",
+                "-- " + ("X" * 1100000) + "\nvise.log('big')\n",
                 encoding="utf-8",
             )
 
@@ -3410,7 +3410,7 @@ local api = require( --[[ shared API ]] "api")
             oversized_chk = checks["script.oversized_script.luau"]
             self.assertEqual(oversized_chk["severity"], "warn")
             self.assertEqual(oversized_chk["path"], str(scripts_dir / "oversized_script.luau"))
-            self.assertIn("262144", oversized_chk["message"])
+            self.assertIn("1048576", oversized_chk["message"])
             self.assertTrue(oversized_chk["fix"])
 
             # Broken local require() targets flagged as error with path and fix hint.

@@ -484,21 +484,21 @@ void test_package_caps_are_shared()
     const auto packages = temp.path() / "packages";
     const auto root = packages / "vise_big";
     CHECK(make_package(root, "vise_big", "main.luau", {}));
-    for (int i = 0; i < 258; ++i) {
+    for (std::size_t i = 0; i < mp::max_package_files + 2u; ++i) {
         CHECK(write_file(root / "assets" / ("f" + std::to_string(i) + ".bin"), "x"));
     }
 
     const auto loaded = mp::load_package_manifest(root);
     CHECK(!loaded.valid);
     CHECK(loaded.issue == mp::ManifestIssue::package_too_large);
-    CHECK(loaded.detail.find("256") != std::string::npos);
+    CHECK(loaded.detail.find(std::to_string(mp::max_package_files)) != std::string::npos);
 
     const auto scan = mp::scan_packages(packages);
     CHECK(scan.active.empty());
     CHECK(scan.invalid.size() == 1u);
     if (scan.invalid.size() == 1u) {
         CHECK(scan.invalid[0].id == "vise_big");
-        CHECK(scan.invalid[0].error.find("256") != std::string::npos);
+        CHECK(scan.invalid[0].error.find(std::to_string(mp::max_package_files)) != std::string::npos);
     }
 }
 
@@ -957,14 +957,14 @@ void test_two_tier_asset_caps()
     CHECK(!has_dir_named(core_dirs, "textures"));
     CHECK(has_dir_named(core_dirs, "scripts"));
 
-    // Core payload still fails at >256 files even with asset dirs present.
-    for (int i = 0; i < 258; ++i) {
+    // Core payload still fails when exceeding max_package_files even with asset dirs present.
+    for (std::size_t i = 0; i < mp::max_package_files + 2u; ++i) {
         CHECK(write_file(root / "assets" / ("a" + std::to_string(i) + ".bin"), "x"));
     }
     const auto core_over = mp::load_package_manifest(root);
     CHECK(!core_over.valid);
     CHECK(core_over.issue == mp::ManifestIssue::package_too_large);
-    CHECK(core_over.detail.find("256") != std::string::npos);
+    CHECK(core_over.detail.find(std::to_string(mp::max_package_files)) != std::string::npos);
 }
 
 void test_manager_rejects_nested_bridge()
