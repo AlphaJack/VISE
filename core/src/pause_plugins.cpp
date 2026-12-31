@@ -1,4 +1,5 @@
 #include <vise/offline_core.hpp>
+#include <vise/core_language.hpp>
 
 #include "pause_button_icons.hpp"
 
@@ -138,6 +139,7 @@ void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page
            float alpha) noexcept
 {
     backdrop(d, layout);
+    const auto& tr = vise::core::active_pause_ui_strings();
     const float s = layout.scale;
     const auto& list = layout.list;
     const auto text = [&](float x, float y, std::string_view str, float size_px, int weight,
@@ -148,7 +150,7 @@ void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page
     };
 
     // Bold uppercase condensed header matching "GAME".
-    text(layout.header_x, layout.header_y, "VISE PLUGINS", 42.f * s, VISE_TEXT_WEIGHT_BOLD,
+    text(layout.header_x, layout.header_y, tr.sidebar_header, 42.f * s, VISE_TEXT_WEIGHT_BOLD,
          0.95f, 0.95f, 0.97f, alpha);
     draw_divider(d, list.x, layout.top_div_y, list.w, s, alpha);
 
@@ -206,7 +208,7 @@ void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page
         const float fg_g = page.settings_selected ? 20.f / 255.f : 236.f / 255.f;
         const float fg_b = page.settings_selected ? 24.f / 255.f : 242.f / 255.f;
         draw_sliders_icon(d, icon_x, icon_y, icon_sz, fg_r, fg_g, fg_b, alpha);
-        text(icon_x + icon_sz + 14.f * s, sr.y + text_offset_y, "VISE Settings", font_px,
+        text(icon_x + icon_sz + 14.f * s, sr.y + text_offset_y, tr.sidebar_settings_row, font_px,
              page.settings_selected ? VISE_TEXT_WEIGHT_SEMIBOLD : VISE_TEXT_WEIGHT_REGULAR,
              fg_r, fg_g, fg_b, alpha);
     }
@@ -218,7 +220,8 @@ void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page
          VISE_TEXT_WEIGHT_REGULAR, 210.f / 255.f, 210.f / 255.f, 218.f / 255.f, alpha);
 
     if (page.settings_selected) {
-        text(list.x + list.w, layout.footer_y, "SETTINGS", footer_px, VISE_TEXT_WEIGHT_REGULAR,
+        text(list.x + list.w, layout.footer_y, tr.sidebar_footer_settings, footer_px,
+             VISE_TEXT_WEIGHT_REGULAR,
              170.f / 255.f, 170.f / 255.f, 182.f / 255.f, alpha, VISE_TEXT_ALIGN_RIGHT);
     } else {
         char count[32]{};
@@ -231,7 +234,8 @@ void paint(const vise_draw_api_v1& d, const Layout& layout, const PageView& page
 // ---- Native-style two-column VISE SETTINGS page -----------------------------
 
 enum class SettingKey : uint8_t {
-    HideCursor = 0,
+    Language = 0,
+    HideCursor,
     AutoSkipIntro,
     SkipIntroVideos,
     UpdateReminder,
@@ -245,47 +249,50 @@ enum class SettingKey : uint8_t {
 
 struct SettingRowDef {
     SettingKey key;
-    const char* section; // Non-null starts a new grouped section header.
-    const char* label;
-    const char* description;
+    const char* vise::core::PauseUiStrings::* section; // Non-null starts a new grouped section header.
+    const char* vise::core::PauseUiStrings::* label;
+    const char* vise::core::PauseUiStrings::* description;
     bool live;
     bool is_cycle; // false = bool pill toggle, true = < Value > selector
 };
 
 constexpr SettingRowDef kGeneralRows[] = {
-    {SettingKey::HideCursor, "QUALITY OF LIFE", "Hide Cursor on Controller",
-     "Automatically hides the Windows mouse cursor over the game window while using a controller and restores it as soon as you move the mouse or type.",
-     true, false},
-    {SettingKey::AutoSkipIntro, nullptr, "Auto-Skip Title Screen",
-     "Automatically advances past the startup title screen into gameplay, even if the game window is in the background.",
-     false, false},
-    {SettingKey::SkipIntroVideos, nullptr, "Skip Intro Videos",
-     "Skips startup logo and intro Bink videos before gameplay begins while leaving in-world TVs and menus untouched. Yields to recognized runner skip settings and common IAT/inline hooks.",
-     false, false},
-    {SettingKey::UpdateReminder, nullptr, "Update Reminder",
-     "Checks GitHub once per session and displays a subtle bottom-right watermark when a newer VISE release is available.",
-     true, false},
-    {SettingKey::FrameGenCompat, "COMPATIBILITY", "Frame Gen Compatibility",
-     "Controls how VISE coordinates its in-process DX12 overlay with DLSS/FSR Frame Generation. Auto keeps overlays active when plugins need them; Safe prioritizes Frame Generation.",
-     false, true},
-    {SettingKey::SaveBlob, nullptr, "Story Save Blobs",
-     "Stores plugin and script state inside story save files. Turn off only if a runner's save subsystem conflicts with save hooks.",
-     false, false},
+    {SettingKey::Language, &vise::core::PauseUiStrings::sec_qol_upper,
+     &vise::core::PauseUiStrings::label_language,
+     &vise::core::PauseUiStrings::help_language, true, true},
+    {SettingKey::HideCursor, nullptr,
+     &vise::core::PauseUiStrings::label_hide_cursor,
+     &vise::core::PauseUiStrings::help_hide_cursor, true, false},
+    {SettingKey::AutoSkipIntro, nullptr,
+     &vise::core::PauseUiStrings::label_auto_skip_intro,
+     &vise::core::PauseUiStrings::help_auto_skip_intro, false, false},
+    {SettingKey::SkipIntroVideos, nullptr,
+     &vise::core::PauseUiStrings::label_skip_intro_videos,
+     &vise::core::PauseUiStrings::help_skip_intro_videos, false, false},
+    {SettingKey::UpdateReminder, nullptr,
+     &vise::core::PauseUiStrings::label_update_reminder,
+     &vise::core::PauseUiStrings::help_update_reminder, true, false},
+    {SettingKey::FrameGenCompat, &vise::core::PauseUiStrings::sec_compat_upper,
+     &vise::core::PauseUiStrings::label_frame_gen_compat,
+     &vise::core::PauseUiStrings::help_frame_gen_compat, false, true},
+    {SettingKey::SaveBlob, nullptr,
+     &vise::core::PauseUiStrings::label_save_blob,
+     &vise::core::PauseUiStrings::help_save_blob, false, false},
 };
 
 constexpr SettingRowDef kAdvancedRows[] = {
-    {SettingKey::LuauWatch, "RUNTIME & HOOKS", "Luau Script Hot-Reload",
-     "Watches the scripts directory and automatically reloads edited Luau scripts without restarting the game.",
-     false, false},
-    {SettingKey::LogLevel, nullptr, "Log Level",
-     "Minimum severity written to vise.log. Keep Info for normal play or switch to Debug when troubleshooting a plugin.",
-     false, true},
-    {SettingKey::GameUiPhone, nullptr, "Game UI Phone Hooks",
-     "Enables VISE's native phone app, contacts, and messaging hooks. Disable only if another mod hooks the same phone functions.",
-     false, false},
-    {SettingKey::GameUiText, nullptr, "Game UI Text Hooks",
-     "Enables VISE's custom text label and override hooks. Disable only if another mod hooks the same text lookup function.",
-     false, false},
+    {SettingKey::LuauWatch, &vise::core::PauseUiStrings::sec_runtime_upper,
+     &vise::core::PauseUiStrings::label_luau_watch,
+     &vise::core::PauseUiStrings::help_luau_watch, false, false},
+    {SettingKey::LogLevel, nullptr,
+     &vise::core::PauseUiStrings::label_log_level,
+     &vise::core::PauseUiStrings::help_log_level, false, true},
+    {SettingKey::GameUiPhone, nullptr,
+     &vise::core::PauseUiStrings::label_game_ui_phone,
+     &vise::core::PauseUiStrings::help_game_ui_phone, false, false},
+    {SettingKey::GameUiText, nullptr,
+     &vise::core::PauseUiStrings::label_game_ui_text,
+     &vise::core::PauseUiStrings::help_game_ui_text, false, false},
 };
 
 std::pair<const SettingRowDef*, std::size_t> tab_rows(uint8_t tab) noexcept
@@ -310,22 +317,23 @@ bool get_bool_setting(const SettingsValues& v, SettingKey k) noexcept
     }
 }
 
-const char* get_cycle_label(const SettingsValues& v, SettingKey k) noexcept
+const char* get_cycle_label(const vise::core::PauseUiStrings& tr,
+                            const SettingsValues& v, SettingKey k) noexcept
 {
+    if (k == SettingKey::Language) {
+        const std::size_t idx =
+            static_cast<std::size_t>(v.language) < vise::core::kCoreLanguageSettingCount
+                ? static_cast<std::size_t>(v.language)
+                : 0u;
+        return tr.language_options[idx];
+    }
     if (k == SettingKey::FrameGenCompat) {
-        switch (v.frame_gen_compat) {
-        case 1: return "Safe";
-        case 2: return "Off";
-        default: return "Auto";
-        }
+        const std::size_t idx = v.frame_gen_compat < 3u ? v.frame_gen_compat : 0u;
+        return tr.fg_options[idx];
     }
     if (k == SettingKey::LogLevel) {
-        switch (v.log_level) {
-        case 0: return "Error";
-        case 1: return "Warn";
-        case 3: return "Debug";
-        default: return "Info";
-        }
+        const std::size_t idx = v.log_level < 4u ? v.log_level : 2u;
+        return tr.log_options[idx];
     }
     return "";
 }
@@ -333,6 +341,12 @@ const char* get_cycle_label(const SettingsValues& v, SettingKey k) noexcept
 bool apply_setting_delta(SettingsValues& v, SettingKey k, int delta) noexcept
 {
     switch (k) {
+    case SettingKey::Language: {
+        constexpr int count = static_cast<int>(vise::core::kCoreLanguageSettingCount);
+        const int cur = static_cast<int>(v.language) % count;
+        v.language = static_cast<uint8_t>((cur + delta + count) % count);
+        return true;
+    }
     case SettingKey::HideCursor: v.hide_cursor = !v.hide_cursor; return true;
     case SettingKey::AutoSkipIntro: v.auto_skip_intro = !v.auto_skip_intro; return true;
     case SettingKey::SkipIntroVideos: v.skip_intro_videos = !v.skip_intro_videos; return true;
@@ -355,6 +369,47 @@ bool apply_setting_delta(SettingsValues& v, SettingKey k, int delta) noexcept
     return false;
 }
 
+std::size_t utf8_next_codepoint(std::string_view sv, std::size_t pos,
+                                uint32_t& out_cp) noexcept
+{
+    if (pos >= sv.size()) {
+        out_cp = 0u;
+        return 0u;
+    }
+    const unsigned char c0 = static_cast<unsigned char>(sv[pos]);
+    if (c0 < 0x80u) {
+        out_cp = c0;
+        return 1u;
+    }
+    if ((c0 & 0xE0u) == 0xC0u && pos + 1u < sv.size()) {
+        const unsigned char c1 = static_cast<unsigned char>(sv[pos + 1u]);
+        if ((c1 & 0xC0u) == 0x80u) {
+            out_cp = (static_cast<uint32_t>(c0 & 0x1Fu) << 6u) | (c1 & 0x3Fu);
+            return 2u;
+        }
+    } else if ((c0 & 0xF0u) == 0xE0u && pos + 2u < sv.size()) {
+        const unsigned char c1 = static_cast<unsigned char>(sv[pos + 1u]);
+        const unsigned char c2 = static_cast<unsigned char>(sv[pos + 2u]);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+            out_cp = (static_cast<uint32_t>(c0 & 0x0Fu) << 12u) |
+                     (static_cast<uint32_t>(c1 & 0x3Fu) << 6u) | (c2 & 0x3Fu);
+            return 3u;
+        }
+    } else if ((c0 & 0xF8u) == 0xF0u && pos + 3u < sv.size()) {
+        const unsigned char c1 = static_cast<unsigned char>(sv[pos + 1u]);
+        const unsigned char c2 = static_cast<unsigned char>(sv[pos + 2u]);
+        const unsigned char c3 = static_cast<unsigned char>(sv[pos + 3u]);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+            out_cp = (static_cast<uint32_t>(c0 & 0x07u) << 18u) |
+                     (static_cast<uint32_t>(c1 & 0x3Fu) << 12u) |
+                     (static_cast<uint32_t>(c2 & 0x3Fu) << 6u) | (c3 & 0x3Fu);
+            return 4u;
+        }
+    }
+    out_cp = 0xFFFDu;
+    return 1u;
+}
+
 void draw_wrapped_text(const vise_draw_api_v1& d, float x, float y, float max_w,
                        std::string_view text, float size_px, float line_h,
                        float r, float g, float b, float a) noexcept
@@ -369,33 +424,95 @@ void draw_wrapped_text(const vise_draw_api_v1& d, float x, float y, float max_w,
             if (mw > 0.f)
                 return mw;
         }
-        return static_cast<float>(sv.size()) * size_px * 0.52f;
+        float est = 0.f;
+        for (std::size_t p = 0; p < sv.size();) {
+            uint32_t cp = 0u;
+            const std::size_t step = utf8_next_codepoint(sv, p, cp);
+            est += (cp >= 0x2E80u) ? size_px : (size_px * 0.52f);
+            p += (step > 0u) ? step : 1u;
+        }
+        return est;
     };
     while (pos < text.size()) {
         while (pos < text.size() && text[pos] == ' ')
             ++pos;
         if (pos >= text.size())
             break;
+        if (text[pos] == '\n') {
+            cur_y += line_h;
+            ++pos;
+            continue;
+        }
         std::size_t end = pos;
-        std::size_t last_fit = pos;
+        std::size_t last_break = pos;
+        std::size_t last_char_fit = pos;
+        bool reached_natural_end = false;
         while (end < text.size()) {
-            std::size_t next_space = text.find(' ', end);
-            if (next_space == std::string_view::npos)
-                next_space = text.size();
-            const std::string_view candidate = text.substr(pos, next_space - pos);
-            if (measure(candidate) <= max_w || last_fit == pos) {
-                last_fit = next_space;
-                end = next_space + 1;
-            } else {
+            if (text[end] == '\n') {
+                reached_natural_end = true;
                 break;
             }
+            uint32_t cp = 0u;
+            const std::size_t step = utf8_next_codepoint(text, end, cp);
+            if (step == 0u)
+                break;
+            const std::size_t next = end + step;
+            if (cp == ' ') {
+                if (end > pos && measure(text.substr(pos, end - pos)) <= max_w)
+                    last_break = end;
+                end = next;
+                continue;
+            }
+            if (cp >= 0x2E80u) {
+                if (end > pos && measure(text.substr(pos, end - pos)) <= max_w)
+                    last_break = end;
+                if (measure(text.substr(pos, next - pos)) <= max_w) {
+                    last_char_fit = next;
+                    last_break = next;
+                    end = next;
+                } else {
+                    break;
+                }
+            } else {
+                if (measure(text.substr(pos, next - pos)) <= max_w) {
+                    last_char_fit = next;
+                    if (next == text.size() || text[next] == ' ' || text[next] == '\n')
+                        last_break = next;
+                    end = next;
+                } else {
+                    break;
+                }
+            }
         }
-        const std::string_view line = text.substr(pos, last_fit - pos);
-        const vise_str_view_t v{line.data(), line.size()};
-        d.draw_text_px(d.ctx, x, cur_y, v, size_px, VISE_TEXT_WEIGHT_REGULAR,
-                       r, g, b, a, VISE_TEXT_ALIGN_LEFT);
+        if (end == text.size())
+            reached_natural_end = true;
+
+        std::size_t line_end = pos;
+        if (reached_natural_end && measure(text.substr(pos, end - pos)) <= max_w) {
+            line_end = end;
+        } else if (last_break > pos) {
+            line_end = last_break;
+        } else if (last_char_fit > pos) {
+            line_end = last_char_fit;
+        } else {
+            uint32_t cp = 0u;
+            const std::size_t step = utf8_next_codepoint(text, pos, cp);
+            line_end = pos + (step > 0u ? step : 1u);
+        }
+
+        std::size_t draw_end = line_end;
+        while (draw_end > pos && text[draw_end - 1u] == ' ')
+            --draw_end;
+        const std::string_view line = text.substr(pos, draw_end - pos);
+        if (!line.empty()) {
+            const vise_str_view_t v{line.data(), line.size()};
+            d.draw_text_px(d.ctx, x, cur_y, v, size_px, VISE_TEXT_WEIGHT_REGULAR,
+                           r, g, b, a, VISE_TEXT_ALIGN_LEFT);
+        }
         cur_y += line_h;
-        pos = last_fit;
+        pos = line_end;
+        if (pos < text.size() && text[pos] == '\n')
+            ++pos;
     }
 }
 
@@ -580,7 +697,7 @@ void format_cycle_value(char* buf, std::size_t buf_len, const char* vlabel) noex
 float cycle_decrement_boundary(const vise_draw_api_v1& d, float val_right, float s,
                                const char* vlabel) noexcept
 {
-    char full_buf[48]{};
+    char full_buf[96]{};
     format_cycle_value(full_buf, sizeof(full_buf), vlabel);
     const float font_px = 18.f * s;
     if (d.measure_text_px) {
@@ -607,6 +724,7 @@ float cycle_decrement_boundary(const vise_draw_api_v1& d, float val_right, float
 void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& view,
                          float alpha) noexcept
 {
+    const auto& tr = vise::core::active_pause_ui_strings();
     const SettingsLayout L(d.viewport_width, d.viewport_height);
     const float s = L.s;
 
@@ -631,7 +749,7 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
     };
 
     // 2. Top-left header ("VISE SETTINGS") + version tag.
-    text(L.left_x, L.title_y, "VISE SETTINGS", 30.f * s, VISE_TEXT_WEIGHT_BOLD,
+    text(L.left_x, L.title_y, tr.settings_header_overlay, 30.f * s, VISE_TEXT_WEIGHT_BOLD,
          0.98f, 0.97f, 0.99f, alpha);
     text(L.right_margin, L.title_y + 8.f * s, "VISE " VISE_RELEASE_VERSION_STR, 16.f * s,
          VISE_TEXT_WEIGHT_REGULAR, 0.86f, 0.78f, 0.89f, 0.78f * alpha, VISE_TEXT_ALIGN_RIGHT);
@@ -643,7 +761,7 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
                                  L.bumper_sz, 0.96f, 0.95f, 0.98f, alpha);
     // Keep the tab positions aligned with mouse hit-testing even if the icon fails.
     tx += L.bumper_sz + 10.f * s;
-    const char* tab_names[2] = {"GENERAL", "ADVANCED"};
+    const char* tab_names[2] = {tr.tab_general_upper, tr.tab_advanced_upper};
     for (uint8_t t = 0; t < 2; ++t) {
         const bool active = (view.tab == t);
         if (active) {
@@ -675,7 +793,7 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
         if (def.section != nullptr) {
             if (i > 0)
                 cur_y += L.sec_gap;
-            text(L.left_x, cur_y + 4.f * s, def.section, 20.f * s,
+            text(L.left_x, cur_y + 4.f * s, tr.*(def.section), 20.f * s,
                  VISE_TEXT_WEIGHT_BOLD, 0.98f, 0.97f, 0.99f, alpha);
             cur_y += L.sec_h;
         }
@@ -691,7 +809,7 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
         const float fg_g = selected ? 0.07f : 0.90f;
         const float fg_b = selected ? 0.11f : 0.96f;
         const float label_px = std::round(20.f * s);
-        text(L.left_x + 16.f * s, cur_y + (L.row_h - label_px) * 0.46f, def.label, label_px,
+        text(L.left_x + 16.f * s, cur_y + (L.row_h - label_px) * 0.46f, tr.*(def.label), label_px,
              selected ? VISE_TEXT_WEIGHT_SEMIBOLD : VISE_TEXT_WEIGHT_REGULAR,
              fg_r, fg_g, fg_b, alpha);
 
@@ -703,11 +821,11 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
             draw_pill_toggle(d, val_right - pw, cur_y + (L.row_h - ph) * 0.5f, pw, ph,
                              on, selected, alpha);
             text(val_right - pw - 12.f * s, cur_y + (L.row_h - 16.f * s) * 0.48f,
-                 on ? "ON" : "OFF", 16.f * s, VISE_TEXT_WEIGHT_SEMIBOLD,
+                 on ? tr.on_label : tr.off_label, 16.f * s, VISE_TEXT_WEIGHT_SEMIBOLD,
                  fg_r, fg_g, fg_b, (on ? 0.95f : 0.68f) * alpha, VISE_TEXT_ALIGN_RIGHT);
         } else {
-            const char* vlabel = get_cycle_label(view.values, def.key);
-            char buf[48]{};
+            const char* vlabel = get_cycle_label(tr, view.values, def.key);
+            char buf[96]{};
             format_cycle_value(buf, sizeof(buf), vlabel);
             text(val_right, cur_y + (L.row_h - 18.f * s) * 0.46f, buf, 18.f * s,
                  VISE_TEXT_WEIGHT_SEMIBOLD, fg_r, fg_g, fg_b, alpha, VISE_TEXT_ALIGN_RIGHT);
@@ -732,7 +850,7 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
     const float desc_top = list_start_y + 4.f * s;
     if (view.row < row_count) {
         const auto& sel = rows[view.row];
-        text(L.desc_x, desc_top, sel.label, 28.f * s, VISE_TEXT_WEIGHT_BOLD,
+        text(L.desc_x, desc_top, tr.*(sel.label), 28.f * s, VISE_TEXT_WEIGHT_BOLD,
              0.98f, 0.97f, 0.99f, alpha);
         // Signature coral-pink accent rule under selected option title.
         d.draw_rect_gradient(d.ctx, L.desc_x, desc_top + 40.f * s, std::min(320.f * s, L.desc_w),
@@ -740,46 +858,65 @@ void paint_settings_page(const vise_draw_api_v1& d, const SettingsPaintView& vie
                              0.937f, 0.459f, 0.663f, 0.88f * alpha,
                              0.937f, 0.459f, 0.663f, 0.0f,
                              VISE_GRADIENT_HORIZONTAL);
-        draw_wrapped_text(d, L.desc_x, desc_top + 58.f * s, L.desc_w, sel.description,
+        draw_wrapped_text(d, L.desc_x, desc_top + 58.f * s, L.desc_w, tr.*(sel.description),
                           19.f * s, 29.f * s, 0.92f, 0.86f, 0.95f, alpha);
 
         const float badge_y = desc_top + 196.f * s;
-        const char* badge_txt = sel.live ? "APPLIES IMMEDIATELY" : "APPLIES ON NEXT LAUNCH";
+        const char* badge_txt = sel.live ? tr.badge_live : tr.badge_restart;
+        const std::string_view badge_sv(badge_txt ? badge_txt : "");
+        const float badge_font_px = std::max(1.f, std::round(14.f * s));
+        float badge_text_w = 0.f;
+        if (d.measure_text_px && !badge_sv.empty()) {
+            float mw = 0.f, mh = 0.f;
+            d.measure_text_px(d.ctx, {badge_sv.data(), badge_sv.size()},
+                              badge_font_px, VISE_TEXT_WEIGHT_BOLD, &mw, &mh);
+            if (mw > 0.f)
+                badge_text_w = mw;
+        }
+        if (badge_text_w <= 0.f) {
+            for (std::size_t p = 0; p < badge_sv.size();) {
+                uint32_t cp = 0u;
+                const std::size_t step = utf8_next_codepoint(badge_sv, p, cp);
+                badge_text_w += (cp >= 0x2E80u) ? badge_font_px : (badge_font_px * 0.56f);
+                p += (step > 0u) ? step : 1u;
+            }
+        }
+        const float badge_w = std::min(L.desc_w, std::max(96.f * s, badge_text_w + 24.f * s));
         if (sel.live) {
-            d.draw_rect(d.ctx, L.desc_x, badge_y, 214.f * s, 30.f * s,
+            d.draw_rect(d.ctx, L.desc_x, badge_y, badge_w, 30.f * s,
                         0.16f, 0.72f, 0.48f, 0.26f * alpha, 4.f * s);
-            text(L.desc_x + 12.f * s, badge_y + 7.f * s, badge_txt, 14.f * s,
+            text(L.desc_x + 12.f * s, badge_y + 7.f * s, badge_sv, 14.f * s,
                  VISE_TEXT_WEIGHT_BOLD, 0.64f, 0.98f, 0.78f, alpha);
         } else {
-            d.draw_rect(d.ctx, L.desc_x, badge_y, 236.f * s, 30.f * s,
+            d.draw_rect(d.ctx, L.desc_x, badge_y, badge_w, 30.f * s,
                         0.937f, 0.459f, 0.663f, 0.24f * alpha, 4.f * s);
-            text(L.desc_x + 12.f * s, badge_y + 7.f * s, badge_txt, 14.f * s,
+            text(L.desc_x + 12.f * s, badge_y + 7.f * s, badge_sv, 14.f * s,
                  VISE_TEXT_WEIGHT_BOLD, 1.0f, 0.80f, 0.88f, alpha);
         }
     }
 
     if (view.save_failed) {
-        text(L.left_x, L.h - 46.f * s, "Failed to save vise.ini - changes are still pending.",
+        text(L.left_x, L.h - 46.f * s, tr.status_save_failed,
              16.f * s, VISE_TEXT_WEIGHT_SEMIBOLD, 1.0f, 0.56f, 0.56f, alpha);
     } else if (view.dirty_restart) {
-        text(L.left_x, L.h - 46.f * s, "Saved to vise.ini - restart the game for next-launch options to take effect.",
+        text(L.left_x, L.h - 46.f * s, tr.status_restart_needed,
              16.f * s, VISE_TEXT_WEIGHT_REGULAR, 1.0f, 0.82f, 0.88f, alpha);
     } else {
-        text(L.left_x, L.h - 46.f * s, "Changes are saved automatically to vise.ini.",
+        text(L.left_x, L.h - 46.f * s, tr.status_auto_saved,
              16.f * s, VISE_TEXT_WEIGHT_REGULAR, 0.86f, 0.78f, 0.90f, 0.78f * alpha);
     }
 
     // 6. Bottom-right footer with smart Kenney CC0 button icons.
     const float footer_cy = L.h - 38.f * s;
     float rx = L.right_margin;
-    draw_footer_prompt(d, rx, footer_cy, s, "BACK",
+    draw_footer_prompt(d, rx, footer_cy, s, tr.prompt_back,
                        icon_back(view.gamepad, view.pad_kind), "ESC", alpha);
     const bool sel_cycle = (view.row < row_count && rows[view.row].is_cycle);
     if (sel_cycle) {
-        draw_footer_prompt(d, rx, footer_cy, s, "CHANGE",
+        draw_footer_prompt(d, rx, footer_cy, s, tr.prompt_change,
                            icon_lr(view.gamepad, view.pad_kind), "A/D", alpha);
     } else {
-        draw_footer_prompt(d, rx, footer_cy, s, "TOGGLE",
+        draw_footer_prompt(d, rx, footer_cy, s, tr.prompt_toggle,
                            icon_accept(view.gamepad, view.pad_kind), "ENTER", alpha);
     }
 }
@@ -1107,10 +1244,11 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
                     delta = 1;
                 } else if (clicked_row) {
                     if (sel.is_cycle) {
-                        const char* vlabel = get_cycle_label(state.settings_values, sel.key);
+                        const char* vlabel = get_cycle_label(
+                            vise::core::active_pause_ui_strings(), state.settings_values, sel.key);
                         const float val_right = L.left_x + L.col_w - 16.f * L.s;
                         const float val_mid = cycle_decrement_boundary(draw, val_right, L.s, vlabel);
-                        const float val_left = val_right - 150.f * L.s;
+                        const float val_left = std::min(val_right - 150.f * L.s, val_mid - 64.f * L.s);
                         delta = (input.x >= val_left && input.x < val_mid) ? -1 : 1;
                     } else {
                         delta = 1;

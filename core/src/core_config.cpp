@@ -1,4 +1,5 @@
 #include <vise/core_config.hpp>
+#include <vise/core_language.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -571,6 +572,23 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.pause_plugins_submenu = enabled;
+        } else if (key == "language") {
+            const std::string_view raw_lang = trim_ascii(unquote_ascii(value));
+            const std::string lower_lang = to_ascii_lower(raw_lang);
+            if (lower_lang == "auto" || lower_lang == "automatic" ||
+                lower_lang == "system" || lower_lang == "default") {
+                parsed.language = "auto";
+            } else {
+                const std::string_view normalized = normalize_core_language(raw_lang);
+                if (normalized.empty()) {
+                    note(line_number,
+                         "language must be auto or a supported locale "
+                         "(en, zh-CN, zh-TW, ko-KR, de, es, fr, pt-BR, ru, tr, vi, ar)");
+                    parsed.language = "auto";
+                    continue;
+                }
+                parsed.language.assign(normalized.data(), normalized.size());
+            }
         } else if (key == "text_label_max_overrides") {
             if (!parse_clamped_u32(value, text_label_min_overrides, text_label_max_overrides_upper,
                                    parsed.text_label_max_overrides))

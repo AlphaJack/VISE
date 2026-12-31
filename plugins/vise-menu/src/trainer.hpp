@@ -642,6 +642,11 @@ public:
     void reset_settings_to_defaults();
     void set_menu_settings(const MenuSettings& settings);
     [[nodiscard]] MenuSettings menu_settings() const;
+    // Applies a language code broadcast by vise_core ("vise.language") without
+    // pushing back to vise_core or persisting an implicit override to settings JSON.
+    // Returns true if `code` resolved to a supported locale; invalid/empty/unknown
+    // inputs are safely ignored.
+    bool apply_external_language(std::string_view code);
     // [vise] update_reminder in vise.ini, applied live through VISE::_SET_UPDATE_REMINDER.
     [[nodiscard]] bool update_reminder_enabled() const;
     void set_update_reminder_enabled(bool enabled);

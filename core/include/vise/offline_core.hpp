@@ -221,6 +221,7 @@ public:
         bool pad_connected = false;
     };
     struct ViseSettingsValues {
+        uint8_t language = 0; // 0 = auto, 1..12 = explicit
         bool hide_cursor = false;
         bool auto_skip_intro = false;
         bool skip_intro_videos = false;
