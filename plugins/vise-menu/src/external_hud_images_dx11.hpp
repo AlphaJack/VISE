@@ -74,12 +74,30 @@ class ExternalHudImagesD3D11
                 return reinterpret_cast<ImTextureID>(it->second.view.Get());
             }
             constexpr size_t limit = 128u * 1024u * 1024u;
-            const size_t old = it == entries_.end() ? 0u : it->second.bytes;
+            // 64 files, the atlas, 16 canvases and as many again destroyed in this draw list.
+            constexpr size_t max_entries = 64u + 1u + 16u + 16u;
+            size_t old = it == entries_.end() ? 0u : it->second.bytes;
             if (!req.width || !req.height || req.width > 4096u || req.height > 4096u ||
-                static_cast<uint64_t>(req.width) * req.height * 4u != req.required_bytes ||
-                req.required_bytes > limit - (bytes_ - old) ||
-                (it == entries_.end() && entries_.size() >= 65u))
+                static_cast<uint64_t>(req.width) * req.height * 4u != req.required_bytes)
                 return 0;
+            const auto full = [&] {
+                return req.required_bytes > limit - (bytes_ - old) ||
+                       (it == entries_.end() && entries_.size() >= max_entries);
+            };
+            if (full())
+            {
+                // Destroyed canvases leave their textures here. Drop all that this draw list does not use.
+                std::erase_if(entries_, [&](const auto &item) {
+                    if (item.second.frame == frame_)
+                        return false;
+                    bytes_ -= item.second.bytes;
+                    return true;
+                });
+                it = entries_.end();
+                old = 0;
+                if (full())
+                    return 0;
+            }
             std::vector<uint8_t> pixels(req.required_bytes);
             req.pixels = pixels.data();
             req.capacity = static_cast<uint32_t>(pixels.size());

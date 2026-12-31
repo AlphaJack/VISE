@@ -109,6 +109,23 @@ void test_live_canvases()
     for (const auto other : others)
         CHECK(external_hud_destroy_canvas(other));
     CHECK(external_hud_destroy_canvas(id) && !external_hud_destroy_canvas(id) && !external_hud_has_canvas(id));
+
+    // The commands published before a destroy still draw the canvas, until the next capture replaces them.
+    CHECK(external_hud_read_image(&req) == 1);
+    external_hud_begin_canvas_frame();
+    CHECK(external_hud_read_image(&req) == 1);
+    external_hud_begin_canvas_frame();
+    CHECK(external_hud_read_image(&req) == 0);
+
+    // Destroyed canvases give their memory back: this is far more than the store may hold.
+    for (int frame = 0; frame < 100; ++frame)
+    {
+        external_hud_begin_canvas_frame();
+        const auto big = external_hud_create_canvas(1024u, 1024u);
+        CHECK((big & kExternalCanvasIdBit) != 0u && external_hud_destroy_canvas(big));
+    }
+    external_hud_begin_canvas_frame();
+    external_hud_begin_canvas_frame();
 }
 
 void test_mode_routing_and_dx12_decisions()

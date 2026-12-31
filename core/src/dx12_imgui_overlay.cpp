@@ -924,7 +924,8 @@ void VISE_CALL bridge_draw_text_ex(void*, float x, float y, const char* text,
 
 uint32_t VISE_CALL bridge_create_canvas(void*, uint32_t width, uint32_t height)
 {
-    if (current_external_hud_capture() != nullptr)
+    if (current_external_hud_capture() != nullptr ||
+        external_hud_buffer().is_external_active(frame_gen_shared_slots_restored()))
         return external_hud_create_canvas(width, height);
     if (g_active_overlay == nullptr)
         return 0u;
@@ -939,7 +940,7 @@ int VISE_CALL bridge_update_canvas(void*, uint32_t canvas_id,
                                    const uint8_t* rgba, std::size_t byte_len,
                                    uint32_t stride_bytes)
 {
-    if (current_external_hud_capture() != nullptr)
+    if ((canvas_id & kExternalCanvasIdBit) != 0u)
         return external_hud_update_canvas(canvas_id, rgba, byte_len, stride_bytes) ? 1 : 0;
     if (g_active_overlay == nullptr)
         return 0;
@@ -968,7 +969,7 @@ int VISE_CALL bridge_draw_canvas(void*, uint32_t canvas_id,
 
 void VISE_CALL bridge_destroy_canvas(void*, uint32_t canvas_id)
 {
-    if (current_external_hud_capture() != nullptr) {
+    if ((canvas_id & kExternalCanvasIdBit) != 0u) {
         external_hud_destroy_canvas(canvas_id);
         return;
     }

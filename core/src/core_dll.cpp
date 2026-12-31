@@ -425,6 +425,8 @@ public:
             return buffer.read_snapshot(io_poll, slots_restored);
         }
 
+        vise::core::external_hud_begin_canvas_frame();
+
         if (game_ui_ != nullptr && core_->pause_plugins_native_return_armed()) {
             core_->tick_pause_plugins_native_return(
                 vise::core::game_ui_any_settings_page_active(*game_ui_),

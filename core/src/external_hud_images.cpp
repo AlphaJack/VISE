@@ -28,7 +28,7 @@ struct Store
     std::mutex mutex;
     std::vector<std::filesystem::path> roots;
     std::map<std::filesystem::path, Image> files;
-    std::map<uint32_t, Image> canvases;
+    std::map<uint32_t, Image> canvases, retired, expiring;
     Image atlas;
     uint32_t next_id = 1;
     size_t bytes = 0;
@@ -44,13 +44,12 @@ void external_hud_set_asset_roots(const std::vector<std::filesystem::path> &root
     auto &s = store();
     std::lock_guard lock(s.mutex);
     s.roots = roots;
-    s.files.clear();
-    s.bytes = s.atlas.pixels.size();
-    for (const auto &[id, canvas] : s.canvases)
+    for (const auto &[path, file] : s.files)
     {
-        (void)id;
-        s.bytes += canvas.pixels.size();
+        (void)path;
+        s.bytes -= file.pixels.size();
     }
+    s.files.clear();
 }
 uint32_t external_hud_load_image(const char *path) noexcept
 {
@@ -159,6 +158,18 @@ uint32_t external_hud_atlas_id() noexcept
     std::lock_guard lock(s.mutex);
     return s.atlas.id;
 }
+void external_hud_begin_canvas_frame() noexcept
+{
+    auto &s = store();
+    std::lock_guard lock(s.mutex);
+    for (const auto &[id, canvas] : s.expiring)
+    {
+        (void)id;
+        s.bytes -= canvas.pixels.size();
+    }
+    s.expiring.clear();
+    s.expiring.swap(s.retired);
+}
 uint32_t external_hud_create_canvas(uint32_t w, uint32_t h) noexcept
 {
     if (!validate_live_canvas_dimensions(w, h))
@@ -171,13 +182,15 @@ uint32_t external_hud_create_canvas(uint32_t w, uint32_t h) noexcept
         if (s.canvases.size() >= kMaxLiveCanvases || bytes > max_bytes - s.bytes)
             return 0;
         Image canvas;
-        canvas.id = s.next_id;
+        canvas.id = s.next_id | kExternalCanvasIdBit;
         canvas.w = w;
         canvas.h = h;
         canvas.pixels.assign(bytes, 0u);
-        s.canvases.emplace(canvas.id, std::move(canvas));
+        const uint32_t id = canvas.id;
+        s.canvases.emplace(id, std::move(canvas));
         s.bytes += bytes;
-        return s.next_id++;
+        ++s.next_id;
+        return id;
     }
     catch (...)
     {
@@ -214,12 +227,7 @@ bool external_hud_destroy_canvas(uint32_t id) noexcept
 {
     auto &s = store();
     std::lock_guard lock(s.mutex);
-    const auto it = s.canvases.find(id);
-    if (it == s.canvases.end())
-        return false;
-    s.bytes -= it->second.pixels.size();
-    s.canvases.erase(it);
-    return true;
+    return s.retired.insert(s.canvases.extract(id)).inserted;
 }
 int external_hud_read_image(vise_external_hud_image_v1_t *io) noexcept
 {
@@ -228,8 +236,9 @@ int external_hud_read_image(vise_external_hud_image_v1_t *io) noexcept
     auto &s = store();
     std::lock_guard lock(s.mutex);
     const Image *image = s.atlas.id == io->image_id ? &s.atlas : nullptr;
-    if (const auto canvas = s.canvases.find(io->image_id); canvas != s.canvases.end())
-        image = &canvas->second;
+    for (const auto *canvases : {&s.canvases, &s.retired, &s.expiring})
+        if (const auto canvas = canvases->find(io->image_id); canvas != canvases->end())
+            image = &canvas->second;
     if (!image)
         for (const auto &[path, file] : s.files)
         {
