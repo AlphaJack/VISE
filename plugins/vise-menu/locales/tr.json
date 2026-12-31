@@ -2868,5 +2868,18 @@
   "Save this vehicle with its current preset, kit and installed parts.": "Bu aracı mevcut ön ayarı, kiti ve takılı parçalarıyla kaydeder.",
   "Copy this vehicle beside you using its installed parts, paint, plate and lights.": "Bu aracı takılı parçaları, boyası, plakası ve ışıklarıyla yanınıza kopyalar.",
   "Updated factory preset: ": "Fabrika ön ayarı güncellendi: ",
-  "Could not update garage entry": "Garaj girdisi güncellenemedi"
+  "Could not update garage entry": "Garaj girdisi güncellenemedi",
+  "No more than 128 toggles can have their own start setting": "Kendi başlangıç ayarına sahip anahtar sayısı en fazla 128 olabilir",
+  "At Start": "Başlangıçta",
+  "What happens to your toggles at every start: always on, always off, or the way you left them.": "Her başlangıçta anahtarlarınıza ne olacağı: hep açık, hep kapalı ya da bıraktığınız gibi.",
+  "OFF: always off. ON: always on. SAVE: the way you left it. LEAVE: the mod decides.": "KAPALI: hep kapalı. AÇIK: hep açık. KAYDET: bıraktığınız gibi. MODA BIRAK: karar moda ait.",
+  "Add a Toggle": "Anahtar Ekle",
+  "Highlight any toggle in the menu and press F7 (X / Square) to choose what happens to it at every start.": "Menüde bir anahtarı seçip F7 (X / Kare) tuşuna basarak her başlangıçta ona ne olacağını belirleyin.",
+  "Reset All": "Tümünü Sıfırla",
+  "Puts every toggle back to its default. The toggles that are SAVE by default stay in the list.": "Tüm anahtarları varsayılana döndürür. Varsayılanı KAYDET olan anahtarlar listede kalır.",
+  "Start settings reset": "Başlangıç ayarları sıfırlandı",
+  "MENU TOGGLES": "MENÜ ANAHTARLARI",
+  "MOD TOGGLES": "MOD ANAHTARLARI",
+  "AT START": "BAŞLANGIÇTA",
+  "LEAVE": "MODA BIRAK"
 }
