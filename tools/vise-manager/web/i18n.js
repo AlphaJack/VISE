@@ -111,7 +111,12 @@
   }
 
   function t(key, vars) {
-    const count = vars && hasOwn(vars, "count") ? vars.count : 0;
+    const count =
+      vars && hasOwn(vars, "pluralCount")
+        ? vars.pluralCount
+        : vars && hasOwn(vars, "count")
+        ? vars.count
+        : 0;
     const template = getTemplate(key, count);
     if (template === key && !resolveEntry(key)) return key;
     return interpolate(template, vars);

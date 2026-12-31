@@ -42,11 +42,17 @@ fn generate_builtin_locales() {
     });
 
     let mut by_key: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
-    for item in read_dir.flatten() {
-        let path = item.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
+    for item in read_dir {
+        let entry = item.unwrap_or_else(|e| {
+            panic!(
+                "Failed to read entry in built-in locales directory '{}': {e}",
+                locales_dir.display()
+            )
+        });
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).unwrap_or_else(|e| {
+            panic!("Failed to inspect built-in locale entry '{}': {e}", path.display())
+        });
         if !meta.file_type().is_file() || is_reparse_point(&meta) {
             continue;
         }

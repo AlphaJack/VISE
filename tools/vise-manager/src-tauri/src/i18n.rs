@@ -552,19 +552,25 @@ fn chinese_script(tag_lower: &str) -> Option<&'static str> {
     if parts[0] != "zh" {
         return None;
     }
-    if parts.iter().any(|&p| p == "hant") {
+    // Exclude private-use (-x-...) and extension (-u-..., -t-...) subtags from script/region checks.
+    let core: Vec<&str> = parts
+        .iter()
+        .copied()
+        .take_while(|&p| !matches!(p, "x" | "u" | "t"))
+        .collect();
+    if core.iter().any(|&p| p == "hant") {
         return Some("hant");
     }
-    if parts.iter().any(|&p| p == "hans") {
+    if core.iter().any(|&p| p == "hans") {
         return Some("hans");
     }
-    if parts.iter().any(|&p| matches!(p, "tw" | "hk" | "mo")) {
+    if core.iter().any(|&p| matches!(p, "tw" | "hk" | "mo")) {
         return Some("hant");
     }
-    if parts.iter().any(|&p| matches!(p, "cn" | "sg" | "my")) {
+    if core.iter().any(|&p| matches!(p, "cn" | "sg" | "my")) {
         return Some("hans");
     }
-    if parts.len() == 1 {
+    if core.len() == 1 {
         return Some("hans");
     }
     None
@@ -799,6 +805,9 @@ mod tests {
         let with_tw = vec!["en".into(), "zh-CN".into(), "zh-TW".into()];
         assert_eq!(match_locale(&["zh-Hant-HK".into()], &with_tw), "zh-TW");
         assert_eq!(match_locale(&["zh-Hans-SG".into()], &with_tw), "zh-CN");
+        assert_eq!(match_locale(&["zh-Hans-CN-x-hant".into()], &with_tw), "zh-CN");
+        assert_eq!(match_locale(&["zh-Hant-TW-x-hans".into()], &with_tw), "zh-TW");
+        assert_eq!(match_locale(&["zh-x-hant".into()], &with_tw), "zh-CN");
     }
 
     #[test]
@@ -880,6 +889,24 @@ mod tests {
             tmp.path().to_string_lossy().into_owned(),
         );
         let catalog = load_locale_catalog(Some(&env), None);
+        assert!(
+            catalog.warnings().is_empty(),
+            "unexpected warnings loading built-in locales: {:?}",
+            catalog.warnings()
+        );
+        assert_eq!(
+            catalog.packs.len(),
+            BUILTIN_LOCALES.len(),
+            "every built-in locale file must load cleanly (loaded={}, expected={})",
+            catalog.packs.len(),
+            BUILTIN_LOCALES.len()
+        );
+        for (stem, _) in BUILTIN_LOCALES {
+            let pack = catalog
+                .get(stem)
+                .unwrap_or_else(|| panic!("built-in locale '{stem}' failed to load"));
+            assert_eq!(pack.meta.source, "builtin", "unexpected source for '{stem}'");
+        }
         let en = catalog.get("en").expect("en.json must exist");
         let en_keys: std::collections::BTreeSet<&String> = en.messages.keys().collect();
 

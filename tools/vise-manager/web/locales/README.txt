@@ -1,6 +1,6 @@
 Adding a language to VISE Manager only requires one JSON file:
 
-1. Copy en.json to <code>.json (BCP-47 tag, e.g. ja.json, de.json, zh-TW.json).
+1. Copy en.json to <code>.json (BCP-47 tag, up to 20 characters, e.g. ja.json, de.json, zh-TW.json).
 2. Update "_meta" with "code", "name" (native display name), "englishName",
    and "direction" ("ltr" or "rtl").
 3. Translate the values inside "messages" while keeping {placeholder} tokens

@@ -43,7 +43,20 @@
         if (state.modsFilter === "patches") renderPresets();
       }
     } else if (state.page === "profiles") {
+      const profileDraft =
+        state.profilesView === "profiles" && state.libraryBar
+          ? {
+              name: $("#profile-name") ? $("#profile-name").value : null,
+              save: $("#capture-save") ? $("#capture-save").value : null,
+              ini: $("#capture-ini") ? $("#capture-ini").checked : null,
+            }
+          : null;
       renderLibrary();
+      if (profileDraft) {
+        if (profileDraft.name !== null && $("#profile-name")) $("#profile-name").value = profileDraft.name;
+        if (profileDraft.save !== null && $("#capture-save")) $("#capture-save").value = profileDraft.save;
+        if (profileDraft.ini !== null && $("#capture-ini")) $("#capture-ini").checked = profileDraft.ini;
+      }
     } else if (state.page === "config") {
       renderConfig();
     } else if (state.page === "logs") {
@@ -1935,7 +1948,7 @@
     const next = $("#hub-next");
     if (next) next.onclick = () => loadHubCatalog(h.page + 1);
 
-    footEl.innerHTML = `<span>${esc(t("hub.total_on", { count: fmtCompact(h.total), url: h.hubUrl }))}</span><span>${esc(t("hub.verified_on_install"))}</span>`;
+    footEl.innerHTML = `<span>${esc(t("hub.total_on", { count: fmtCompact(h.total), pluralCount: Number(h.total || 0), url: h.hubUrl }))}</span><span>${esc(t("hub.verified_on_install"))}</span>`;
   }
 
   function renderMods() {
@@ -2553,21 +2566,30 @@
       const token = state.modalToken;
       const hubDraft = $("#pref-hub-url")?.value;
       const prevScroll = $("#modal-body")?.scrollTop || 0;
-      const res = await callApi("update_preferences", { language: selectEl.value });
-      if (!res.ok) {
-        selectEl.value = prevLang;
-        showToast(res.error || t("pref.language_update_failed"), "error");
-        return;
-      }
-      state.data = res.state;
-      const bundle = res.i18n || (await callApi("get_i18n"));
-      if (i18n && bundle && bundle.active) i18n.setBundle(bundle);
-      applyLocaleUI();
-      if (state.modalToken === token && !$("#modal-backdrop").hidden) {
-        openPreferencesModal({ hubUrl: hubDraft });
-        const body = $("#modal-body");
-        if (body) body.scrollTop = prevScroll;
-        $("#pref-language")?.focus();
+      const seq = (state.langSeq || 0) + 1;
+      state.langSeq = seq;
+      state.langInFlight = (state.langInFlight || 0) + 1;
+      try {
+        const res = await callApi("update_preferences", { language: selectEl.value });
+        if (seq !== state.langSeq) return;
+        if (!res.ok) {
+          selectEl.value = prevLang;
+          showToast(res.error || t("pref.language_update_failed"), "error");
+          return;
+        }
+        state.data = res.state;
+        const bundle = res.i18n || (await callApi("get_i18n"));
+        if (seq !== state.langSeq) return;
+        if (i18n && bundle && bundle.active) i18n.setBundle(bundle);
+        applyLocaleUI();
+        if (state.modalToken === token && !$("#modal-backdrop").hidden) {
+          openPreferencesModal({ hubUrl: hubDraft });
+          const body = $("#modal-body");
+          if (body) body.scrollTop = prevScroll;
+          $("#pref-language")?.focus();
+        }
+      } finally {
+        state.langInFlight = Math.max(0, (state.langInFlight || 1) - 1);
       }
     };
     $("#pref-register").onclick = async () => {
@@ -3426,17 +3448,37 @@
 
   window.__viseEvent = (event, payload) => {
     if (event === "i18n" && payload && payload.active) {
+      if ((state.langInFlight || 0) > 0) return;
       if (i18n) {
         i18n.setBundle(payload);
         i18n.applyStaticDom(document);
       }
-      if (state.data) applyLocaleUI();
+      if (state.data) {
+        state.data.i18n = {
+          setting: payload.setting,
+          active: payload.active,
+          auto_matched: payload.auto_matched,
+          direction: payload.direction,
+          system_locales: payload.system_locales,
+          locales: payload.locales,
+        };
+        applyLocaleUI();
+      }
       return;
     }
     if (event === "state" && payload) {
       const prevLang = state.data && state.data.settings && state.data.settings.language;
+      const prevI18n = state.data && state.data.i18n;
       const nextLang = payload.settings && payload.settings.language;
       const prevActiveId = state.data && state.data.active_id;
+      if ((state.langInFlight || 0) > 0) {
+        state.data = {
+          ...payload,
+          settings: { ...(payload.settings || {}), language: prevLang ?? nextLang },
+          i18n: prevI18n || payload.i18n,
+        };
+        return;
+      }
       state.data = payload;
       if (i18n && !i18n.isReady()) return;
       renderGlobal();

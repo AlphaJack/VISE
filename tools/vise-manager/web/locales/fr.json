@@ -523,7 +523,7 @@
 
     "logs.title": "Journaux de diagnostic",
     "logs.sub_prefix": "Inspectez ",
-    "logs.sub_suffix": " en direct ou exportez un paquet d'assistance anonymisé.",
+    "logs.sub_suffix": " en direct ou exportez un paquet d'assistance expurgé.",
     "logs.export_bundle": "Exporter le paquet d'assistance",
     "logs.filter_all": "Tous",
     "logs.filter_errors": "Erreurs",
@@ -609,7 +609,7 @@
     "dlg.install_mods": "Installer des mods VISE",
     "dlg.filter_vise_mods": "Mods VISE",
     "dlg.filter_all": "Tous les fichiers",
-    "dlg.export_bundle": "Exporter le paquet d'assistance anonymisé",
+    "dlg.export_bundle": "Exporter le paquet d'assistance expurgé",
     "dlg.filter_zip": "Archives ZIP",
     "dlg.filter_saves": "Archive de sauvegardes",
     "dlg.filter_collection": "Collection du Hub",

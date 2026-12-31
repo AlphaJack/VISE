@@ -618,9 +618,9 @@
 
     "toast.update_check_failed": "检查更新失败：{error}",
     "toast.already_on_version": "{name} 已是 VISE {version}。",
-    "toast.action_installed": "已安装",
-    "toast.action_updated": "已更新",
-    "toast.action_reinstalled": "已重装",
+    "toast.action_installed": "安装",
+    "toast.action_updated": "更新",
+    "toast.action_reinstalled": "重装",
     "toast.runner_action_done": "已在 {name} 中{action} VISE {version}。",
     "toast.runner_hook_coroq": "已为 {host} {action} VISE {version} — 请在 Coroq 的 Mods 标签页中添加 vise_kelvaroq_hook.dll（Add a mod...）。",
     "toast.runner_hook_kelvaroq": "已为 {host} {action} VISE {version} — VISE 已在 Kelvaroq 设置中注册脚本钩子。",

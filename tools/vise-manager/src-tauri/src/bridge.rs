@@ -2416,7 +2416,6 @@ impl ManagerBridge {
         }
         self.emit("i18n", i18n_payload.clone());
         let state = self.get_state();
-        self.emit("state", state.clone());
         if let Some(obj) = i18n_payload.as_object_mut() {
             obj.insert("state".into(), state);
         }
