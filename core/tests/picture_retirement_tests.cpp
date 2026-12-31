@@ -20,29 +20,49 @@ int main()
     const auto run = [&]() -> bool {
         CHECK(api->picture_rgba(api->ctx, "retire", 1u, 1u, pixels.data(), 4u, &key) == VISE_OK);
         void* const old_texture = runtime.pictures[0].texture;
+        // A replace re-uploads into the same texture object (in place): no
+        // texture creation, no retirement, the dictionary slot keeps its
+        // pointer and nothing is released.
         CHECK(api->picture_rgba(api->ctx, "retire", 1u, 1u, pixels.data(), 4u, &key) == VISE_OK);
-        CHECK(runtime.retired_pictures.size() == 1u);
-        CHECK(runtime.retired_pictures[0].texture == old_texture);
+        CHECK(runtime.pictures[0].texture == old_texture && g_fake.dictionary_texture == old_texture);
+        CHECK(g_fake.in_place_calls == 1);
+        CHECK(runtime.retired_pictures.empty());
+        CHECK(g_fake.texture_release_calls == 0 && g_fake.dict_dtor_calls == 0);
+        // An in-place upload the game refuses frees the old texture; the
+        // fresh texture takes the slot and the old one is not retired again.
+        g_fake.refuse_in_place = true;
+        CHECK(api->picture_rgba(api->ctx, "retire", 1u, 1u, pixels.data(), 4u, &key) == VISE_OK);
+        g_fake.refuse_in_place = false;
+        CHECK(runtime.pictures[0].texture != old_texture &&
+              runtime.pictures[0].texture == g_fake.dictionary_texture);
+        CHECK(runtime.retired_pictures.empty());
         CHECK(g_fake.texture_release_calls == 0);
+        // Releasing a picture still retires its dictionary for the 30-frame
+        // grace period; the dictionary owns the texture, so no separate
+        // texture release is queued.
+        CHECK(api->picture_release(api->ctx, key) == VISE_OK);
+        CHECK(runtime.retired_pictures.size() == 1u);
+        CHECK(runtime.retired_pictures[0].texture == nullptr &&
+              runtime.retired_pictures[0].dictionary == g_fake.dictionary.data());
+        CHECK(runtime.retired_pictures[0].frames_remaining == GameUiRuntime::picture_retirement_frames);
+        CHECK(g_fake.remove_calls == 1 && g_fake.dict_dtor_calls == 0);
         for (uint32_t i = 1u; i < GameUiRuntime::picture_retirement_frames; ++i) {
             sprite_budget_roll(i);
             game_ui_game_thread_tick(runtime);
             game_ui_game_thread_tick(runtime); // duplicate visits in a frame do not age twice
-            CHECK(g_fake.texture_release_calls == 0);
+            CHECK(g_fake.dict_dtor_calls == 0);
+            CHECK(runtime.retired_pictures.size() == 1u);
         }
         sprite_budget_roll(GameUiRuntime::picture_retirement_frames);
         game_ui_game_thread_tick(runtime);
-        CHECK(g_fake.texture_release_calls == 1 && runtime.retired_pictures.empty());
-        CHECK(api->picture_rgba(api->ctx, "retire", 1u, 1u, pixels.data(), 4u, &key) == VISE_OK);
-        CHECK(g_fake.texture_release_calls == 1);
-        CHECK(api->picture_release(api->ctx, key) == VISE_OK);
-        CHECK(runtime.retired_pictures.size() == 2u);
-        CHECK(g_fake.remove_calls == 1 && g_fake.dict_dtor_calls == 1);
+        CHECK(g_fake.dict_dtor_calls == 1 && runtime.retired_pictures.empty());
+        CHECK(g_fake.texture_release_calls == 0);
+        sprite_budget_reset_for_tests();
         game_ui_shutdown(runtime);
         CHECK(runtime.retired_pictures.empty());
-        CHECK(g_fake.texture_release_calls == 2 && g_fake.dict_dtor_calls == 3);
+        CHECK(g_fake.texture_release_calls == 0 && g_fake.dict_dtor_calls == 1);
         game_ui_shutdown(runtime);
-        CHECK(g_fake.texture_release_calls == 2 && g_fake.dict_dtor_calls == 3);
+        CHECK(g_fake.texture_release_calls == 0 && g_fake.dict_dtor_calls == 1);
         return true;
     };
     if (!run())

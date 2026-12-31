@@ -338,10 +338,13 @@ void paint_rect_fast(uint8_t* pixels, uint32_t width, uint32_t height, const Cli
     const int py0 = std::max(0, static_cast<int>(std::floor(y - 0.5f)));
     const int px1 = std::min(static_cast<int>(width), static_cast<int>(std::ceil(x + w + 0.5f)));
     const int py1 = std::min(static_cast<int>(height), static_cast<int>(std::ceil(y + h + 0.5f)));
-    const int ix0 = std::max(px0, static_cast<int>(std::ceil(x + 0.5f)));
-    const int iy0 = std::max(py0, static_cast<int>(std::ceil(y + 0.5f)));
-    const int ix1 = std::min(px1, static_cast<int>(std::floor(x + w - 0.5f)) + 1);
-    const int iy1 = std::min(py1, static_cast<int>(std::floor(y + h - 0.5f)) + 1);
+    // A pixel px covers [px, px + 1) in the centre convention above, so it is
+    // fully inside when px >= x and px + 1 <= x + w (the old +0.5 bounds were
+    // half a pixel off and made fractional edges look covered 1:1).
+    const int ix0 = std::max(px0, static_cast<int>(std::ceil(x)));
+    const int iy0 = std::max(py0, static_cast<int>(std::ceil(y)));
+    const int ix1 = std::min(px1, static_cast<int>(std::floor(x + w - 1.f)) + 1);
+    const int iy1 = std::min(py1, static_cast<int>(std::floor(y + h - 1.f)) + 1);
     const bool opaque = c[3] == 255u;
     for (int py = py0; py < py1; ++py) {
         const float cy = static_cast<float>(py) + 0.5f;
@@ -396,6 +399,440 @@ float line_cov_cb(float px, float py, const void* user) noexcept
 {
     const auto* u = static_cast<const LineUser*>(user);
     return capsule_coverage(px, py, u->x1, u->y1, u->x2, u->y2, u->thickness);
+}
+
+
+// Pixel columns whose centres pass clip_allows() for the clip's x span.
+struct PixelRange {
+    int lo = 0;
+    int hi = 0;
+};
+
+PixelRange clip_columns(const Clip& clip, uint32_t width) noexcept
+{
+    PixelRange range;
+    range.lo = std::max(0, static_cast<int>(std::ceil(clip.x - 0.5f)));
+    range.hi = std::min(static_cast<int>(width),
+                        static_cast<int>(std::ceil(clip.x + clip.w - 0.5f)));
+    if (range.hi < range.lo)
+        range.hi = range.lo;
+    return range;
+}
+
+inline bool row_in_clip(const Clip& clip, float cy) noexcept
+{
+    return cy >= clip.y && cy < clip.y + clip.h;
+}
+
+// Full-coverage source-over, the same arithmetic as blend() with alpha c[3].
+inline void put_full(uint8_t* p, const uint8_t c[4]) noexcept
+{
+    if (c[3] >= 255u) {
+        p[0] = c[0];
+        p[1] = c[1];
+        p[2] = c[2];
+        p[3] = 255u;
+        return;
+    }
+    if (c[3] == 0u)
+        return;
+    const int sa = c[3];
+    const int inv = 255 - sa;
+    p[0] = static_cast<uint8_t>((c[0] * sa + p[0] * inv + 127) / 255);
+    p[1] = static_cast<uint8_t>((c[1] * sa + p[1] * inv + 127) / 255);
+    p[2] = static_cast<uint8_t>((c[2] * sa + p[2] * inv + 127) / 255);
+    p[3] = static_cast<uint8_t>(sa + (p[3] * inv + 127) / 255);
+}
+
+// Fills the pixel columns [x0, x1) of one row with full coverage. Opaque
+// spans go out as one 32-bit store per pixel when the row is 4-byte aligned;
+// translucent spans keep the integer blend.
+void fill_span_full(uint8_t* row, int x0, int x1, const uint8_t c[4]) noexcept
+{
+    if (x1 <= x0)
+        return;
+    uint8_t* p = row + static_cast<std::size_t>(x0) * 4u;
+    const int n = x1 - x0;
+    if (c[3] >= 255u) {
+        if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            const uint8_t bytes[4] = {c[0], c[1], c[2], 255u};
+            uint32_t word = 0u;
+            std::memcpy(&word, bytes, sizeof(word));
+            uint32_t* words = reinterpret_cast<uint32_t*>(p);
+            for (int i = 0; i < n; ++i)
+                words[i] = word;
+        } else {
+            for (int i = 0; i < n; ++i) {
+                p[0] = c[0];
+                p[1] = c[1];
+                p[2] = c[2];
+                p[3] = 255u;
+                p += 4;
+            }
+        }
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        put_full(p, c);
+        p += 4;
+    }
+}
+
+// Rounded rectangle fill with radius >= 0.5 (fill_coverage's SDF path).
+// Along a row the signed distance only depends on |x - cx| and is monotone:
+// the row has one full-coverage span (or a constant-coverage middle band on
+// the top/bottom cap rows) and a handful of partial pixels on each side.
+// Those partial pixels still go through fill_coverage(), so the output is
+// the same as the per-pixel callback; only the span between them is written
+// directly.
+void paint_round_fill(uint8_t* pixels, uint32_t width, uint32_t height, const Clip& clip, float x,
+                      float y, float w, float h, float radius, const uint8_t c[4]) noexcept
+{
+    const auto slow = [&]() {
+        FillUser user{x, y, w, h, radius};
+        const float pad = std::max(radius, 1.f);
+        paint_span(pixels, width, height, clip, x - pad, y - pad, w + pad * 2.f, h + pad * 2.f,
+                   c, fill_cov_cb, &user);
+    };
+    if (!(w > 0.f) || !(h > 0.f)) {
+        if (c[3] != 0u && !(w > 0.f) && !(h > 0.f) && radius >= 0.5f)
+            slow();
+        return;
+    }
+    if (c[3] == 0u)
+        return;
+    const float hw = w * 0.5f;
+    const float hh = h * 0.5f;
+    const float rad = std::min(radius, std::min(hw, hh));
+    if (rad < 0.5f) {
+        slow(); // thinner than its radius: keep the exact per-pixel path
+        return;
+    }
+    const float cx = x + hw;
+    const float cy = y + hh;
+    const PixelRange columns = clip_columns(clip, width);
+    if (columns.lo >= columns.hi)
+        return;
+    const int py_begin = std::max(0, static_cast<int>(std::floor(y)) - 1);
+    const int py_end = std::min(static_cast<int>(height), static_cast<int>(std::ceil(y + h)) + 1);
+    for (int py = py_begin; py < py_end; ++py) {
+        const float fy = static_cast<float>(py) + 0.5f;
+        if (!row_in_clip(clip, fy))
+            continue;
+        const float dy = std::fabs(fy - cy);
+        if (!(dy < hh + 0.5f))
+            continue;
+        const float qy = dy - (hh - rad);
+        const float qy_pos = std::max(qy, 0.f);
+        const float outer_sq = (rad + 0.5f) * (rad + 0.5f) - qy_pos * qy_pos;
+        if (!(outer_sq > 0.f))
+            continue;
+        const float outer_u = (hw - rad) + std::sqrt(outer_sq);
+        // Full coverage: d <= -0.5. The middle band (|x - cx| <= hw - rad)
+        // is full when dy <= hh - 0.5; the corner arcs add the closed-form
+        // sqrt((rad - 0.5)^2 - qy^2) on top of it.
+        float full_u = -1.f;
+        if (dy <= hh - 0.5f) {
+            const float inner_sq = (rad - 0.5f) * (rad - 0.5f) - qy_pos * qy_pos;
+            full_u = (hw - rad) + std::sqrt(std::max(inner_sq, 0.f));
+        }
+        const int sup_lo = std::max(columns.lo, static_cast<int>(std::floor(cx - outer_u - 0.5f)));
+        const int sup_hi = std::min(columns.hi, static_cast<int>(std::ceil(cx + outer_u - 0.5f)));
+        if (sup_lo >= sup_hi)
+            continue;
+        int full_lo = 0;
+        int full_hi = 0;
+        if (full_u >= 0.f) {
+            // The 1e-3 px margin keeps classification away from float edges;
+            // anything near the boundary is evaluated exactly below.
+            full_lo = std::max(sup_lo, static_cast<int>(std::ceil(cx - full_u - 0.5f + 1e-3f)));
+            full_hi = std::min(sup_hi, static_cast<int>(std::floor(cx + full_u - 0.5f - 1e-3f)) + 1);
+        }
+        uint8_t* const row = pixels + static_cast<std::size_t>(py) * width * 4u;
+        if (full_lo < full_hi)
+            fill_span_full(row, full_lo, full_hi, c);
+        for (int px = sup_lo; px < sup_hi; ++px) {
+            if (px >= full_lo && px < full_hi)
+                continue;
+            const float fx = static_cast<float>(px) + 0.5f;
+            const float coverage = fill_coverage(fx, fy, x, y, w, h, radius);
+            blend_cov(row + static_cast<std::size_t>(px) * 4u, c, coverage);
+        }
+    }
+}
+
+// Rounded rectangle stroke (stroke_coverage). On a row the signed distance
+// is monotone in |x - cx|, so the ring is the band between u(0.5) (outside
+// edge), u(0) (ring interior), u(-t) (inner edge) and u(-t - 0.5) (hole);
+// each of those is solved in closed form. Only the partial pixels at the
+// band edges call stroke_coverage().
+void paint_stroke_rows(uint8_t* pixels, uint32_t width, uint32_t height, const Clip& clip, float x,
+                       float y, float w, float h, float radius, float thick,
+                       const uint8_t c[4]) noexcept
+{
+    const auto slow = [&]() {
+        StrokeUser user{x, y, w, h, radius, thick};
+        const float pad = std::max(radius, 1.f) + thick;
+        paint_span(pixels, width, height, clip, x - pad, y - pad, w + pad * 2.f, h + pad * 2.f, c,
+                   stroke_cov_cb, &user);
+    };
+    if (!(w > 0.f) || !(h > 0.f)) {
+        if (c[3] != 0u && w == 0.f && h == 0.f && thick >= 0.f)
+            slow();
+        return;
+    }
+    if (c[3] == 0u)
+        return;
+    const float t = std::max(thick, 0.f);
+    const float hw = w * 0.5f;
+    const float hh = h * 0.5f;
+    const float rad = std::min(std::max(radius, 0.f), std::min(hw, hh));
+    const float cx = x + hw;
+    const float cy = y + hh;
+    const PixelRange columns = clip_columns(clip, width);
+    if (columns.lo >= columns.hi)
+        return;
+    const int py_begin = std::max(0, static_cast<int>(std::floor(y)) - 1);
+    const int py_end = std::min(static_cast<int>(height), static_cast<int>(std::ceil(y + h)) + 1);
+    for (int py = py_begin; py < py_end; ++py) {
+        const float fy = static_cast<float>(py) + 0.5f;
+        if (!row_in_clip(clip, fy))
+            continue;
+        const float dy = std::fabs(fy - cy);
+        if (!(dy < hh + 0.5f))
+            continue;
+        // sd(u) with u = |x - cx|:
+        //   u <= hw - rad: max(u - hw, dy - hh)
+        //   u >  hw - rad: sqrt((u - (hw - rad))^2 + max(dy - hh + rad, 0)^2) - rad
+        const float d0 = std::max(-hw, dy - hh);
+        const float d1 = std::max(-rad, dy - hh);
+        const float oy = std::max(dy - hh + rad, 0.f);
+        const auto u_at = [&](float level) -> float {
+            if (level <= d0)
+                return 0.f;
+            if (level <= d1)
+                return hw + level;
+            const float sq = (level + rad) * (level + rad) - oy * oy;
+            return (hw - rad) + std::sqrt(std::max(sq, 0.f));
+        };
+        const float u_outer = u_at(0.5f);
+        const float u_out = u_at(0.f);
+        const float u_in = u_at(-t);
+        const float u_hole = u_at(-t - 0.5f);
+        if (!(u_outer > u_hole))
+            continue;
+        uint8_t* const row = pixels + static_cast<std::size_t>(py) * width * 4u;
+        const int mid = static_cast<int>(std::ceil(cx - 0.5f)); // first centre >= cx
+        const auto paint_band = [&](int lo, int hi) {
+            lo = std::max(lo, columns.lo);
+            hi = std::min(hi, columns.hi);
+            for (int px = lo; px < hi; ++px) {
+                const float fx = static_cast<float>(px) + 0.5f;
+                const float u = std::fabs(fx - cx);
+                if (u >= u_outer || u <= u_hole)
+                    continue;
+                uint8_t* const p = row + static_cast<std::size_t>(px) * 4u;
+                if (u > u_in + 1e-3f && u < u_out - 1e-3f) {
+                    put_full(p, c);
+                } else {
+                    blend_cov(p, c, stroke_coverage(fx, fy, x, y, w, h, radius, thick));
+                }
+            }
+        };
+        const int left_lo = static_cast<int>(std::floor(cx - u_outer - 0.5f));
+        const int left_hi = static_cast<int>(std::ceil(cx - u_hole - 0.5f));
+        const int right_lo = static_cast<int>(std::floor(cx + u_hole - 0.5f));
+        const int right_hi = static_cast<int>(std::ceil(cx + u_outer - 0.5f));
+        paint_band(left_lo, std::min(left_hi, mid));
+        paint_band(std::max(right_lo, mid), right_hi);
+    }
+}
+
+// Horizontal slice [lo, hi] of the stadium around the segment (radius r).
+// It is the union of the perpendicular band over the segment's projection
+// range and the two end-cap discs; the union is convex, so min/max is exact.
+bool capsule_row_span(float x1, float y1, float x2, float y2, float dx, float dy, float len2,
+                      float len, float cy, float r, float& lo, float& hi) noexcept
+{
+    bool any = false;
+    const auto add = [&](float a, float b) {
+        if (a > b) {
+            const float swap = a;
+            a = b;
+            b = swap;
+        }
+        if (!any) {
+            lo = a;
+            hi = b;
+            any = true;
+        } else {
+            lo = std::min(lo, a);
+            hi = std::max(hi, b);
+        }
+    };
+    if (len2 > 0.f) {
+        if (std::fabs(dy) > 1e-6f) {
+            const float base = x1 + dx * (cy - y1) / dy;
+            const float half_x = r * len / std::fabs(dy);
+            float a = base - half_x;
+            float b = base + half_x;
+            if (std::fabs(dx) > 1e-6f) {
+                const float xa = x1 - (cy - y1) * dy / dx;
+                const float xb = x1 + (len2 - (cy - y1) * dy) / dx;
+                a = std::max(a, std::min(xa, xb));
+                b = std::min(b, std::max(xa, xb));
+            } else {
+                const float s = (cy - y1) / dy;
+                if (s < 0.f || s > 1.f) {
+                    a = 1.f;
+                    b = 0.f;
+                }
+            }
+            if (b >= a)
+                add(a, b);
+        } else if (std::fabs(cy - y1) <= r) {
+            add(std::min(x1, x2), std::max(x1, x2));
+        }
+    }
+    const float ca = r * r - (cy - y1) * (cy - y1);
+    if (ca >= 0.f) {
+        const float s = std::sqrt(ca);
+        add(x1 - s, x1 + s);
+    }
+    const float cb = r * r - (cy - y2) * (cy - y2);
+    if (cb >= 0.f) {
+        const float s = std::sqrt(cb);
+        add(x2 - s, x2 + s);
+    }
+    return any;
+}
+
+// Capsule line (case 3). Every row gets its support interval and its
+// full-coverage interval from capsule_row_span(); only the pixels between
+// the two (the anti-aliased edge) call capsule_coverage().
+void paint_line_rows(uint8_t* pixels, uint32_t width, uint32_t height, const Clip& clip, float x1,
+                     float y1, float x2, float y2, float thick, const uint8_t c[4]) noexcept
+{
+    if (c[3] == 0u)
+        return;
+    if (thick < 0.f) {
+        LineUser user{x1, y1, x2, y2, thick};
+        const float minx = std::min(x1, x2) - thick;
+        const float miny = std::min(y1, y2) - thick;
+        const float maxx = std::max(x1, x2) + thick;
+        const float maxy = std::max(y1, y2) + thick;
+        paint_span(pixels, width, height, clip, minx, miny, maxx - minx, maxy - miny, c, line_cov_cb,
+                   &user);
+        return;
+    }
+    // The old bounding box was empty for a zero-thickness axis-aligned line.
+    if (!(std::fabs(x2 - x1) + thick * 2.f > 0.f) || !(std::fabs(y2 - y1) + thick * 2.f > 0.f))
+        return;
+    const float half = thick * 0.5f;
+    const float reach = half + 0.5f;
+    const float dx = x2 - x1;
+    const float dy = y2 - y1;
+    const float len2 = dx * dx + dy * dy;
+    const float len = std::sqrt(len2);
+    const PixelRange columns = clip_columns(clip, width);
+    if (columns.lo >= columns.hi)
+        return;
+    const float top = std::min(y1, y2) - reach;
+    const float bottom = std::max(y1, y2) + reach;
+    const int py_begin = std::max(0, static_cast<int>(std::floor(top - 0.5f)));
+    const int py_end = std::min(static_cast<int>(height), static_cast<int>(std::ceil(bottom + 0.5f)) + 1);
+    const bool can_full = half > 0.5f + 1e-3f;
+    for (int py = py_begin; py < py_end; ++py) {
+        const float fy = static_cast<float>(py) + 0.5f;
+        if (!row_in_clip(clip, fy))
+            continue;
+        float lo_s = 0.f;
+        float hi_s = 0.f;
+        if (!capsule_row_span(x1, y1, x2, y2, dx, dy, len2, len, fy, reach, lo_s, hi_s))
+            continue;
+        float lo_f = 0.f;
+        float hi_f = 0.f;
+        const bool has_full =
+            can_full && capsule_row_span(x1, y1, x2, y2, dx, dy, len2, len, fy, half - 0.5f, lo_f, hi_f);
+        const int lo = std::max(columns.lo, static_cast<int>(std::floor(lo_s - 0.5f)));
+        const int hi = std::min(columns.hi, static_cast<int>(std::ceil(hi_s - 0.5f)));
+        if (lo >= hi)
+            continue;
+        uint8_t* const row = pixels + static_cast<std::size_t>(py) * width * 4u;
+        for (int px = lo; px < hi; ++px) {
+            const float fx = static_cast<float>(px) + 0.5f;
+            uint8_t* const p = row + static_cast<std::size_t>(px) * 4u;
+            if (has_full && fx >= lo_f + 1e-3f && fx <= hi_f - 1e-3f) {
+                put_full(p, c);
+            } else {
+                blend_cov(p, c, capsule_coverage(fx, fy, x1, y1, x2, y2, thick));
+            }
+        }
+    }
+}
+
+// Axis-aligned gradient (case 4). Interior pixels are covered 1:1, so a
+// vertical gradient fills each row with one span in the row colour and a
+// horizontal one skips rect_coverage() and the coverage rounding; only the
+// border pixels keep the exact per-pixel path.
+void paint_gradient_rows(uint8_t* pixels, uint32_t width, uint32_t height, const Clip& clip, float x,
+                         float y, float w, float h, const uint8_t from[4], const uint8_t to[4],
+                         uint8_t dir) noexcept
+{
+    if (!(w > 0.f) || !(h > 0.f))
+        return;
+    const PixelRange columns = clip_columns(clip, width);
+    if (columns.lo >= columns.hi)
+        return;
+    const int px_begin = std::max(0, static_cast<int>(std::floor(x)));
+    const int px_end = std::min(static_cast<int>(width), static_cast<int>(std::ceil(x + w)));
+    const int py_begin = std::max(0, static_cast<int>(std::floor(y)));
+    const int py_end = std::min(static_cast<int>(height), static_cast<int>(std::ceil(y + h)));
+    const int lo_x = std::max(px_begin, columns.lo);
+    const int hi_x = std::min(px_end, columns.hi);
+    if (lo_x >= hi_x)
+        return;
+    // rect_coverage() spans the pixel square [px, px + 1), so a pixel is
+    // covered 1:1 when px >= x and px + 1 <= x + w.
+    const int ix0 = std::max(columns.lo, static_cast<int>(std::ceil(x)));
+    const int ix1 = std::min(columns.hi, static_cast<int>(std::floor(x + w - 1.f)) + 1);
+    const int iy0 = std::max(py_begin, static_cast<int>(std::ceil(y)));
+    const int iy1 = std::min(py_end, static_cast<int>(std::floor(y + h - 1.f)) + 1);
+    const bool vertical = dir != 0u;
+    const auto lerp = [&](float t, uint8_t out[4]) {
+        for (int i = 0; i < 4; ++i)
+            out[i] = static_cast<uint8_t>(std::lround(static_cast<float>(from[i]) * (1.f - t) +
+                                                      static_cast<float>(to[i]) * t));
+    };
+    for (int py = py_begin; py < py_end; ++py) {
+        const float fy = static_cast<float>(py) + 0.5f;
+        if (!row_in_clip(clip, fy))
+            continue;
+        uint8_t* const row = pixels + static_cast<std::size_t>(py) * width * 4u;
+        const bool interior_row = py >= iy0 && py < iy1 && ix0 < ix1;
+        if (vertical && interior_row) {
+            uint8_t col[4];
+            lerp(std::clamp((fy - y) / h, 0.f, 1.f), col);
+            fill_span_full(row, ix0, ix1, col);
+        }
+        for (int px = lo_x; px < hi_x; ++px) {
+            if (vertical && interior_row && px >= ix0 && px < ix1)
+                continue;
+            const float fx = static_cast<float>(px) + 0.5f;
+            const bool interior = interior_row && px >= ix0 && px < ix1;
+            const float cov = interior ? 1.f : rect_coverage(fx, fy, x, y, w, h);
+            if (!(cov > 0.f))
+                continue;
+            uint8_t col[4];
+            lerp(vertical ? std::clamp((fy - y) / h, 0.f, 1.f) : std::clamp((fx - x) / w, 0.f, 1.f),
+                 col);
+            uint8_t* const p = row + static_cast<std::size_t>(px) * 4u;
+            if (interior)
+                put_full(p, col);
+            else
+                blend_cov(p, col, cov);
+        }
+    }
 }
 
 uint8_t sample_glyph(const SoftGlyph& glyph, float sx, float sy) noexcept
@@ -697,10 +1134,8 @@ vise_status_t execute(const SoftRasterRequest& request, uint8_t* pixels) noexcep
             if (radius < 0.5f) {
                 paint_rect_fast(pixels, request.width, request.height, draw.clip(), x, y, w, h, c);
             } else {
-                FillUser user{x, y, w, h, radius};
-                const float pad = std::max(radius, 1.f);
-                paint_span(pixels, request.width, request.height, draw.clip(), x - pad, y - pad,
-                           w + pad * 2.f, h + pad * 2.f, c, fill_cov_cb, &user);
+                paint_round_fill(pixels, request.width, request.height, draw.clip(), x, y, w, h,
+                                 radius, c);
             }
             break;
         }
@@ -708,54 +1143,24 @@ vise_status_t execute(const SoftRasterRequest& request, uint8_t* pixels) noexcep
             float x, y, w, h, radius, thick;
             uint8_t c[4];
             in.f32(x); in.f32(y); in.f32(w); in.f32(h); in.f32(radius); in.f32(thick); in.rgba(c);
-            StrokeUser user{x, y, w, h, radius, thick};
-            const float pad = std::max(radius, 1.f) + thick;
-            paint_span(pixels, request.width, request.height, draw.clip(), x - pad, y - pad, w + pad * 2.f,
-                       h + pad * 2.f, c, stroke_cov_cb, &user);
+            paint_stroke_rows(pixels, request.width, request.height, draw.clip(), x, y, w, h, radius,
+                              thick, c);
             break;
         }
         case 3: {
             float x1, y1, x2, y2, thick;
             uint8_t c[4];
             in.f32(x1); in.f32(y1); in.f32(x2); in.f32(y2); in.f32(thick); in.rgba(c);
-            LineUser user{x1, y1, x2, y2, thick};
-            const float minx = std::min(x1, x2) - thick;
-            const float miny = std::min(y1, y2) - thick;
-            const float maxx = std::max(x1, x2) + thick;
-            const float maxy = std::max(y1, y2) + thick;
-            paint_span(pixels, request.width, request.height, draw.clip(), minx, miny, maxx - minx, maxy - miny,
-                       c, line_cov_cb, &user);
+            paint_line_rows(pixels, request.width, request.height, draw.clip(), x1, y1, x2, y2,
+                            thick, c);
             break;
         }
         case 4: {
             float x, y, w, h;
             uint8_t from[4], to[4], dir = 0u;
             in.f32(x); in.f32(y); in.f32(w); in.f32(h); in.rgba(from); in.rgba(to); in.u8(dir);
-            const int x0 = std::max(0, static_cast<int>(std::floor(x)));
-            const int y0 = std::max(0, static_cast<int>(std::floor(y)));
-            const int x1 = std::min(static_cast<int>(request.width), static_cast<int>(std::ceil(x + w)));
-            const int y1 = std::min(static_cast<int>(request.height), static_cast<int>(std::ceil(y + h)));
-            for (int py = y0; py < y1; ++py) {
-                for (int px = x0; px < x1; ++px) {
-                    const float cx = static_cast<float>(px) + 0.5f;
-                    const float cy = static_cast<float>(py) + 0.5f;
-                    if (!clip_allows(draw.clip(), cx, cy))
-                        continue;
-                    const float cov = rect_coverage(cx, cy, x, y, w, h);
-                    if (!(cov > 0.f))
-                        continue;
-                    const float t = dir == 0u ? (w > 0.f ? std::clamp((cx - x) / w, 0.f, 1.f) : 0.f)
-                                              : (h > 0.f ? std::clamp((cy - y) / h, 0.f, 1.f) : 0.f);
-                    uint8_t c[4];
-                    for (int i = 0; i < 4; ++i)
-                        c[i] = static_cast<uint8_t>(std::lround(static_cast<float>(from[i]) * (1.f - t) +
-                                                               static_cast<float>(to[i]) * t));
-                    blend_cov(pixels + (static_cast<std::size_t>(py) * request.width +
-                                        static_cast<std::size_t>(px)) *
-                                           4u,
-                              c, cov);
-                }
-            }
+            paint_gradient_rows(pixels, request.width, request.height, draw.clip(), x, y, w, h,
+                                from, to, dir);
             break;
         }
         case 5: {
@@ -827,9 +1232,19 @@ vise_status_t soft_raster_render(const SoftRasterRequest& request, uint8_t* pixe
     uint64_t hash = 0u;
     if (!walk(request, &hash, nullptr))
         return VISE_ERR_INVALID_ARG;
-    std::memset(pixels, 0, bytes);
-    for (std::size_t i = 3u; i < bytes; i += 4u)
-        pixels[i] = 255u;
+    // Opaque black in one pass (R=G=B=0, A=255). `bytes` is width*height*4.
+    const uint8_t black[4] = {0u, 0u, 0u, 255u};
+    uint32_t word = 0u;
+    std::memcpy(&word, black, sizeof(word));
+    if ((reinterpret_cast<uintptr_t>(pixels) & 3u) == 0u) {
+        uint32_t* words = reinterpret_cast<uint32_t*>(pixels);
+        const std::size_t count = bytes / 4u;
+        for (std::size_t i = 0u; i < count; ++i)
+            words[i] = word;
+    } else {
+        for (std::size_t i = 0u; i < bytes; i += 4u)
+            std::memcpy(pixels + i, black, 4u);
+    }
     const vise_status_t status = execute(request, pixels);
     if (status != VISE_OK)
         return status;

@@ -3267,6 +3267,8 @@ struct PictureInsert {
     const GameUiRuntime::PictureEntry* replacing = nullptr;
     bool store_ok = false;
     bool created = false;
+    bool in_place = false; // the existing texture was re-uploaded, not replaced
+    bool old_consumed = false; // the game freed the replaced texture during a failed in-place upload
     bool collision = false;
     bool registered = false;
     // What the game refused, for the log ("the game <refused> for ...").
@@ -3388,9 +3390,31 @@ void picture_insert_thunk(void* user)
     source.size = static_cast<uint64_t>(insert.pixels.size());
 
     std::array<uint8_t, 0x30> extra{};
+    const auto create_texture = [&](void* existing) -> void* {
+        return game.create_texture(0u, &desc, 0u, 2u, &source, 8u, 0u, extra.data(), 0u, existing);
+    };
     const auto create_started = std::chrono::steady_clock::now();
-    insert.texture = game.create_texture(0u, &desc, 0u, 2u, &source, 8u, 0u, extra.data(),
-                                         0u, nullptr);
+    bool in_place = false;
+    // Only a same-size replacement is re-uploaded in place; a size change
+    // still needs a fresh texture (and retires the old one).
+    if (texture_slot && insert.replacing->width == insert.width &&
+        insert.replacing->height == insert.height) {
+        // Replacing a picture: the game's create_texture takes the existing
+        // texture as its last argument (0x14034BEB0). When it is not null the
+        // game skips allocation and re-uploads the pixels into that same
+        // texture: the dictionary's hold is kept and the pointer does not
+        // change. This is the in-place path; it saves the per-frame texture
+        // creation (~2 ms) and leaves the retirement queue empty. If the
+        // re-upload fails the game frees the old texture before returning
+        // null (0x14034c0c0), so it is neither retired nor released again;
+        // a fresh texture takes its place below.
+        insert.texture = create_texture(insert.replacing->texture);
+        in_place = insert.texture == insert.replacing->texture;
+        insert.old_consumed = !in_place; // null (or unexpected): do not touch the old texture again
+    }
+    if (!in_place && !insert.texture) {
+        insert.texture = create_texture(nullptr);
+    }
     insert.create_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - create_started).count());
     if (!insert.texture) {
@@ -3399,6 +3423,7 @@ void picture_insert_thunk(void* user)
         return;
     }
     insert.created = true;
+    insert.in_place = in_place;
 
     // GameDevice rotates four dictionaries. A newly allocated texture
     // can reuse an earlier frame's guest address. Tell Tequila after
@@ -3422,7 +3447,7 @@ void picture_insert_thunk(void* user)
                 insert.frame_status = insert.handset_frame(memory);
             }
         }
-        if (insert.frame_status < 0 && texture_slot) {
+        if (insert.frame_status < 0 && texture_slot && !in_place) {
             // Screen::put can repeat the last complete frame this tick.
             // Keep the dictionary and its old texture reference intact.
             game.release_texture(insert.texture);
@@ -3433,12 +3458,15 @@ void picture_insert_thunk(void* user)
     }
 
     if (texture_slot) {
-        *texture_slot = insert.texture;
+        if (!in_place) {
+            *texture_slot = insert.texture;
+            if (!insert.old_consumed)
+                insert.retired->push_back({insert.replacing->texture, nullptr,
+                                           GameUiRuntime::picture_retirement_frames});
+        }
         insert.dictionary = insert.replacing->dictionary;
         insert.slot = insert.replacing->slot;
         insert.registered = true;
-        insert.retired->push_back({insert.replacing->texture, nullptr,
-                                   GameUiRuntime::picture_retirement_frames});
         return;
     }
 
@@ -3645,7 +3673,9 @@ vise_status_t insert_txd_pixels(
             report(runtime, status > 0 ? "game ui phone: GameDevice texture refresh confirmed"
                             : status < 0 ? "game ui phone: GameDevice texture upload delayed"
                                          : "game ui phone: GameDevice texture refresh unavailable");
-        if (status < 0 && !out_insert.created)
+        // An in-place upload already changed the texture, so a delayed
+        // handset refresh is reported as "retry later" without rolling back.
+        if (status < 0 && (!out_insert.created || out_insert.in_place))
             return VISE_ERR_UNAVAILABLE;
     }
     if (!out_insert.created || !out_insert.registered) {
