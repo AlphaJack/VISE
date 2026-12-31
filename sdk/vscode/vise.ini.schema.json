@@ -140,6 +140,15 @@
           "default": true,
           "description": "Lists plugin pause entries in the VISE Plugins submenu. Set false to give the first two their own row in the Pause Menu."
         },
+        "menu_window": {
+          "type": "string",
+          "enum": ["hidden", "off", "none"],
+          "description": "VISE Menu: hidden keeps the D3D11 menu window hidden until the menu is opened. off and none mean the same. Leave the key out for the default window."
+        },
+        "lock_game_input": {
+          "type": "boolean",
+          "description": "VISE Menu: overrides the saved Lock Game Input setting, which stops gameplay input while the menu is open. Changing the setting in the menu updates this key."
+        },
         "text_label_max_overrides": {
           "type": "integer",
           "minimum": 1,

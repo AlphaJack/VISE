@@ -18,7 +18,9 @@
 #include "../src/vehicle_catalog.hpp"
 #include "../src/vehicle_favorites.hpp"
 #include "../src/world_poi_catalog.hpp"
+#include "staged_core.hpp"
 
+#include <vise/update_reminder.hpp>
 #include <vise_story.hpp>
 
 #include <imgui.h>
@@ -5418,6 +5420,18 @@ void test_interactive_catalog_search_filter() {
     // Selecting the [Search...] trigger row activates filter mode.
     CHECK(ui.selected_row() != nullptr && ui.selected_row()->kind == vise_menu::RowKind::SearchTrigger);
     ui.nav_select();
+    CHECK(ui.is_filter_active());
+
+    // Mixed-layout input and backspace must work on whole Unicode characters.
+    ui.filter_push_utf8("Ёж");
+    ui.filter_push_utf8("F");
+    CHECK(ui.filter_text() == "ЁжF");
+    ui.filter_backspace();
+    CHECK(ui.filter_text() == "Ёж");
+    ui.filter_backspace();
+    CHECK(ui.filter_text() == "Ё");
+    ui.filter_backspace();
+    CHECK(ui.filter_text().empty());
     CHECK(ui.is_filter_active());
 
     // Case-insensitive typing filters by label and right_text/description.
@@ -18825,6 +18839,38 @@ void test_dynamic_ext_binds_and_control_pipe_e2e() {
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+void test_trainer_uses_the_ini_vise_core_loaded() {
+    const vise_menu_tests::StagedCore core;
+    CHECK(core.loaded());
+    if (!core.loaded()) {
+        return;
+    }
+    CHECK(vise_menu_tests::write_text(core.ini(), "[vise]\nupdate_reminder = false\nlock_game_input = false\n"));
+    const auto settings = core.root() / L"vise-menu-settings.json";
+    {
+        vise_menu::Trainer trainer{};
+        trainer.set_settings_file_path(settings);
+        CHECK(!trainer.load_settings().lock_game_input); // The profile default is on.
+        CHECK(!trainer.update_reminder_enabled());
+        trainer.set_update_reminder_enabled(true);
+        trainer.reset_settings_to_defaults(); // Turns the input lock back on.
+    }
+    std::string saved = vise_menu_tests::read_text(core.ini());
+    std::erase(saved, ' ');
+    CHECK(saved.find("update_reminder=true") != std::string::npos);
+    CHECK(saved.find("lock_game_input=true") != std::string::npos);
+
+    // No vise.ini yet: it is created where vise_core reads it.
+    std::error_code ec;
+    CHECK(std::filesystem::remove(core.ini(), ec));
+    {
+        vise_menu::Trainer trainer{};
+        trainer.set_settings_file_path(settings);
+        trainer.set_update_reminder_enabled(false);
+    }
+    CHECK(!vise::core::read_update_reminder_enabled(vise_menu_tests::read_text(core.ini())));
+}
+
 int main() {
     // No PE at this address. The runtime must use Core's patched image directly.
     constexpr uintptr_t host_base = 0x170000000ull;
@@ -18902,6 +18948,7 @@ int main() {
     test_npc_spawner_lifecycle_and_safety();
     test_vehicle_standout_and_live_presets_454();
     test_dynamic_ext_binds_and_control_pipe_e2e();
+    test_trainer_uses_the_ini_vise_core_loaded();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

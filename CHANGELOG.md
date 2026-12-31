@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Merged shared tables reach the game (`plugins/vise-vfs/`):** the merged `register` and `vehicles` tables were served as `0x<entry>.zmt`, and the game's `.zmt` streaming module has no slot for them by number (`[stream:sync_error] ... no stock asset of this type has this number`), so the merged rows never loaded. They are now served under their names (`lights_and_vehicleinfo.zmt`, `vehiclecontent.zmt`), which replace the stock entries when `vehicle_metadata.rpf` mounts. The merged `handling` table, which the game opens by path, is served through Layer 1 as `platform:/data/vehiclehandling.zmt` from `mods/.vise_cache/table-paths/`.
+
 ## [1.2.2] - 2026-12-30
 
 [Full release notes](docs/releases/v1.2.2.md)

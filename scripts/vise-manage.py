@@ -90,6 +90,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
 VALID_GAME_TICKS = frozenset({"frame", "fixed"})
 VALID_FRAME_GEN_MODES = frozenset({"auto", "automatic", "safe", "off"})
+VALID_MENU_WINDOW_VALUES = frozenset({"hidden", "off", "none"})
 LUAU_MAX_SCRIPT_BYTES = 256 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
@@ -145,6 +146,8 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "game_ui_phone",
     "game_ui_text",
     "pause_plugins_submenu",
+    "menu_window",
+    "lock_game_input",
     *TEXT_LABEL_LIMIT_BOUNDS,
     "profiles_dir",
     "plugins_dir",
@@ -619,6 +622,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
 
     seen_keys: Dict[str, Tuple[int, str]] = {}
     active_section = "vise"  # Keys before any header belong to [vise], as in core_config.cpp.
+    header_seen = False
     lines = text.split("\n")
     for line_no, raw_line in enumerate(lines, start=1):
         line = _strip_inline_comment(raw_line)
@@ -638,8 +642,10 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             if line == "[tracer]":
                 # core_dll.cpp reads this section itself (exact spelling only).
                 active_section = "tracer"
+                header_seen = True
             elif _ascii_lower(section) in ("vise", "luau", "dev_bridge"):
                 active_section = _ascii_lower(section)
+                header_seen = True
             else:
                 _add_error(
                     "unknown_section",
@@ -699,6 +705,15 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
         # Same alias as core_config.cpp. Last assignment wins on enable_overlay.
         if key == "overlay_enabled":
             key = "enable_overlay"
+        if key == "lock_game_input" and active_section == "vise" and not header_seen:
+            # VISE Menu reads this key through the Win32 profile API, which has no implicit section.
+            _add_error(
+                "missing_section",
+                line_no,
+                "lock_game_input has no effect without a [vise] header above it",
+                "Add a '[vise]' line above lock_game_input in vise.ini.",
+                key=key,
+            )
         if active_section == "luau" and (
             key not in LUAU_SECTION_KEYS or (key == "mods_key" and not _is_mods_toggle(value))
         ):
@@ -816,6 +831,18 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config["frame_gen_compat"] = "auto" if lower == "automatic" else lower
+        elif key == "menu_window":
+            lower = value.lower()
+            if lower not in VALID_MENU_WINDOW_VALUES:
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid menu_window '{value}' (must be hidden, off, or none)",
+                    "Set menu_window in vise.ini to hidden, or remove the line to keep the default window.",
+                    key=key,
+                )
+            else:
+                result.config["menu_window"] = lower
         elif key in (
             "enable_luau_watch",
             "enable_plugin_watch",
@@ -829,6 +856,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             "game_ui_phone",
             "game_ui_text",
             "pause_plugins_submenu",
+            "lock_game_input",
         ):
             lower = value.lower()
             if lower in ("true", "1"):
