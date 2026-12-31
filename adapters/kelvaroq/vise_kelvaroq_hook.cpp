@@ -15,9 +15,13 @@
 
 #include <windows.h>
 
+#include <vise/core_config.hpp>
+#include <vise/core_language.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <string>
 
@@ -112,6 +116,17 @@ std::int32_t start_core(const KelvaroqTitleInfo& info, const char* host_entry)
 
     const std::string entry = (host_entry && host_entry[0] != '\0') ? host_entry : "unknown";
 
+    const auto ini_result = vise::core::load_core_config_file(std::filesystem::path(root_dir) / L"vise.ini");
+    if (ini_result.file_found) {
+        if (!ini_result.ok && !ini_result.error.empty()) {
+            append_log(root_dir, "config warning (vise.ini): " + ini_result.error);
+        } else {
+            const auto lang = vise::core::normalize_core_language(ini_result.config.language);
+            append_log(root_dir, "config ready: plugins_dir=" + ini_result.config.plugins_dir +
+                                     " language=" + std::string(lang.empty() ? "auto" : lang));
+        }
+    }
+
     std::wstring core_path = root_dir;
     if (core_path.back() != L'\\' && core_path.back() != L'/')
         core_path.push_back(L'\\');
@@ -193,7 +208,9 @@ coroq_on_title_mapped(const CoroqTitleInfo* info) noexcept
 // never wait for its shutdown while holding the Windows loader lock.
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID)
 {
-    if (reason == DLL_PROCESS_ATTACH)
+    if (reason == DLL_PROCESS_ATTACH) {
         g_self_module = hinst;
+        DisableThreadLibraryCalls(hinst);
+    }
     return TRUE;
 }

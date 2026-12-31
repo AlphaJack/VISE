@@ -107,7 +107,6 @@
 #endif
 #include <windows.h>
 #include <malloc.h>
-#include <winhttp.h>
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 #  include <imgui.h>
 #endif
@@ -8208,14 +8207,14 @@ struct TraceSession {
     }
 };
 
-// One GitHub releases/latest GET for the bottom-right watermark.
-// The worker owns the session and joins it on the way out. A cancel that
-// ignores WinHttpCloseHandle is detached and the session is leaked so
-// shutdown cannot wait on the network.
+// Reads an optional local release hint file (written by VISE Manager or a user)
+// so vise_core.dll stays strictly offline with zero outbound networking imports.
 class UpdateCheckSession {
 public:
-    UpdateCheckSession(bool reminder_enabled, bool overlay_enabled)
+    UpdateCheckSession(bool reminder_enabled, bool overlay_enabled,
+                       std::filesystem::path root_path = {})
         : overlay_enabled_(overlay_enabled)
+        , root_path_(std::move(root_path))
     {
         vise::core::update_reminder_state().set_enabled(reminder_enabled);
     }
@@ -8231,260 +8230,48 @@ public:
                 return;
             if (!vise::core::update_reminder_state().enabled())
                 return;
-            thread_ = std::thread([this] { run(); });
             started_ = true;
+            if (root_path_.empty())
+                return;
+            std::ifstream hint(root_path_ / L"vise-latest-version.txt", std::ios::binary);
+            if (!hint.is_open())
+                return;
+            std::string line;
+            if (!std::getline(hint, line))
+                return;
+            if (line.size() > 64u)
+                line.resize(64u);
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' '))
+                line.pop_back();
+            if (line.empty())
+                return;
+            vise::core::update_reminder_state().apply_fetched_release(
+                vise::core::kEmbeddedReleaseVersion, line);
+            if (vise::core::update_reminder_state().outdated()) {
+                const std::string latest = vise::core::update_reminder_state().latest_version();
+                if (!latest.empty())
+                    log_runtime_message(VISE_LOG_INFO, "update reminder: newer release " + latest);
+            }
         } catch (...) {
         }
     }
 
     void request_stop()
     {
-        try {
-            std::lock_guard<std::mutex> lock(life_mu_);
-            cancel_request_locked();
-        } catch (...) {
-            stop_.store(true, std::memory_order_release);
-        }
+        stop_.store(true, std::memory_order_release);
     }
 
-    // true when the thread is finished and *this may be deleted.
-    bool stop_and_join(unsigned timeout_ms) noexcept
+    bool stop_and_join(unsigned) noexcept
     {
         request_stop();
-        std::thread worker;
-        try {
-            std::lock_guard<std::mutex> lock(life_mu_);
-            if (!thread_.joinable())
-                return true;
-            worker = std::move(thread_);
-        } catch (...) {
-            return false;
-        }
-
-        if (WaitForSingleObject(worker.native_handle(), timeout_ms) == WAIT_OBJECT_0) {
-            worker.join();
-            return true;
-        }
-        void* request = request_.exchange(nullptr, std::memory_order_acq_rel);
-        if (request != nullptr)
-            WinHttpCloseHandle(static_cast<HINTERNET>(request));
-        if (WaitForSingleObject(worker.native_handle(), 500) == WAIT_OBJECT_0) {
-            worker.join();
-            return true;
-        }
-        worker.detach();
-        return false;
-    }
-
-    void release_request(void* request) noexcept
-    {
-        if (request == nullptr)
-            return;
-        void* current = request;
-        if (request_.compare_exchange_strong(current, nullptr, std::memory_order_acq_rel))
-            WinHttpCloseHandle(static_cast<HINTERNET>(request));
-    }
-
-private:
-    void cancel_request_locked()
-    {
-        stop_.store(true, std::memory_order_release);
-        void* request = request_.exchange(nullptr, std::memory_order_acq_rel);
-        if (request != nullptr)
-            WinHttpCloseHandle(static_cast<HINTERNET>(request));
-    }
-
-    // Takes ownership. nullptr means the handle was closed (stop won the race).
-    void* adopt_request(void* request) noexcept
-    {
-        if (request == nullptr)
-            return nullptr;
-        if (stop_.load(std::memory_order_acquire)) {
-            WinHttpCloseHandle(static_cast<HINTERNET>(request));
-            return nullptr;
-        }
-        void* expected = nullptr;
-        if (!request_.compare_exchange_strong(expected, request, std::memory_order_acq_rel)) {
-            WinHttpCloseHandle(static_cast<HINTERNET>(request));
-            return nullptr;
-        }
-        if (stop_.load(std::memory_order_acquire)) {
-            void* current = request;
-            if (request_.compare_exchange_strong(current, nullptr, std::memory_order_acq_rel))
-                WinHttpCloseHandle(static_cast<HINTERNET>(request));
-            return nullptr;
-        }
-        return request;
-    }
-
-    void run() noexcept
-    {
-        bool applied = false;
-        bool attempted = false;
-        try {
-            applied = fetch_latest(attempted);
-        } catch (...) {
-            attempted = true;
-            applied = false;
-        }
-        if (applied || stop_.load(std::memory_order_acquire) || !attempted)
-            return;
-        try {
-            vise::core::update_reminder_state().note_check_failed();
-        } catch (...) {
-        }
-    }
-
-    bool fetch_latest(bool& attempted)
-    {
-        attempted = false;
-        if (stop_.load(std::memory_order_acquire) || !overlay_enabled_)
-            return false;
-        if (!vise::core::update_reminder_state().enabled())
-            return false;
-
-        std::wstring agent = L"VISE/";
-        const std::string_view version = vise::core::kEmbeddedReleaseVersion.substr(0, 64);
-        agent.reserve(agent.size() + version.size());
-        for (const char c : version)
-            agent.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
-
-        struct Handles {
-            UpdateCheckSession* owner = nullptr;
-            HINTERNET session = nullptr;
-            HINTERNET connection = nullptr;
-            HINTERNET request = nullptr;
-            bool adopted = false;
-
-            ~Handles()
-            {
-                if (request != nullptr) {
-                    if (adopted && owner != nullptr)
-                        owner->release_request(request);
-                    else
-                        WinHttpCloseHandle(request);
-                    request = nullptr;
-                }
-                if (connection != nullptr) {
-                    WinHttpCloseHandle(connection);
-                    connection = nullptr;
-                }
-                if (session != nullptr) {
-                    WinHttpCloseHandle(session);
-                    session = nullptr;
-                }
-            }
-        } http;
-        http.owner = this;
-
-        http.session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (http.session == nullptr)
-            return fail_attempt(attempted);
-        // Resolve, connect, send, receive. Four seconds each.
-        (void)WinHttpSetTimeouts(http.session, 4000, 4000, 4000, 4000);
-        if (stop_.load(std::memory_order_acquire) ||
-            !vise::core::update_reminder_state().enabled())
-            return false;
-
-        http.connection = WinHttpConnect(http.session, L"api.github.com",
-                                         static_cast<INTERNET_PORT>(443), 0);
-        if (http.connection == nullptr)
-            return fail_attempt(attempted);
-        if (stop_.load(std::memory_order_acquire) ||
-            !vise::core::update_reminder_state().enabled())
-            return false;
-
-        http.request = WinHttpOpenRequest(
-            http.connection, L"GET", L"/repos/letilav0/VISE/releases/latest",
-            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (http.request == nullptr)
-            return fail_attempt(attempted);
-
-        void* adopted = adopt_request(http.request);
-        if (adopted == nullptr) {
-            http.request = nullptr;
-            return false;
-        }
-        http.adopted = true;
-        if (stop_.load(std::memory_order_acquire) ||
-            !vise::core::update_reminder_state().enabled())
-            return false;
-
-        const wchar_t* accept = L"Accept: application/vnd.github+json\r\n";
-        (void)WinHttpAddRequestHeaders(
-            http.request, accept,
-            static_cast<DWORD>(std::char_traits<wchar_t>::length(accept)),
-            WINHTTP_ADDREQ_FLAG_ADD);
-        if (!WinHttpSendRequest(http.request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
-            return fail_attempt(attempted);
-        attempted = true;
-        if (stop_.load(std::memory_order_acquire))
-            return false;
-        if (!WinHttpReceiveResponse(http.request, nullptr))
-            return false;
-
-        DWORD status = 0;
-        DWORD status_size = sizeof(status);
-        if (!WinHttpQueryHeaders(http.request,
-                                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                                 WINHTTP_NO_HEADER_INDEX) ||
-            status != 200u)
-            return false;
-
-        std::string body;
-        body.reserve(8192u);
-        constexpr std::size_t kBodyCap = 64u * 1024u;
-        while (body.size() < kBodyCap && !stop_.load(std::memory_order_acquire)) {
-            DWORD available = 0;
-            if (!WinHttpQueryDataAvailable(http.request, &available))
-                break;
-            if (available == 0u)
-                break;
-            const std::size_t room = kBodyCap - body.size();
-            const DWORD take = static_cast<DWORD>(
-                std::min<std::size_t>(room, std::min<std::size_t>(available, 8192u)));
-            const std::size_t at = body.size();
-            body.resize(at + static_cast<std::size_t>(take));
-            DWORD read = 0;
-            if (!WinHttpReadData(http.request, body.data() + at, take, &read)) {
-                body.resize(at);
-                break;
-            }
-            body.resize(at + static_cast<std::size_t>(read));
-            if (read == 0u)
-                break;
-        }
-        if (stop_.load(std::memory_order_acquire) || body.empty())
-            return false;
-
-        std::string tag;
-        if (!vise::core::extract_release_tag_name(body, tag))
-            return false;
-        vise::core::update_reminder_state().apply_fetched_release(
-            vise::core::kEmbeddedReleaseVersion, tag);
-        if (!stop_.load(std::memory_order_acquire) &&
-            vise::core::update_reminder_state().outdated()) {
-            const std::string latest = vise::core::update_reminder_state().latest_version();
-            if (!latest.empty())
-                log_runtime_message(VISE_LOG_INFO, "update reminder: newer release " + latest);
-        }
         return true;
     }
 
-    static bool fail_attempt(bool& attempted) noexcept
-    {
-        attempted = true;
-        return false;
-    }
-
+private:
     bool overlay_enabled_ = false;
+    std::filesystem::path root_path_{};
     std::atomic<bool> stop_{false};
-    std::atomic<void*> request_{nullptr};
     std::mutex life_mu_{};
-    std::thread thread_{};
     bool started_ = false;
 };
 
@@ -9056,7 +8843,8 @@ private:
 #else
                 const bool update_overlay_allowed = false;
 #endif
-                auto* session = new UpdateCheckSession(config.update_reminder, update_overlay_allowed);
+                auto* session = new UpdateCheckSession(
+                    config.update_reminder, update_overlay_allowed, root_path);
                 update_check.session = session;
                 g_update_check.store(session, std::memory_order_release);
                 session->start_if_enabled();

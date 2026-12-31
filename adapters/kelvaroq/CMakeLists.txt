@@ -12,12 +12,21 @@ endif()
 
 add_library(vise_adapter_kelvaroq SHARED
     vise_kelvaroq_hook.cpp
+    ../../core/src/core_config.cpp
+    ../../core/src/core_language.cpp
 )
 
 set_target_properties(vise_adapter_kelvaroq PROPERTIES
     OUTPUT_NAME "vise_kelvaroq_hook"
     PREFIX ""
     SUFFIX ".dll"
+)
+
+target_include_directories(vise_adapter_kelvaroq PRIVATE
+    "${PROJECT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(vise_adapter_kelvaroq PRIVATE
+    vise::sdk
 )
 
 target_compile_features(vise_adapter_kelvaroq PRIVATE cxx_std_20)
@@ -29,6 +38,9 @@ target_compile_definitions(vise_adapter_kelvaroq PRIVATE
 )
 
 if(MSVC)
+    set_target_properties(vise_adapter_kelvaroq PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+    )
     target_compile_options(vise_adapter_kelvaroq PRIVATE /W4 /permissive- /utf-8 /guard:cf)
     target_link_options(vise_adapter_kelvaroq PRIVATE /GUARD:CF /CETCOMPAT)
 else()

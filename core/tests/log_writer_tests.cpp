@@ -212,6 +212,7 @@ int fallback_fails_cleanly_when_all_unopenable()
     return 0;
 }
 
+#if defined(_WIN32)
 int crash_flush_writes_queued_lines_and_the_crash_line()
 {
     const auto path = temp_log("crash_flush.log");
@@ -233,6 +234,7 @@ int crash_flush_writes_queued_lines_and_the_crash_line()
     w.close();
     return 0;
 }
+#endif
 
 int crash_flush_without_open_file_is_harmless()
 {
@@ -289,7 +291,9 @@ int main()
     failures += refuses_an_unopenable_path();
     failures += fallback_opens_first_writable_candidate();
     failures += fallback_fails_cleanly_when_all_unopenable();
+#if defined(_WIN32)
     failures += crash_flush_writes_queued_lines_and_the_crash_line();
+#endif
     failures += crash_flush_without_open_file_is_harmless();
 #if defined(_WIN32)
     failures += crash_handler_flushes_before_the_exception_continues();

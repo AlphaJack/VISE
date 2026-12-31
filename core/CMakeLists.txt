@@ -158,7 +158,10 @@ if(WIN32)
             "${vise_imgui_SOURCE_DIR}"
             "${vise_imgui_SOURCE_DIR}/backends"
         )
-        target_compile_definitions(vise_imgui PRIVATE IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
+        target_compile_definitions(vise_imgui PRIVATE
+            IMGUI_IMPL_WIN32_DISABLE_GAMEPAD
+            IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS
+        )
         target_link_libraries(vise_imgui PUBLIC d3d12 dxgi user32 d3dcompiler dwmapi)
         target_compile_features(vise_imgui PUBLIC cxx_std_11)
         set_target_properties(vise_imgui PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
@@ -196,7 +199,6 @@ if(WIN32 AND (VISE_BUILD_ADAPTERS OR (VISE_BUILD_HOSTS AND VISE_BUILD_PLUGINS)))
         vise::offline_core
         vise::compat_vicehook_headers
         vise::luau_host_api
-        winhttp
     )
     if(MSVC)
         # /MAP: every build leaves vise_core.map next to the DLL, so a crash

@@ -30,6 +30,9 @@ if(WIN32)
     target_compile_features(vise_mnk_asi PRIVATE cxx_std_20)
 
     if(MSVC)
+        set_target_properties(vise_mnk_asi PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+        )
         target_compile_options(vise_mnk_asi PRIVATE /W4 /permissive- /utf-8 /guard:cf)
         target_link_options(vise_mnk_asi PRIVATE /GUARD:CF /CETCOMPAT)
     else()
