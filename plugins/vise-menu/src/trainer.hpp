@@ -583,10 +583,23 @@ public:
     bool clear_row_key_binding(const std::string& row_id);
     void cycle_row_key_binding_condition(const std::string& row_id);
     void clear_all_row_key_bindings();
-    // Startup toggles: rows switched ON once per launch by the overlay thread.
+    // Start states: what happens to a toggle row at every start.
+    [[nodiscard]] StartState start_state(std::string_view row_id) const;
+    void cycle_start_state(const StartupToggle& row);
+    // Asks through the confirm sink first when needs_start_confirmation() is true.
+    void set_start_state(const StartupToggle& row, StartState state, bool confirmed = false);
+    using ConfirmSink = std::function<void(std::string title, std::string text, std::string accept_label,
+                                           std::function<void()> on_confirm)>; // See MenuUi::ask_confirm().
+    void set_confirm_sink(ConfirmSink sink);
+    void reset_start_states();
+    // Rows the overlay thread applies once per launch. load_settings() restores the others.
     [[nodiscard]] std::vector<StartupToggle> startup_toggles() const;
-    [[nodiscard]] bool is_startup_pinned(std::string_view row_id) const;
-    void toggle_startup_pin(const StartupToggle& row);
+    // SAVE rows whose live value the overlay thread reads and stores.
+    [[nodiscard]] std::vector<std::string> saved_toggle_rows() const;
+    // False when the row does not exist right now; the stored value is then kept.
+    bool read_saved_toggle(const std::string& row_id);
+    // The current entry of a row; empty when it is in its default state.
+    [[nodiscard]] std::optional<StartupToggle> startup_toggle(std::string_view row_id) const;
     [[nodiscard]] bool is_game_foreground() const noexcept;
     // Thread-safe query for menu_ext ABI 1.3 (`get_row_toggle_state`).
     [[nodiscard]] vise_status_t get_row_toggle_state(std::string_view row_id, bool& out_enabled);
@@ -757,9 +770,7 @@ public:
     void reset_perf_peaks() noexcept { perf_profiler_.reset_peaks(); }
     [[nodiscard]] WardrobeGroomingState wardrobe_state_snapshot() const;
 
-    // Core gameplay toggle persistence & Fun Guns helpers.
-    void set_save_toggles_enabled(bool enabled);
-    [[nodiscard]] bool save_toggles_enabled() const;
+    // Fun Guns helpers.
     void set_vehicle_cannon_model_index(int idx);
     [[nodiscard]] int vehicle_cannon_model_index() const;
     void set_vehicle_cannon_launch_speed(float speed_mps);
@@ -1647,6 +1658,7 @@ private:
     MenuPage build_loadouts_page();
     MenuPage build_loadouts_delete_page();
     MenuPage build_settings_page();
+    MenuPage build_settings_start_page();
     MenuPage build_settings_diagnostics_page();
     MenuPage build_settings_perf_page();
     MenuPage build_settings_key_bindings_page();
@@ -1689,7 +1701,7 @@ private:
     // Profile persistence helpers (capture_profile_locked requires state_mutex_).
     [[nodiscard]] MenuProfileData capture_profile_locked() const;
     void maybe_auto_save_profile();
-    void maybe_auto_save_toggles();
+    [[nodiscard]] StartState start_state_locked(std::string_view row_id) const;
 
     // Cached snapshot helper for Luau script discovery.
     LuauScriptSnapshot luau_snapshot(bool force_refresh = false);
@@ -1712,6 +1724,7 @@ private:
     // Callbacks (guarded by sink_mutex_).
     mutable std::mutex sink_mutex_;
     std::function<void(std::string)> toast_sink_;
+    ConfirmSink confirm_sink_;
     std::function<void(const MenuSettings&)> settings_sink_;
 
     // Script action queue.
@@ -1744,6 +1757,7 @@ private:
     QuickHotkeyBindings quick_hotkeys_{};
     RowKeyBindingSet row_bindings_{};
     std::vector<StartupToggle> startup_toggles_;
+    bool start_states_applied_ = false; // ON and OFF count for the first load_settings() only.
     std::atomic<std::uint64_t> row_bindings_rev_{1u};
     // Whether each bound row still exists. Each answer is refreshed after a few
     // seconds, at most one stale page per Key Bindings page build, so an open
@@ -1753,7 +1767,6 @@ private:
     std::chrono::steady_clock::time_point row_bindings_clear_armed_until_{};
     MenuSettingsStore settings_store_{};
     bool auto_save_enabled_ = false;
-    bool save_toggles_enabled_ = true;
     ObjectSpawnOptions object_spawn_opts_{};
     WardrobeGroomingState wardrobe_state_{};
     std::vector<SpawnedObjectEntry> spawned_objects_cache_;

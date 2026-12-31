@@ -42,6 +42,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace vise_menu {
@@ -1545,6 +1546,11 @@ void Trainer::detach_host() {
 void Trainer::set_toast_sink(std::function<void(std::string)> sink) {
     std::lock_guard<std::mutex> lk(sink_mutex_);
     toast_sink_ = std::move(sink);
+}
+
+void Trainer::set_confirm_sink(ConfirmSink sink) {
+    std::lock_guard<std::mutex> lk(sink_mutex_);
+    confirm_sink_ = std::move(sink);
 }
 
 void Trainer::set_settings_sink(std::function<void(const MenuSettings&)> sink) {
@@ -9732,36 +9738,131 @@ void Trainer::clear_all_row_key_bindings() {
     on_row_key_bindings_changed();
 }
 
-std::vector<StartupToggle> Trainer::startup_toggles() const {
-    std::lock_guard<std::mutex> lk(state_mutex_);
-    return startup_toggles_;
+StartState Trainer::start_state_locked(std::string_view row_id) const {
+    row_id = shared_start_row(row_id);
+    const auto it = std::find_if(startup_toggles_.begin(), startup_toggles_.end(),
+                                 [&](const StartupToggle& t) { return t.row_id == row_id; });
+    return it != startup_toggles_.end() ? it->state : default_start_state(row_id);
 }
 
-bool Trainer::is_startup_pinned(std::string_view row_id) const {
+StartState Trainer::start_state(std::string_view row_id) const {
     std::lock_guard<std::mutex> lk(state_mutex_);
-    return std::any_of(startup_toggles_.begin(), startup_toggles_.end(),
-                       [&](const StartupToggle& t) { return t.row_id == row_id; });
+    return start_state_locked(row_id);
 }
 
-void Trainer::toggle_startup_pin(const StartupToggle& row) {
-    enum class Result { Pinned, Unpinned, Full } result = Result::Pinned;
+void Trainer::cycle_start_state(const StartupToggle& row) {
+    set_start_state(row, next_start_state(row.row_id, start_state(row.row_id)));
+}
+
+void Trainer::set_start_state(const StartupToggle& row, StartState state, bool confirmed) {
+    const std::string row_id(shared_start_row(row.row_id));
+    if (!is_startup_row_allowed(row_id)) {
+        return;
+    }
+    if (!confirmed && needs_start_confirmation(row_id, state)) {
+        ConfirmSink ask;
+        {
+            std::lock_guard<std::mutex> lk(sink_mutex_);
+            ask = confirm_sink_;
+        }
+        if (ask) {
+            ask(row.label,
+                "This runs automatically at every game start. It can interfere with the game, your controls or "
+                "other mods, and cause unexpected behavior. Only continue if you know exactly what it does.",
+                "I know what I am doing",
+                [this, row, state] { set_start_state(row, state, true); });
+        }
+        return;
+    }
+    bool last = false;
+    const bool has_last = state == StartState::Save && get_row_toggle_state(row_id, last) == VISE_OK;
+    bool full = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
-        if (std::erase_if(startup_toggles_,
-                          [&](const StartupToggle& t) { return t.row_id == row.row_id; }) != 0u) {
-            result = Result::Unpinned;
-        } else if (startup_toggles_.size() >= kMaxStartupToggles) {
-            result = Result::Full;
-        } else {
-            startup_toggles_.push_back(row);
+        auto it = std::find_if(startup_toggles_.begin(), startup_toggles_.end(),
+                               [&](const StartupToggle& t) { return t.row_id == row_id; });
+        if (it == startup_toggles_.end() && startup_toggles_.size() >= kMaxStartupToggles) {
+            startup_toggles_ = sanitize_startup_toggles(std::move(startup_toggles_));
+            full = startup_toggles_.size() >= kMaxStartupToggles;
+            it = startup_toggles_.end();
+        }
+        // A row back in its default state stays listed until the next start, so it does not
+        // vanish from Settings -> At Start while the player steps through the states.
+        if (it != startup_toggles_.end()) {
+            it->state = state;
+            if (has_last) {
+                it->last = last; // Its script may not be loaded: then the old value stays.
+            }
+        } else if (!full) {
+            startup_toggles_.push_back({row_id, row.label, state, last});
         }
     }
-    if (result == Result::Full) {
-        notify("No more than 64 toggles can be ON by default");
+    if (full) {
+        notify("No more than 128 toggles can have their own start setting");
         return;
     }
     maybe_auto_save_profile();
-    notify(tr(row.label) + (result == Result::Pinned ? ": ON by default" : ": no longer ON by default"));
+    notify(tr(row.label) + ": " + std::string(start_state_name(state)) + " at start");
+}
+
+void Trainer::reset_start_states() {
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        startup_toggles_.clear();
+    }
+    maybe_auto_save_profile();
+}
+
+std::vector<StartupToggle> Trainer::startup_toggles() const {
+    std::vector<StartupToggle> out;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        out = sanitize_startup_toggles(startup_toggles_);
+    }
+    std::erase_if(out, [](const StartupToggle& t) { return is_remembered_row(t.row_id); });
+    return out;
+}
+
+std::vector<std::string> Trainer::saved_toggle_rows() const {
+    std::vector<std::string> out;
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    for (const auto& t : startup_toggles_) {
+        if (t.state == StartState::Save && !is_remembered_row(t.row_id)) {
+            out.push_back(t.row_id);
+        }
+    }
+    return out;
+}
+
+std::optional<StartupToggle> Trainer::startup_toggle(std::string_view row_id) const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    for (const auto& t : startup_toggles_) {
+        if (t.row_id == row_id && t.state != default_start_state(row_id)) {
+            return t;
+        }
+    }
+    return std::nullopt;
+}
+
+bool Trainer::read_saved_toggle(const std::string& row_id) {
+    bool value = false;
+    if (get_row_toggle_state(row_id, value) != VISE_OK) {
+        return false;
+    }
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        for (auto& t : startup_toggles_) {
+            if (t.row_id == row_id && t.state == StartState::Save && t.last != value) {
+                t.last = value;
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        maybe_auto_save_profile();
+    }
+    return true;
 }
 
 vise_status_t Trainer::get_row_toggle_state(std::string_view row_id, bool& out_enabled) {
@@ -11292,28 +11393,25 @@ MenuProfileData Trainer::capture_profile_locked() const {
     prof.prefs.longarm_carry_limit = weapon_.longarm_carry_limit;
     prof.prefs.noclip_speed = self_.noclip_speed;
     prof.prefs.freecam_speed = camera_.speed;
-    prof.prefs.save_toggles = save_toggles_enabled_;
     prof.prefs.save_protection = save_protection_enabled_;
-    if (save_toggles_enabled_) {
-        prof.prefs.godmode = self_.god_mode;
-        prof.prefs.never_wanted = wanted_.never_wanted;
-        prof.prefs.infinite_ammo = weapon_.infinite_ammo;
-        prof.prefs.infinite_focus = self_.infinite_focus;
-        prof.prefs.vehicle_godmode = vehicle_.god_mode;
-        prof.prefs.seatbelt = vehicle_.seatbelt;
-        prof.prefs.infinite_stamina = self_.infinite_stamina;
-        prof.prefs.infinite_breath = self_.infinite_breath;
-        prof.prefs.never_drown = self_.never_drown;
-        prof.prefs.infinite_health = self_.infinite_health;
-        prof.prefs.bulletproof = self_.bulletproof;
-        prof.prefs.fireproof = self_.fireproof;
-        prof.prefs.explosionproof = self_.explosionproof;
-        prof.prefs.meleeproof = self_.meleeproof;
-        prof.prefs.no_critical_hits = self_.no_critical_hits;
-        prof.prefs.no_ragdoll = self_.no_ragdoll;
-        prof.prefs.sprint_indoors = self_.sprint_indoors;
-        prof.prefs.no_restricted_areas = self_.no_restricted_areas;
-    }
+    prof.prefs.godmode = self_.god_mode;
+    prof.prefs.never_wanted = wanted_.never_wanted;
+    prof.prefs.infinite_ammo = weapon_.infinite_ammo;
+    prof.prefs.infinite_focus = self_.infinite_focus;
+    prof.prefs.vehicle_godmode = vehicle_.god_mode;
+    prof.prefs.seatbelt = vehicle_.seatbelt;
+    prof.prefs.infinite_stamina = self_.infinite_stamina;
+    prof.prefs.infinite_breath = self_.infinite_breath;
+    prof.prefs.never_drown = self_.never_drown;
+    prof.prefs.infinite_health = self_.infinite_health;
+    prof.prefs.bulletproof = self_.bulletproof;
+    prof.prefs.fireproof = self_.fireproof;
+    prof.prefs.explosionproof = self_.explosionproof;
+    prof.prefs.meleeproof = self_.meleeproof;
+    prof.prefs.no_critical_hits = self_.no_critical_hits;
+    prof.prefs.no_ragdoll = self_.no_ragdoll;
+    prof.prefs.sprint_indoors = self_.sprint_indoors;
+    prof.prefs.no_restricted_areas = self_.no_restricted_areas;
     prof.prefs.noclip_hotkey_vk = quick_hotkeys_.noclip_vk;
     prof.prefs.freecam_hotkey_vk = quick_hotkeys_.freecam_vk;
     prof.prefs.waypoint_tp_hotkey_vk = quick_hotkeys_.waypoint_tp_vk;
@@ -11355,36 +11453,6 @@ void Trainer::maybe_auto_save_profile() {
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         should_save = auto_save_enabled_;
-    }
-    if (should_save) {
-        (void)save_profile();
-    }
-}
-
-void Trainer::maybe_auto_save_toggles() {
-    if (global_overlay_input_state().publisher_active() && runtime_ext_ && runtime_ext_->bg_io) {
-        MenuSettingsStore copy;
-        uint64_t gen = 0u;
-        bool should_save = false;
-        {
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            should_save = auto_save_enabled_ && save_toggles_enabled_;
-            if (should_save) {
-                MenuProfileData prof = capture_profile_locked();
-                settings_store_.set_data(std::move(prof));
-                copy = settings_store_;
-                gen = runtime_ext_->bg_io->profile_save_gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-            }
-        }
-        if (should_save) {
-            runtime_ext_->bg_io->enqueue_profile_save(std::move(copy), gen);
-        }
-        return;
-    }
-    bool should_save = false;
-    {
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        should_save = auto_save_enabled_ && save_toggles_enabled_;
     }
     if (should_save) {
         (void)save_profile();
@@ -11436,33 +11504,38 @@ MenuSettings Trainer::load_settings() {
         settings_ = clean_ui;
         vehicle_.speedometer_mode = clean_prefs.speedometer_mode();
         self_.fast_run_mult = clean_prefs.fast_run_mult;
-        self_.super_jump = clean_prefs.super_jump;
         vehicle_.boost_speed = clean_prefs.boost_speed;
         weapon_.longarm_carry_limit = clean_prefs.longarm_carry_limit;
         self_.noclip_speed = clean_prefs.noclip_speed;
         camera_.speed = clean_prefs.freecam_speed;
-        save_toggles_enabled_ = clean_prefs.save_toggles;
         save_protection_enabled_ = clean_prefs.save_protection;
-        self_.infinite_focus = clean_prefs.save_toggles && clean_prefs.infinite_focus;
-        if (clean_prefs.save_toggles) {
-            self_.god_mode = clean_prefs.godmode;
-            wanted_.never_wanted = clean_prefs.never_wanted;
-            weapon_.infinite_ammo = clean_prefs.infinite_ammo;
-            vehicle_.god_mode = clean_prefs.vehicle_godmode;
-            vehicle_.seatbelt = clean_prefs.seatbelt;
-            self_.infinite_stamina = clean_prefs.infinite_stamina;
-            self_.infinite_breath = clean_prefs.infinite_breath;
-            self_.never_drown = clean_prefs.never_drown;
-            self_.infinite_health = clean_prefs.infinite_health;
-            self_.bulletproof = clean_prefs.bulletproof;
-            self_.fireproof = clean_prefs.fireproof;
-            self_.explosionproof = clean_prefs.explosionproof;
-            self_.meleeproof = clean_prefs.meleeproof;
-            self_.no_critical_hits = clean_prefs.no_critical_hits;
-            self_.no_ragdoll = clean_prefs.no_ragdoll;
-            self_.sprint_indoors = clean_prefs.sprint_indoors;
-            self_.no_restricted_areas = clean_prefs.no_restricted_areas;
-        }
+        // kRememberedRows: SAVE restores the stored value. ON and OFF are for the start, so
+        // "Load Saved Settings" later in the game leaves those toggles alone.
+        startup_toggles_ = profile.startup_toggles;
+        const bool starting = !std::exchange(start_states_applied_, true);
+        const auto at_start = [this, starting](std::string_view row_id, bool stored, bool live) {
+            const StartState state = start_state_locked(row_id);
+            return state == StartState::Save ? stored : starting ? state == StartState::On : live;
+        };
+        self_.god_mode = at_start("self/god_mode", clean_prefs.godmode, self_.god_mode);
+        self_.infinite_health = at_start("self/infinite_health", clean_prefs.infinite_health, self_.infinite_health);
+        self_.bulletproof = at_start("self/bulletproof", clean_prefs.bulletproof, self_.bulletproof);
+        self_.fireproof = at_start("self/fireproof", clean_prefs.fireproof, self_.fireproof);
+        self_.explosionproof = at_start("self/explosionproof", clean_prefs.explosionproof, self_.explosionproof);
+        self_.meleeproof = at_start("self/meleeproof", clean_prefs.meleeproof, self_.meleeproof);
+        self_.no_critical_hits = at_start("self/no_critical_hits", clean_prefs.no_critical_hits, self_.no_critical_hits);
+        self_.no_ragdoll = at_start("self/no_ragdoll", clean_prefs.no_ragdoll, self_.no_ragdoll);
+        self_.super_jump = at_start("self/super_jump", clean_prefs.super_jump, self_.super_jump);
+        self_.infinite_stamina = at_start("self/infinite_stamina", clean_prefs.infinite_stamina, self_.infinite_stamina);
+        self_.sprint_indoors = at_start("self/sprint_indoors", clean_prefs.sprint_indoors, self_.sprint_indoors);
+        self_.no_restricted_areas = at_start("self/no_restricted_areas", clean_prefs.no_restricted_areas, self_.no_restricted_areas);
+        self_.infinite_focus = at_start("self/infinite_focus", clean_prefs.infinite_focus, self_.infinite_focus);
+        self_.never_drown = at_start("self/never_drown", clean_prefs.never_drown, self_.never_drown);
+        self_.infinite_breath = at_start("self/infinite_breath", clean_prefs.infinite_breath, self_.infinite_breath);
+        wanted_.never_wanted = at_start("wanted/never_wanted", clean_prefs.never_wanted, wanted_.never_wanted);
+        vehicle_.god_mode = at_start("vehicle/vehicle_god_mode", clean_prefs.vehicle_godmode, vehicle_.god_mode);
+        vehicle_.seatbelt = at_start("vehicle/seatbelt_no_fly_thru_windscreen", clean_prefs.seatbelt, vehicle_.seatbelt);
+        weapon_.infinite_ammo = at_start("weapon/infinite_ammo", clean_prefs.infinite_ammo, weapon_.infinite_ammo);
         quick_hotkeys_.noclip_vk = clean_prefs.noclip_hotkey_vk;
         quick_hotkeys_.freecam_vk = clean_prefs.freecam_hotkey_vk;
         quick_hotkeys_.waypoint_tp_vk = clean_prefs.waypoint_tp_hotkey_vk;
@@ -11518,7 +11591,6 @@ MenuSettings Trainer::load_settings() {
             }
         }
         row_bindings_ = sanitize_row_key_bindings(std::move(migrated_bindings));
-        startup_toggles_ = profile.startup_toggles;
         settings_store_.set_path(loader.path());
         auto_save_enabled_ = true;
     }
@@ -11586,7 +11658,6 @@ void Trainer::reset_settings_to_defaults() {
         weapon_.longarm_carry_limit = default_prefs.longarm_carry_limit;
         self_.noclip_speed = default_prefs.noclip_speed;
         camera_.speed = default_prefs.freecam_speed;
-        save_toggles_enabled_ = default_prefs.save_toggles;
         save_protection_enabled_ = default_prefs.save_protection;
         self_.god_mode = default_prefs.godmode;
         wanted_.never_wanted = default_prefs.never_wanted;
@@ -12146,6 +12217,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "loadouts")        return build_loadouts_page();
     if (menu_id == "loadouts_delete") return build_loadouts_delete_page();
     if (menu_id == "settings")             return build_settings_page();
+    if (menu_id == "settings_start")   return build_settings_start_page();
     if (menu_id == "settings_diagnostics") return build_settings_diagnostics_page();
     if (menu_id == "settings_perf")        return build_settings_perf_page();
     if (menu_id == "settings_key_bindings") return build_settings_key_bindings_page();
@@ -12438,50 +12510,50 @@ MenuPage Trainer::build_self_page() {
     p.rows.push_back(make_toggle("God Mode", "Protects the player and lets them recover from falls normally.", st.god_mode,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.god_mode = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
             notify(v ? "God Mode ON" : "God Mode OFF");
         }));
 
     p.rows.push_back(make_toggle("Infinite Health", "Automatically restores health to maximum every tick.", st.infinite_health,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_health = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Bulletproof", "Immunity to bullet damage via SET_ENTITY_PROOFS.", st.bulletproof,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.bulletproof = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Fireproof", "Immunity to fire damage via SET_ENTITY_PROOFS.", st.fireproof,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.fireproof = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Explosionproof", "Immunity to explosions via SET_ENTITY_PROOFS.", st.explosionproof,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.explosionproof = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Meleeproof", "Immunity to melee attacks via SET_ENTITY_PROOFS.", st.meleeproof,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.meleeproof = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("No Critical Hits", "Immunity to headshots and critical hits (PCF_NoCriticalHits=209).", st.no_critical_hits,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.no_critical_hits = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("No Ragdoll", "Prevents ragdoll and player-impact knockdown (SET_PED_CAN_RAGDOLL + SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT).", st.no_ragdoll,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.no_ragdoll = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Invisible", "Hides ped cleanly via Scarlett's visibility native.", st.invisible,
@@ -12523,7 +12595,7 @@ MenuPage Trainer::build_self_page() {
     p.rows.push_back(make_toggle("Infinite Stamina", "Keeps sprint and swim stamina permanently full (PCF_InfiniteStamina=540 + stamina multipliers).", st.infinite_stamina,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_stamina = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Sprint Indoors",
@@ -12531,7 +12603,7 @@ MenuPage Trainer::build_self_page() {
         st.sprint_indoors,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.sprint_indoors = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("No Restricted Areas",
@@ -12539,25 +12611,25 @@ MenuPage Trainer::build_self_page() {
         st.no_restricted_areas,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.no_restricted_areas = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Infinite Focus", "Refills Focus while the current character's special ability is unlocked.",
         st.infinite_focus, [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_focus = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Never Drown", "Disables underwater drowning via PCF_DrownsInWater=211 (false).", st.never_drown,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.never_drown = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Infinite Breath", "Resets underwater drowning timer continuously.", st.infinite_breath,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); self_.infinite_breath = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Noclip", "Fly freely with WASD, Space/Ctrl, Shift turbo, Alt slow.", st.noclip,
@@ -13771,7 +13843,7 @@ MenuPage Trainer::build_wanted_page() {
     p.rows.push_back(make_toggle("Never Wanted", "Locks max wanted level to 0 and clears stars every tick.", wst.never_wanted,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); wanted_.never_wanted = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
             if (v) {
                 enqueue([this]() {
                     const auto ped = get_player_ped();
@@ -14268,7 +14340,7 @@ MenuPage Trainer::build_vehicle_page() {
     p.rows.push_back(make_toggle("Vehicle God Mode", "Makes your current vehicle invincible.", vst.god_mode,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.god_mode = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Auto-Repair Vehicle", "Silently repairs chassis, burst tyres, and part health every ~0.5s when damaged.", vst.auto_repair,
@@ -14286,7 +14358,7 @@ MenuPage Trainer::build_vehicle_page() {
     p.rows.push_back(make_toggle("Seatbelt (No Fly Thru Windscreen)", "Prevents flying through windscreen (PCF_DisableExitThroughWindscreen=6) and bike knock-off.", vst.seatbelt,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); vehicle_.seatbelt = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
         }));
 
     p.rows.push_back(make_toggle("Prevent Auto-Shuffle to Driver", "Stops passenger from sliding into driver seat (PCF_PreventAutoShuffleToDriversSeat=51).", vst.prevent_auto_shuffle,
@@ -16508,7 +16580,7 @@ MenuPage Trainer::build_weapon_page() {
         wst.infinite_ammo,
         [this](bool v) {
             { std::lock_guard<std::mutex> lk(state_mutex_); weapon_.infinite_ammo = v; }
-            maybe_auto_save_toggles();
+            maybe_auto_save_profile();
             notify(v ? "Infinite Ammo ON" : "Infinite Ammo OFF");
         }));
 
@@ -20978,13 +21050,9 @@ MenuPage Trainer::build_settings_page() {
 
     p.rows.push_back(make_section("PERSISTENCE"));
 
-    p.rows.push_back(make_toggle("Persist Core Gameplay Toggles",
-        "Auto-saves God Mode, Never Wanted, Infinite Ammo, Vehicle God Mode, and Seatbelt across restarts.",
-        save_toggles_enabled(),
-        [this](bool v) {
-            set_save_toggles_enabled(v);
-            notify(v ? "Core toggles will persist across launches" : "Core toggles will NOT persist");
-        }));
+    p.rows.push_back(make_submenu("At Start",
+        "What happens to your toggles at every start: always on, always off, or the way you left them.",
+        "settings_start"));
 
     p.rows.push_back(make_action("Save Settings Now",
         "Atomically writes theme, HUD, tuning sliders, and bookmarks to vise-menu-settings.json.",
@@ -21007,20 +21075,54 @@ MenuPage Trainer::build_settings_page() {
             notify("Settings reset to defaults");
         }));
 
-    // Last: the list grows, and the rows above belong to PERSISTENCE.
-    p.rows.push_back(make_section("ON BY DEFAULT"));
-    const auto startup = startup_toggles();
-    if (startup.empty()) {
-        p.rows.push_back(make_action("No Toggles ON by Default Yet",
-            "Highlight a toggle in the menu and press F7 (X / Square) to make it ON by default: switched on at every start.", {}));
-    }
-    for (const auto& t : startup) {
-        MenuRow row = make_action("Remove ON by default: " + (t.label.empty() ? t.row_id : t.label),
-            "ON by default: switched on at every start. Select to remove it from the list. Row id: " + t.row_id,
-            [this, t]() { toggle_startup_pin(t); });
-        p.rows.push_back(std::move(row));
-    }
+    return p;
+}
 
+MenuPage Trainer::build_settings_start_page() {
+    MenuPage p{};
+    p.id = "settings_start";
+    p.subtitle = "AT START";
+    p.bindable = false; // The list changes.
+
+    std::vector<StartupToggle> menu_rows;
+    std::vector<StartupToggle> mod_rows;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        for (const RememberedRow& r : kRememberedRows) {
+            menu_rows.push_back({std::string(r.row_id), std::string(r.label), start_state_locked(r.row_id)});
+        }
+        for (const auto& t : startup_toggles_) {
+            if (!is_remembered_row(t.row_id)) {
+                (is_extension_row(t.row_id) ? mod_rows : menu_rows).push_back(t);
+            }
+        }
+    }
+    const auto add_rows = [&](const std::vector<StartupToggle>& rows, int first) {
+        for (const auto& t : rows) {
+            std::vector<std::string> names(std::begin(kStartStateNames) + first, std::end(kStartStateNames));
+            MenuRow row = make_choice(t.label.empty() ? t.row_id : t.label,
+                "OFF: always off. ON: always on. SAVE: the way you left it. LEAVE: the mod decides.",
+                std::move(names), static_cast<int>(t.state) - first,
+                [this, t, first](int idx) { set_start_state(t, static_cast<StartState>(std::clamp(idx + first, first, 3))); });
+            row.start_mark = t.state;
+            p.rows.push_back(std::move(row));
+        }
+    };
+
+    p.rows.push_back(make_action("Add a Toggle",
+        "Highlight any toggle in the menu and press F7 (X / Square) to choose what happens to it at every start.", {}));
+    p.rows.push_back(make_action("Reset All",
+        "Puts every toggle back to its default. The toggles that are SAVE by default stay in the list.",
+        [this]() {
+            reset_start_states();
+            notify("Start settings reset");
+        }));
+    p.rows.push_back(make_section("MENU TOGGLES"));
+    add_rows(menu_rows, 1);
+    if (!mod_rows.empty()) {
+        p.rows.push_back(make_section("MOD TOGGLES"));
+        add_rows(mod_rows, 0);
+    }
     return p;
 }
 
@@ -21163,21 +21265,8 @@ MenuPage Trainer::build_settings_perf_page() {
 }
 
 // ---------------------------------------------------------------------------
-// Core Toggle Persistence & Vehicle Cannon Helpers
+// Vehicle Cannon Helpers
 // ---------------------------------------------------------------------------
-
-void Trainer::set_save_toggles_enabled(bool enabled) {
-    {
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        save_toggles_enabled_ = enabled;
-    }
-    maybe_auto_save_profile();
-}
-
-bool Trainer::save_toggles_enabled() const {
-    std::lock_guard<std::mutex> lk(state_mutex_);
-    return save_toggles_enabled_;
-}
 
 void Trainer::set_vehicle_cannon_model_index(int idx) {
     std::lock_guard<std::mutex> lk(state_mutex_);
