@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **World Moods example:** moods are now click buttons instead of switches, there are ten of them (including night and morning thunderstorms and a hurricane), and weather is picked from the game's loaded weather list and set directly. Parked cars are no longer thinned with traffic.
+
 ## [1.2.5] - 2026-12-31
 
 [Full release notes](docs/releases/v1.2.5.md)
