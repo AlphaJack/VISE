@@ -7990,7 +7990,7 @@ bool package_watch_fast_poll_tests()
         CHECK(snapshot != nullptr && snapshot->scripts[0].source == body_b);
 
         const auto bulk = pkg / "bulk";
-        for (int i = 0; i < 260; ++i)
+        for (std::size_t i = 0; i < vise::mod_package::max_package_files + 4u; ++i)
             CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
         const auto* capped = watch.poll(0.25, true);
         CHECK(capped != nullptr);
@@ -8964,7 +8964,7 @@ bool packages_tests()
             CHECK(write_text_file(pkg / "scripts/main.luau", "return 2\n"));
             CHECK(watch.poll(0.25, true) != nullptr);
             const auto bulk = pkg / "bulk";
-            for (int i = 0; i < 260; ++i) {
+            for (std::size_t i = 0; i < vise::mod_package::max_package_files + 4u; ++i) {
                 CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
             }
             const auto* capped = watch.poll(0.25, true);
@@ -9041,7 +9041,7 @@ bool packages_tests()
         CHECK(write_text_file(package / "scripts/lib/core.luau", "return { v = 2 }\n"));
         CHECK(write_text_file(scripts / "lib/shared.luau", "return { v = 2 }\n"));
         const auto bulk = package / "bulk";
-        for (int i = 0; i < 300; ++i) {
+        for (std::size_t i = 0; i < vise::mod_package::max_package_files + 4u; ++i) {
             CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
         }
         for (int i = 0; i < 4; ++i)
