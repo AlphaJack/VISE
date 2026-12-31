@@ -664,6 +664,11 @@ struct WeaponAttachmentItemState {
     bool done = false;
 };
 
+struct WeaponAttachmentStepResult {
+    std::vector<std::string> failed_weapons;
+    std::vector<std::string> diag_logs;
+};
+
 struct WeaponAttachmentJob {
     alignas(16) uint64_t weapon_guid[2]{};
     uint32_t weapon_key = 0u;
@@ -684,6 +689,27 @@ struct WeaponAttachmentJob {
     [[nodiscard]] bool any_done() const noexcept {
         return std::any_of(items.begin(), items.end(),
                            [](const WeaponAttachmentItemState& item) noexcept { return item.done; });
+    }
+
+    [[nodiscard]] std::vector<uint32_t> active_component_hashes() const {
+        std::vector<uint32_t> hashes;
+        hashes.reserve(items.size());
+        for (const auto& item : items) {
+            if (item.spec.item_hash != 0u) {
+                hashes.push_back(item.spec.item_hash);
+            }
+        }
+        return hashes;
+    }
+
+    [[nodiscard]] std::size_t done_count() const noexcept {
+        std::size_t count = 0u;
+        for (const auto& item : items) {
+            if (item.done) {
+                ++count;
+            }
+        }
+        return count;
     }
 };
 
@@ -764,35 +790,49 @@ struct WeaponAttachmentRestorer {
         pending.push_back(std::move(next));
     }
 
-    std::vector<std::string> step(const natives::Invoker& inv,
-                                  vise::NativeHandle current_ped,
-                                  AmmoRefills& ammo) {
-        std::vector<std::string> failed_weapons;
+    WeaponAttachmentStepResult step(const natives::Invoker& inv,
+                                    vise::NativeHandle current_ped,
+                                    AmmoRefills& ammo) {
+        WeaponAttachmentStepResult result{};
         if (pending.empty()) {
-            return failed_weapons;
+            return result;
         }
         if (!current_ped.valid() || current_ped != ped) {
             pending.clear();
             ped = {};
-            return failed_weapons;
+            return result;
         }
 
+        const uint32_t current = current_weapon_key(inv, ped);
         const int32_t inv_id =
             inv.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
         if (inv_id == -1 || inv_id == 0) {
             for (auto& job : pending) {
                 if (job.ticks_left > 0u && --job.ticks_left == 0u) {
-                    failed_weapons.push_back(
-                        resolve_weapon_display_name(job.weapon_key, job.display_name));
+                    const auto hashes = job.active_component_hashes();
+                    const bool obj_ok =
+                        scarlett::apply_weapon_object_components(
+                            inv, ped, inv_id, job.weapon_guid, current == job.weapon_key, hashes);
+                    if (!obj_ok) {
+                        const std::string name =
+                            resolve_weapon_display_name(job.weapon_key, job.display_name);
+                        result.failed_weapons.push_back(name);
+                        char buf[160]{};
+                        std::snprintf(buf, sizeof(buf),
+                                      "[vise-menu] Attachment restore timed out: %s (0x%08X) inv_id=%d",
+                                      name.c_str(), static_cast<unsigned>(job.weapon_key),
+                                      static_cast<int>(inv_id));
+                        result.diag_logs.emplace_back(buf);
+                    }
                 }
             }
             std::erase_if(pending, [](const WeaponAttachmentJob& job) { return job.ticks_left == 0u; });
-            return failed_weapons;
+            return result;
         }
 
-        const uint32_t current = current_weapon_key(inv, ped);
         // Shared per-tick transaction budget covering both child equips
-        // (INVENTORY_EQUIP_ITEM_WITH_GUID -> EnqueueAddItem) and new child grants.
+        // (INVENTORY_EQUIP_ITEM_WITH_GUID -> 0x02ED7000) and new child grants
+        // (SubmitAddItemTx -> 0x01B111B0).
         std::size_t tx_ops_this_tick = 0u;
 
         for (auto& job : pending) {
@@ -800,8 +840,21 @@ struct WeaponAttachmentRestorer {
                 if (!scarlett::resolve_ped_weapon_guid(
                         inv, ped, inv_id, job.weapon_key, current == job.weapon_key, job.weapon_guid)) {
                     if (job.ticks_left > 0u && --job.ticks_left == 0u) {
-                        failed_weapons.push_back(
-                            resolve_weapon_display_name(job.weapon_key, job.display_name));
+                        const auto hashes = job.active_component_hashes();
+                        const bool obj_ok =
+                            scarlett::apply_weapon_object_components(
+                                inv, ped, inv_id, job.weapon_guid, current == job.weapon_key, hashes);
+                        if (!obj_ok) {
+                            const std::string name =
+                                resolve_weapon_display_name(job.weapon_key, job.display_name);
+                            result.failed_weapons.push_back(name);
+                            char buf[160]{};
+                            std::snprintf(buf, sizeof(buf),
+                                          "[vise-menu] Attachment restore timed out (no weapon GUID): %s (0x%08X) inv_id=0x%X",
+                                          name.c_str(), static_cast<unsigned>(job.weapon_key),
+                                          static_cast<unsigned>(inv_id));
+                            result.diag_logs.emplace_back(buf);
+                        }
                     }
                     continue;
                 }
@@ -823,8 +876,9 @@ struct WeaponAttachmentRestorer {
                         continue;
                     }
                     ++tx_ops_this_tick;
-                    if (scarlett::set_wardrobe_guid_equipped(
-                            inv, inv_id, child_guid, true, kWeaponAttachmentAddReason) != 0) {
+                    const int32_t equip_tx = scarlett::set_wardrobe_guid_equipped(
+                        inv, inv_id, child_guid, true, kWeaponAttachmentAddReason);
+                    if (scarlett::is_valid_inventory_tx(equip_tx)) {
                         item.done = true;
                     }
                     continue;
@@ -832,42 +886,80 @@ struct WeaponAttachmentRestorer {
                 if (item.submitted) {
                     continue;
                 }
-                if (!scarlett::weapon_guid_accepts_component(
-                        inv, inv_id, job.weapon_guid, item.spec.item_hash)) {
-                    item.done = true;
-                    continue;
-                }
                 if (tx_ops_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
                     continue;
                 }
-                if (submit_fn != nullptr &&
-                    submit_fn(ped, job.weapon_guid, item.spec.item_hash,
-                              item.spec.slot_hash, kWeaponAttachmentAddReason)) {
+                const bool ok = submit_fn != nullptr &&
+                                submit_fn(ped, job.weapon_guid, item.spec.item_hash,
+                                          item.spec.slot_hash, kWeaponAttachmentAddReason);
+                if (ok) {
                     item.submitted = true;
                     ++tx_ops_this_tick;
+                    char sbuf[192]{};
+                    std::snprintf(sbuf, sizeof(sbuf),
+                                  "[vise-menu] Queued attachment 0x%08X (slot=0x%08X) for %s (0x%08X, inv_id=0x%X)",
+                                  static_cast<unsigned>(item.spec.item_hash),
+                                  static_cast<unsigned>(effective_attachment_slot(item.spec.slot_hash)),
+                                  resolve_weapon_display_name(job.weapon_key, job.display_name).c_str(),
+                                  static_cast<unsigned>(job.weapon_key),
+                                  static_cast<unsigned>(inv_id));
+                    result.diag_logs.emplace_back(sbuf);
                 }
             }
 
             if (job.all_done()) {
-                if (job.reselect_when_done || current == job.weapon_key) {
+                const bool is_active = job.reselect_when_done || current == job.weapon_key;
+                if (is_active) {
                     alignas(16) uint64_t aligned_guid[4]{job.weapon_guid[0], job.weapon_guid[1], 0u, 0u};
                     inv.call<void>(natives::hash::SET_CURRENT_PED_WEAPON_BY_GUID,
                                    ped, aligned_guid, true,
                                    static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
                 }
+                const auto hashes = job.active_component_hashes();
+                const bool obj_synced = scarlett::apply_weapon_object_components(
+                    inv, ped, inv_id, job.weapon_guid, is_active, hashes);
                 ammo.request(ped, job.weapon_key);
+                const std::string name =
+                    resolve_weapon_display_name(job.weapon_key, job.display_name);
+                char buf[192]{};
+                std::snprintf(buf, sizeof(buf),
+                              "[vise-menu] Restored %zu attachment(s) for %s (0x%08X, inv_id=0x%X, obj_sync=%d)",
+                              hashes.size(), name.c_str(), static_cast<unsigned>(job.weapon_key),
+                              static_cast<unsigned>(inv_id), obj_synced ? 1 : 0);
+                result.diag_logs.emplace_back(buf);
                 job.ticks_left = 0u;
             } else if (job.ticks_left > 0u && --job.ticks_left == 0u) {
-                failed_weapons.push_back(
-                    resolve_weapon_display_name(job.weapon_key, job.display_name));
-                if (job.any_done()) {
+                const auto hashes = job.active_component_hashes();
+                const bool obj_ok = scarlett::apply_weapon_object_components(
+                    inv, ped, inv_id, job.weapon_guid, current == job.weapon_key, hashes);
+                const std::string name =
+                    resolve_weapon_display_name(job.weapon_key, job.display_name);
+                if (obj_ok) {
                     ammo.request(ped, job.weapon_key);
+                    char buf[192]{};
+                    std::snprintf(buf, sizeof(buf),
+                                  "[vise-menu] Restored %zu attachment(s) via weapon object fallback for %s (0x%08X, inv_id=0x%X)",
+                                  hashes.size(), name.c_str(), static_cast<unsigned>(job.weapon_key),
+                                  static_cast<unsigned>(inv_id));
+                    result.diag_logs.emplace_back(buf);
+                } else {
+                    result.failed_weapons.push_back(name);
+                    char buf[224]{};
+                    std::snprintf(buf, sizeof(buf),
+                                  "[vise-menu] Attachment restore timed out: %s (0x%08X) inv_id=0x%X done=%zu/%zu add_ready=%d",
+                                  name.c_str(), static_cast<unsigned>(job.weapon_key),
+                                  static_cast<unsigned>(inv_id), job.done_count(), job.items.size(),
+                                  scarlett::inventory_child_add_ready() ? 1 : 0);
+                    result.diag_logs.emplace_back(buf);
+                    if (job.any_done()) {
+                        ammo.request(ped, job.weapon_key);
+                    }
                 }
             }
         }
 
         std::erase_if(pending, [](const WeaponAttachmentJob& job) { return job.ticks_left == 0u; });
-        return failed_weapons;
+        return result;
     }
 };
 
@@ -6291,14 +6383,17 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     }
 
     auto& ammo = ext.ammo;
-    const auto failed_att = ext.weapon_attachments.step(inv_, ped, ammo);
-    if (!failed_att.empty()) {
+    const auto att_step = ext.weapon_attachments.step(inv_, ped, ammo);
+    for (const std::string& diag : att_step.diag_logs) {
+        log(VISE_LOG_INFO, diag);
+    }
+    if (!att_step.failed_weapons.empty()) {
         std::string names;
-        for (std::size_t i = 0u; i < failed_att.size(); ++i) {
+        for (std::size_t i = 0u; i < att_step.failed_weapons.size(); ++i) {
             if (i > 0u) {
                 names += ", ";
             }
-            names += failed_att[i];
+            names += att_step.failed_weapons[i];
         }
         notify("Could not restore attachments for " + names);
     }
@@ -7821,6 +7916,18 @@ void Trainer::save_current_weapon_loadout(vise::NativeHandle ped) {
 
     const std::size_t count = captured.size();
     const std::size_t attachment_count = count_saved_attachments(captured);
+    for (const SavedWeaponEntry& entry : captured) {
+        for (const WeaponAttachment& att : entry.attachments) {
+            char abuf[160]{};
+            std::snprintf(abuf, sizeof(abuf),
+                          "[vise-menu] Captured attachment 0x%08X (slot=0x%08X) on %s (0x%08X)",
+                          static_cast<unsigned>(att.item_hash),
+                          static_cast<unsigned>(att.slot_hash),
+                          resolve_weapon_display_name(entry.weapon_key).c_str(),
+                          static_cast<unsigned>(entry.weapon_key));
+            log(VISE_LOG_INFO, abuf);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         saved_weapon_loadout_ = std::move(captured);

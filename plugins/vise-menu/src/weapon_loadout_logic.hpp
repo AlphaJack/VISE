@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -13,8 +14,35 @@ inline constexpr uint32_t kWeaponSlotIdNone = 0xA1212100u;           // SLOTID_N
 inline constexpr uint32_t kWeaponAttachmentAddReason = 0xE5191663u;  // Weapon acquire/equip reason
 inline constexpr std::size_t kMaxWeaponAttachments = 16u;
 inline constexpr std::size_t kMaxSavedWeaponLoadout = 6u;
-// Rate cap protecting the fixed-size CInventory transaction fwPool (0x07ED15E8).
+// Rate cap protecting the fixed-size CInventory transaction fwPools (0x07ED15A8 / 0x07ED15E8).
 inline constexpr std::size_t kMaxWeaponAttachmentGrantsPerTick = 4u;
+
+// Converts a 16-byte RAGE 9 script GUID ([dw0, dw1, dw2, dw3] produced by
+// 0x01079700 / INVENTORY::* / WEAPON::* natives) into internal CInventory
+// GUID word order (matching 0x010FF7B0: lo=(dw0<<32)|dw1, hi=(dw2<<32)|dw3).
+inline void unpack_script_guid(const uint64_t script_guid[2], uint64_t out_internal[2]) noexcept {
+    if (script_guid == nullptr || out_internal == nullptr) {
+        return;
+    }
+    uint32_t dw[4]{};
+    std::memcpy(dw, script_guid, sizeof(dw));
+    out_internal[0] = (static_cast<uint64_t>(dw[0]) << 32) | static_cast<uint64_t>(dw[1]);
+    out_internal[1] = (static_cast<uint64_t>(dw[2]) << 32) | static_cast<uint64_t>(dw[3]);
+}
+
+// Inverse of unpack_script_guid (matching 0x01079700).
+inline void pack_script_guid(const uint64_t internal_guid[2], uint64_t out_script[2]) noexcept {
+    if (internal_guid == nullptr || out_script == nullptr) {
+        return;
+    }
+    const uint32_t dw[4]{
+        static_cast<uint32_t>(internal_guid[0] >> 32),
+        static_cast<uint32_t>(internal_guid[0] & 0xFFFFFFFFu),
+        static_cast<uint32_t>(internal_guid[1] >> 32),
+        static_cast<uint32_t>(internal_guid[1] & 0xFFFFFFFFu),
+    };
+    std::memcpy(out_script, dw, sizeof(dw));
+}
 
 struct WeaponAttachment {
     uint32_t item_hash = 0u;

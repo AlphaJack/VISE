@@ -1332,6 +1332,23 @@ void test_weapon_loadout_attachments() {
         no_weap.primary_weapon_attachments = {{kSupp, kSlotMuzzle}};
         CHECK(sanitize_loadout_preset(no_weap).primary_weapon_attachments.empty());
     }
+
+    // 5. Script GUID <-> internal CInventory GUID word-order conversion (0x010FF7B0 / 0x01079700).
+    {
+        const uint32_t script_dwords[4] = {0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u};
+        uint64_t script_guid[2]{};
+        std::memcpy(script_guid, script_dwords, sizeof(script_guid));
+
+        uint64_t internal_guid[2]{};
+        unpack_script_guid(script_guid, internal_guid);
+        CHECK(internal_guid[0] == 0x1122334455667788ULL);
+        CHECK(internal_guid[1] == 0x99AABBCCDDEEFF00ULL);
+
+        uint64_t repacked[2]{};
+        pack_script_guid(internal_guid, repacked);
+        CHECK(repacked[0] == script_guid[0]);
+        CHECK(repacked[1] == script_guid[1]);
+    }
 }
 
 void test_saved_locations() {

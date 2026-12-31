@@ -19224,7 +19224,6 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     constexpr uint32_t kRifleGrip = 0x20020003u;
     constexpr uint32_t kRifleMag = 0x20020004u;
     constexpr uint32_t kRifleLaser = 0x20020005u;
-    constexpr uint32_t kRejectedComp = 0x20020099u; // Rejected by CAN_WEAPON_GUID_ACCEPT_COMPONENT
 
     constexpr uint32_t kSlotMuzzle = 0xB1000001u;
     constexpr uint32_t kSlotMag = 0xB1000002u;
@@ -19268,9 +19267,12 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
         std::vector<uint64_t> reselected_guid_lo;
         uint64_t next_child_guid_lo = 0x90000001u;
         int refuse_equip_calls = 0;
+        int32_t refuse_equip_code = 0;
         vise::NativeHandle active_weapon_obj{};
         std::vector<uint32_t> mounted_on_obj;
+        std::vector<uint32_t> obj_components_added;
         bool enable_obj_inspect = false;
+        bool enable_obj_add = false;
 
         PedMockInv* find_ped(vise::NativeHandle h) {
             if (h == jason.ped) return &jason;
@@ -19451,7 +19453,7 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
                 auto* rec = (p != nullptr && g != nullptr) ? find_rec(*p, g) : nullptr;
                 if (st->refuse_equip_calls > 0) {
                     --st->refuse_equip_calls;
-                    ret_u64(0u);
+                    ret_u64(static_cast<uint64_t>(static_cast<int64_t>(st->refuse_equip_code)));
                 } else if (rec != nullptr) {
                     rec->worn = on;
                     st->equipped_children.push_back({inv_id, rec->item_hash});
@@ -19460,7 +19462,9 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
                     ret_u64(0u);
                 }
             } else if (hash == natives::hash::GET_WEAPON_OBJECT_FROM_PED) {
-                ret_handle(st->enable_obj_inspect ? st->active_weapon_obj : vise::NativeHandle{});
+                ret_handle((st->enable_obj_inspect || st->enable_obj_add)
+                               ? st->active_weapon_obj
+                               : vise::NativeHandle{});
             } else if (hash == natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT) {
                 if (!st->enable_obj_inspect) {
                     return VISE_ERR_NOT_FOUND;
@@ -19469,9 +19473,33 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
                 const bool mounted = std::find(st->mounted_on_obj.begin(), st->mounted_on_obj.end(), mod) !=
                                      st->mounted_on_obj.end();
                 ret_u64(mounted ? 1u : 0u);
-            } else if (hash == natives::hash::CAN_WEAPON_GUID_ACCEPT_COMPONENT) {
-                const uint32_t comp = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 0u;
-                ret_u64(comp != kRejectedComp ? 1u : 0u);
+            } else if (hash == natives::hash::ADD_WEAPON_OBJECT_COMPONENTS) {
+                if (!st->enable_obj_add) {
+                    return VISE_ERR_NOT_FOUND;
+                }
+                const auto* raw = nc->arg_count >= 3u ? reinterpret_cast<const uint8_t*>(nc->args[2]) : nullptr;
+                if (raw == nullptr) {
+                    ret_u64(0u);
+                } else {
+                    uint32_t count = 0u;
+                    uint32_t stride = 0u;
+                    std::memcpy(&count, raw + 0x08u, sizeof(count));
+                    std::memcpy(&stride, raw + 0x10u, sizeof(stride));
+                    if (count == 0u || stride != sizeof(uint32_t)) {
+                        ret_u64(0u);
+                    } else {
+                        for (uint32_t i = 0u; i < count; ++i) {
+                            uint32_t h = 0u;
+                            std::memcpy(&h, raw + 0x28u + static_cast<std::size_t>(i) * stride, sizeof(h));
+                            st->obj_components_added.push_back(h);
+                            if (std::find(st->mounted_on_obj.begin(), st->mounted_on_obj.end(), h) ==
+                                st->mounted_on_obj.end()) {
+                                st->mounted_on_obj.push_back(h);
+                            }
+                        }
+                        ret_u64(1u);
+                    }
+                }
             }
             return VISE_OK;
         }
@@ -19506,7 +19534,7 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     s_active_mock = &mock;
 
     // Seed Jason with customized Klose K17 (2 worn attachments + 1 unworn shop item + 1 ammo child)
-    // and Duke 556 (5 worn attachments + 1 rejected component to verify rate limiting & compatibility).
+    // and Duke 556 (5 worn attachments to verify per-tick transaction rate limiting).
     {
         InvItemRec klose{{0x1101u, 0xA1u}, kKlose, {0u, 0u}, 0u, true, {}};
         klose.children.push_back({{0x1110u, 0xA1u}, kAmmo9mm, {0x1101u, 0xA1u}, 0u, true, {}});
@@ -19521,7 +19549,6 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
         duke.children.push_back({{0x1213u, 0xA1u}, kRifleGrip, {0x1201u, 0xA1u}, kSlotGrip, true, {}});
         duke.children.push_back({{0x1214u, 0xA1u}, kRifleMag, {0x1201u, 0xA1u}, kSlotMag, true, {}});
         duke.children.push_back({{0x1215u, 0xA1u}, kRifleLaser, {0x1201u, 0xA1u}, kSlotTac, true, {}});
-        duke.children.push_back({{0x1216u, 0xA1u}, kRejectedComp, {0x1201u, 0xA1u}, 0u, true, {}});
         mock.jason.weapons.push_back(std::move(duke));
     }
     // Seed Lucia and morphed NPC with bare stock weapons (zero attachments, distinct GUIDs).
@@ -19555,20 +19582,19 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     CHECK(saved_entries[0].attachments[0] == (WeaponAttachment{kPistolSupp, kSlotMuzzle}));
     CHECK(saved_entries[0].attachments[1] == (WeaponAttachment{kPistolMag, kSlotMag}));
     CHECK(saved_entries[1].weapon_key == kDuke556);
-    CHECK(saved_entries[1].attachments.size() == 6u);
-    CHECK(!toasts.empty() && toasts.back().find("8 attachments") != std::string::npos);
+    CHECK(saved_entries[1].attachments.size() == 5u);
+    CHECK(!toasts.empty() && toasts.back().find("7 attachments") != std::string::npos);
 
     // 2. Switch protagonist to Lucia and apply saved weapon loadout (with stock weapons owned).
     mock.current_player_ped = mock.lucia.ped;
     TrainerTestAccess::set_loadout_clear_existing(trainer, false);
     TrainerTestAccess::apply_saved_weapon_loadout(trainer, mock.lucia.ped);
 
-    // Tick 1: shared budget caps child grants+equips at <= 4/tick; kRejectedComp skipped.
+    // Tick 1: shared budget caps child grants+equips at <= 4/tick.
     TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
     CHECK(mock.submitted.size() == kMaxWeaponAttachmentGrantsPerTick);
     for (const auto& sub : mock.submitted) {
         CHECK(sub.ped == mock.lucia.ped);
-        CHECK(sub.item_hash != kRejectedComp);
         CHECK(sub.item_hash != kPistolUnusedComp);
         CHECK(sub.item_hash != kAmmo9mm);
         // Must target Lucia's weapon GUIDs (0x2101 / 0x2201), never Jason's (0x1101 / 0x1201).
@@ -19585,10 +19611,12 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     CHECK(mock.submitted.size() == subs_before_tick2);
 
     // Tick 3: remaining 3 compatible rifle attachments are submitted (<= 4 ops/tick).
-    // Tick 4: refuse first equip call to verify refused equips stay pending and retry cleanly on Tick 5!
+    // Tick 4: refuse first equip call with -1 (no_transaction_id sentinel) to verify refused equips
+    // stay pending and retry cleanly on Tick 5!
     TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
     CHECK(mock.submitted.size() == 7u); // 2 pistol + 5 compatible rifle (kRejectedComp skipped)
     mock.refuse_equip_calls = 1;
+    mock.refuse_equip_code = -1;
     TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
     // One child's equip was refused, so Duke 556 must NOT have completed/reselected yet.
     CHECK(std::find(mock.reselected_guid_lo.begin(), mock.reselected_guid_lo.end(), 0x2201u) ==
@@ -19700,6 +19728,28 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
         return msg.find("Could not restore attachments for Klose K17") != std::string::npos;
     });
     CHECK(reported_failure);
+
+    // 7. When CInventory child add is unavailable, CWeaponObject fallback mounts the components
+    //    using the verified WEAPON::_ADD_WEAPON_OBJECT_COMPONENTS (+0x08 count, +0x10 stride, +0x28 hashes) layout.
+    mock.enable_obj_inspect = true;
+    mock.enable_obj_add = true;
+    mock.active_weapon_obj = {0x9902u, 0x09u};
+    mock.mounted_on_obj.clear();
+    mock.obj_components_added.clear();
+    toasts.clear();
+    TrainerTestAccess::apply_loadout_preset(trainer, preset);
+    for (int t = 0; t < 95; ++t) {
+        trainer.on_script_tick(0.016);
+    }
+    CHECK(mock.obj_components_added.size() == 2u);
+    CHECK(mock.obj_components_added[0] == kPistolSupp);
+    CHECK(mock.obj_components_added[1] == kPistolMag);
+    const bool reported_failure_after_fallback = std::any_of(toasts.begin(), toasts.end(), [](const std::string& msg) {
+        return msg.find("Could not restore attachments") != std::string::npos;
+    });
+    CHECK(!reported_failure_after_fallback);
+    mock.enable_obj_inspect = false;
+    mock.enable_obj_add = false;
 
     s_active_mock = nullptr;
     trainer.shutdown_restore();
