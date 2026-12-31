@@ -139,6 +139,10 @@ add_executable(vise_sony_pad_tests
     sony_pad_tests.cpp
 )
 target_link_libraries(vise_sony_pad_tests PRIVATE vise::offline_core)
+if(WIN32)
+    target_sources(vise_sony_pad_tests PRIVATE ../src/pause_input.cpp)
+    target_link_libraries(vise_sony_pad_tests PRIVATE xinput9_1_0 user32)
+endif()
 target_compile_features(vise_sony_pad_tests PRIVATE cxx_std_20)
 if(MSVC)
     target_compile_options(vise_sony_pad_tests PRIVATE /W4 /permissive- /utf-8 /WX)

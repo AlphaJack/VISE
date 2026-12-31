@@ -1,5 +1,9 @@
 #include <vise/sony_pad.hpp>
 
+#ifdef _WIN32
+#include "../src/pause_input.hpp"
+#endif
+
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -162,6 +166,39 @@ void test_devices()
     CHECK(!sony_pad_device(0x045Eu, 0x0CE6u, device));
 }
 
+#ifdef _WIN32
+void test_pause_input()
+{
+    using Input = vise::offline::Core::PauseInput;
+    SonyPadState sony{};
+    CHECK(parse_sony_report(sense_bt, report(78u, 0x31u, 2u, 6u, 9u), sony));
+    set_sony_pad_for_tests(&sony);
+
+    Input input{};
+    input.pad_connected = true; // Idle XInput or SDL controller.
+    apply_sony_pause_input(input);
+    CHECK(input.pad_kind == Input::GamepadKind::playstation);
+    CHECK(input.pad == (Input::up | Input::left | Input::right | Input::accept | Input::lb));
+
+    input.pad = Input::back;
+    input.pad_kind = Input::GamepadKind::xbox;
+    apply_sony_pause_input(input);
+    CHECK(input.pad == Input::back && input.pad_kind == Input::GamepadKind::xbox);
+
+    sony = {};
+    sony.connected = true;
+    set_sony_pad_for_tests(&sony);
+    input.pad = 0;
+    apply_sony_pause_input(input);
+    CHECK(input.pad == 0 && input.pad_kind == Input::GamepadKind::xbox);
+
+    input = {};
+    apply_sony_pause_input(input);
+    CHECK(input.pad_connected && input.pad_kind == Input::GamepadKind::playstation);
+    set_sony_pad_for_tests(nullptr);
+}
+#endif
+
 // The thread that looks for a device starts, ends when told to, and starts again.
 void test_reader()
 {
@@ -190,6 +227,9 @@ int main()
     test_rest();
     test_refusals();
     test_adaptor();
+#ifdef _WIN32
+    test_pause_input();
+#endif
     test_devices();
     test_reader();
     if (g_failures != 0)

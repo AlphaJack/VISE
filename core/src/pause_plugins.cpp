@@ -1005,13 +1005,12 @@ void Core::render_pause_plugins(const vise_draw_api_v1& draw, PauseInput input,
     const bool moved = input.x != state.x || input.y != state.y;
     state.x = input.x;
     state.y = input.y;
+    // Keep the last active pad's prompts when an idle virtual controller is present.
     if (input.pad != 0) {
         state.gamepad = true;
         state.pad_kind = input.pad_kind;
     } else if ((pressed & input.held) != 0 || moved || state.wheel != 0) {
         state.gamepad = false;
-    } else if (input.pad_connected && state.gamepad) {
-        state.pad_kind = input.pad_kind;
     }
 
     // ---- Full-screen VISE SETTINGS page mode --------------------------------
