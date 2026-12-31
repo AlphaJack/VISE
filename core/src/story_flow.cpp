@@ -849,8 +849,10 @@ vise_status_t VISE_CALL StoryFlow::post_node_native(void* user, NativeCallContex
     };
     if (known && !node_active)
         return refuse_and_rescan(PostNodeResult::node_inactive);
-    if (flow.op_ != Op::none || controller_busy)
+    if (flow.op_ != Op::none)
         return answer(PostNodeResult::busy);
+    if (controller_busy)
+        return refuse_and_rescan(PostNodeResult::busy);
     if (mission)
         return answer(PostNodeResult::runner_paused);
     if (known && !ticking)

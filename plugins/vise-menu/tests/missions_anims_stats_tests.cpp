@@ -737,22 +737,32 @@ void test_story_flow_layout() {
                                      [&] { std::memset(second_ctl, 0, 0x40u); },
                                      "Story Flow post blocked: multiple active story controllers");
 
-                        // F: a runner left over from before a load does not refuse every later post.
-                        // The refusals in D asked for a new scan. Let it run, so the old runner is cached.
-                        CHECK(vise::story::refresh_flow(post_host).value_or(false));
-                        visit();
+                        // F: a controller left over from before a load, paused or busy, does not refuse
+                        // every later post.
                         auto* new_ctl = fake_heap + 0x2000u;
                         auto* new_runner = fake_heap + 0x2100u;
-                        std::memcpy(new_ctl, obj_ctl, 0x40u);
-                        std::memcpy(new_runner, obj_runner, 0x28u);
-                        write_ptr(new_ctl, 0x10u, reinterpret_cast<uintptr_t>(new_runner));
-                        obj_runner[0x20u] = 0u;
-                        CHECK(vise::story::refresh_flow(post_host).value_or(false));
-                        visit();
-                        CHECK(vise::story::post_node(post_host, node, port) == Post::runner_paused);
-                        visit();
-                        CHECK(vise::story::controller_info(post_host)->runner ==
-                              reinterpret_cast<uintptr_t>(new_runner));
+                        for (const auto refusal : {Post::runner_paused, Post::busy}) {
+                            // Without the new objects, the old controller is the cached one.
+                            std::memset(new_ctl, 0, 0x40u);
+                            std::memset(new_runner, 0, 0x28u);
+                            obj_runner[0x20u] = 1u;
+                            CHECK(vise::story::refresh_flow(post_host).value_or(false));
+                            visit();
+                            CHECK(vise::story::controller_info(post_host)->runner ==
+                                  reinterpret_cast<uintptr_t>(obj_runner));
+                            std::memcpy(new_ctl, obj_ctl, 0x40u);
+                            std::memcpy(new_runner, obj_runner, 0x28u);
+                            write_ptr(new_ctl, 0x10u, reinterpret_cast<uintptr_t>(new_runner));
+                            obj_runner[0x20u] = 0u;
+                            obj_ctl[56u] = refusal == Post::busy ? 1u : 0u;
+                            CHECK(vise::story::refresh_flow(post_host).value_or(false));
+                            visit();
+                            CHECK(vise::story::post_node(post_host, node, port) == refusal);
+                            visit();
+                            CHECK(vise::story::controller_info(post_host)->runner ==
+                                  reinterpret_cast<uintptr_t>(new_runner));
+                            obj_ctl[56u] = 0u;
+                        }
                         CHECK(vise::story::post_node(post_host, node, port) == Post::queued);
 
                         // G: a program without PostNodeEvent is never called, and the queued post
