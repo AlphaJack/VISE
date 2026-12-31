@@ -14,7 +14,7 @@
 
 <br/>
 
-[English](README.md) | [Русский](README.ru.md) | [Türkçe](README.tr.md) | [한국어](README.ko.md) | **العربية**
+[English](README.md) | [Русский](README.ru.md) | [Türkçe](README.tr.md) | [한국어](README.ko.md) | **العربية** | [简体中文](README.zh-CN.md)
 
 <br/>
 
