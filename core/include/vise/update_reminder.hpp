@@ -343,8 +343,8 @@ class UpdateReminderState {
 public:
     void set_enabled(bool enabled) noexcept
     {
-        enabled_.store(enabled, std::memory_order_release);
-        if (!enabled)
+        // On both changes: a poll that raced the switch-off may have started the time again.
+        if (enabled_.exchange(enabled, std::memory_order_acq_rel) != enabled)
             external_since_.store(0u, std::memory_order_release);
     }
 
