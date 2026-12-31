@@ -2288,7 +2288,7 @@ Dx12ScreenshotResult Dx12ImGuiOverlay::capture_backbuffer_scaled(uint32_t timeou
     }
 }
 
-void Dx12ImGuiOverlay::process_pending_screenshot() noexcept
+void Dx12ImGuiOverlay::process_pending_screenshot(bool for_pre_overlay) noexcept
 {
     uint64_t job_seq = 0u;
     auto finish = [this, &job_seq](Dx12ScreenshotResult out) noexcept {
@@ -2316,6 +2316,9 @@ void Dx12ImGuiOverlay::process_pending_screenshot() noexcept
             if (!pending_screenshot_.requested || pending_screenshot_.seq == 0u) {
                 screenshot_pre_overlay_.store(false, std::memory_order_release);
                 screenshot_pending_.store(false, std::memory_order_release);
+                return;
+            }
+            if (pending_screenshot_.pre_overlay != for_pre_overlay) {
                 return;
             }
             job_seq = pending_screenshot_.seq;
@@ -6185,7 +6188,7 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
         screenshot_pre_overlay_.load(std::memory_order_acquire) &&
         renderer_ready_.load(std::memory_order_acquire) &&
         !buffers_need_recreate_) {
-        process_pending_screenshot();
+        process_pending_screenshot(true);
     }
 
     if (should_render_frame()) {
@@ -6205,7 +6208,7 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
         !screenshot_pre_overlay_.load(std::memory_order_acquire) &&
         renderer_ready_.load(std::memory_order_acquire) &&
         !buffers_need_recreate_) {
-        process_pending_screenshot();
+        process_pending_screenshot(false);
     }
 }
 

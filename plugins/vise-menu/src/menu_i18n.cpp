@@ -2909,7 +2909,7 @@ std::string translate_zh_cn_dynamic(std::string_view key) {
             if (comma == std::string_view::npos) break;
             pos = comma + 2u;
         }
-        if (cancelled) out += "（已拍图片已自动保存，下次将自动续拍）";
+        if (cancelled) out += "（已保存的预览图会保留）";
         return out;
     }
     if (key.starts_with("Cleared ") && key.ends_with(" cached preset 2D previews")) {

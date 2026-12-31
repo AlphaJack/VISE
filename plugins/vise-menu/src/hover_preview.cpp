@@ -749,7 +749,9 @@ bool HoverPreview::try_submit_vehicle(const natives::Invoker& inv,
         return true;
     }
     if (pose && transient_retry) {
-        elapsed_ = 0.0;
+        if (phase_ != Phase::Submitting) {
+            elapsed_ = 0.0;
+        }
         phase_ = Phase::Submitting;
         return true;
     }

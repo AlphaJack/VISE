@@ -13,16 +13,6 @@
 #include <functional>
 #include <string>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 namespace vise_menu {
 
 // Shared renderer for the freeze-frame studio capture curtain + centered live
@@ -42,12 +32,6 @@ inline void render_studio_capture_curtain(
     if (!dl || !snap.curtain_visible || screen_w < 64.0f || screen_h < 64.0f) {
         return;
     }
-
-#ifdef _WIN32
-    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
-        global_studio_overlay_bridge().request_cancel();
-    }
-#endif
 
     // 1. Full-screen frosted freeze-frame curtain covering the entire game viewport.
     bool curtain_drawn = false;

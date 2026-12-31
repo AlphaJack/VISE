@@ -832,7 +832,7 @@ private:
     void retire_canvas_locked(std::vector<LiveCanvas>::iterator it);
     bool flush_live_canvases(uint32_t frame_slot) noexcept;
     void release_canvas_gpu_resources() noexcept;
-    void process_pending_screenshot() noexcept;
+    void process_pending_screenshot(bool for_pre_overlay) noexcept;
     void abort_pending_screenshot(const char* reason) noexcept;
     void release_screenshot_gpu_resources() noexcept;
     void note_swapchain_color_space(int32_t color_space) noexcept;

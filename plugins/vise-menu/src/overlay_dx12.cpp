@@ -993,13 +993,14 @@ void OverlayDx12::render() {
     const MenuSettings cfg = ui_->settings();
     const bool fg = is_process_foreground();
     global_overlay_input_state().publish_from_overlay(fg, &key_down);
+    const bool studio_curtain_nav_block = global_studio_overlay_bridge().curtain_visible();
     const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
     const KbdNavActions kbd = kbd_nav.poll(
         fg,
-        ui_->is_open(),
-        ui_->is_filter_active(),
-        ui_->is_page_searchable(),
-        !ui_->filter_text().empty(),
+        ui_->is_open() || studio_curtain_nav_block,
+        !studio_curtain_nav_block && ui_->is_filter_active(),
+        !studio_curtain_nav_block && ui_->is_page_searchable(),
+        !studio_curtain_nav_block && !ui_->filter_text().empty(),
         toggle_keys[0],
         toggle_keys[1],
         menu_home_key_is_free(cfg.toggle_vk),
@@ -1010,15 +1011,14 @@ void OverlayDx12::render() {
     if (kbd.any()) {
         g_last_input_was_gamepad = false;
     }
-    if (kbd.toggle)           ui_->toggle_open();
-    if (kbd.begin_filter)     ui_->begin_filter();
-    if (kbd.clear_filter)     ui_->clear_filter();
-    const bool studio_curtain_nav_block = global_studio_overlay_bridge().curtain_visible();
     if (studio_curtain_nav_block) {
         if (kbd.back) {
             global_studio_overlay_bridge().request_cancel();
         }
     } else {
+        if (kbd.toggle)           ui_->toggle_open();
+        if (kbd.begin_filter)     ui_->begin_filter();
+        if (kbd.clear_filter)     ui_->clear_filter();
         if (kbd.up)               ui_->nav_up();
         if (kbd.down)             ui_->nav_down();
         if (kbd.left)             ui_->nav_left();
@@ -1050,7 +1050,7 @@ void OverlayDx12::render() {
     g_pad = &pad;
 
     GamepadSnapshot pad_snap{};
-    const bool pad_connected = pad.poll_snapshot(now_ms, pad_snap, ui_->is_open());
+    const bool pad_connected = pad.poll_snapshot(now_ms, pad_snap, ui_->is_open() || studio_curtain_nav_block);
     ui_->set_active_gamepad(pad_snap.kind, pad_snap.backend, pad_snap.device_name);
 
     if (fg && cfg.gamepad_enabled && pad_connected) {
@@ -1085,15 +1085,18 @@ void OverlayDx12::render() {
 
     // Publish final post-input open/filter flags to overlay swallow & IAT guard.
     const bool menu_open = ui_->is_open();
-    const bool filter_now = menu_open && ui_->is_filter_active();
-    overlay_->set_input_swallow(menu_open);
+    const bool studio_curtain_now = global_studio_overlay_bridge().curtain_visible();
+    const bool swallow_input = menu_open || studio_curtain_now;
+    const bool filter_now = menu_open && !studio_curtain_now && ui_->is_filter_active();
+    const bool lock_game_now = studio_curtain_now || cfg.lock_game_input;
+    overlay_->set_input_swallow(swallow_input);
     overlay_->set_text_input_active(filter_now);
     static HostKeyIatGuard host_keys;
     g_host_keys.store(&host_keys, std::memory_order_release);
-    host_keys.update(menu_open, filter_now, cfg.lock_game_input);
+    host_keys.update(swallow_input, filter_now, lock_game_now);
 
     // Keep the game from also acting on the menu's buttons.
-    pad.set_suppress_mask(gamepad_suppress_mask(menu_open, cfg.lock_game_input));
+    pad.set_suppress_mask(gamepad_suppress_mask(swallow_input, lock_game_now));
     if (g_pulse_until_ms != 0u) {
         const std::uint32_t tick = GetTickCount();
         if (tick < g_pulse_until_ms) {

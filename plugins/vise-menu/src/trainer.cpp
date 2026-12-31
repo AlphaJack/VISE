@@ -1492,6 +1492,7 @@ void Trainer::detach_host() {
     freecam_rot_ = {};
     freecam_vel_ = {};
     prev_freecam_ = false;
+    studio_suspended_camera_ = false;
     freecam_has_state_ = false;
     last_freecam_roll_deg_ = 0.0f;
     freecam_mouse_dragging_ = false;
@@ -1714,7 +1715,7 @@ void Trainer::on_script_tick(double dt_seconds) {
 
     const auto queue_t0 = std::chrono::steady_clock::now();
     if (inv_.ready()) {
-        if (menu_open_.load(std::memory_order_acquire) && menu_settings().lock_game_input) {
+        if (studio_capture_.active() || (menu_open_.load(std::memory_order_acquire) && menu_settings().lock_game_input)) {
             // Frame-scoped PAD actions leave the overlay's raw input readers untouched.
             static constexpr std::string_view controls[] = {
                 "INPUT_GAME_MENU_UP", "INPUT_GAME_MENU_DOWN", "INPUT_GAME_MENU_LEFT", "INPUT_GAME_MENU_RIGHT",
@@ -1809,9 +1810,11 @@ void Trainer::on_script_tick(double dt_seconds) {
     std::string open_page_for_preview;
     bool auto_capture_allowed = false;
     bool user_hide_hud_for_studio = false;
+    bool user_freeze_time_for_studio = false;
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         user_hide_hud_for_studio = misc_.hide_hud;
+        user_freeze_time_for_studio = world_.freeze_time;
         if (settings_.live_hover_previews && menu_open_.load(std::memory_order_acquire) &&
             !is_menu_search_active()) {
             hover_selection = hover_preview_selection_;
@@ -1860,7 +1863,7 @@ void Trainer::on_script_tick(double dt_seconds) {
          (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle || pending_live_dress_cleanup_.active ||
           pending_outfit_strip_.phase != OutfitStripPhase::Idle));
     hover_preview_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, preview_blocked);
-    studio_capture_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, user_hide_hud_for_studio);
+    studio_capture_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, user_hide_hud_for_studio, user_freeze_time_for_studio);
     advance_outfit_strip(ped, dt);
     {
         const auto hp = hover_preview_.debug_state();
@@ -2727,7 +2730,7 @@ void Trainer::stop_first_person_unconditionally(bool is_shutdown) {
     prev_first_person_ = false;
 }
 
-void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
+void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt, bool resume_from_studio) {
     fp_clock_sec_ += (std::isfinite(dt) && dt > 0.0) ? dt : 0.016;
 
     CameraState cst{};
@@ -2878,11 +2881,23 @@ void Trainer::apply_first_person_tick(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_CAM_FOV, fp_cam_handle_, fov);
         last_fp_fov_ = fov;
     }
+    if (resume_from_studio) {
+        inv_.call<void>(natives::hash::SET_CAM_ACTIVE, fp_cam_handle_, true);
+        inv_.call<void>(natives::hash::RENDER_SCRIPT_CAMS,
+                        true, false, static_cast<int32_t>(0), true, false, static_cast<int32_t>(0));
+    }
     fp_using_script_cam_ = true;
     prev_first_person_ = true;
 }
 
 void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
+    if (studio_capture_.active()) {
+        studio_suspended_camera_ = true;
+        return;
+    }
+    const bool resume_from_studio = studio_suspended_camera_;
+    studio_suspended_camera_ = false;
+
     CameraState cst{};
     bool noclip_active = false;
     if (runtime_ext_->tick_cache.active) {
@@ -2902,7 +2917,7 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
             !scarlett::firstperson_native_busy()) {
             return;
         }
-        apply_first_person_tick(ped, dt);
+        apply_first_person_tick(ped, dt, resume_from_studio);
         return;
     }
 
@@ -2967,6 +2982,10 @@ void Trainer::apply_camera_tick(vise::NativeHandle ped, double dt) {
         last_freecam_blur_ = blur;
         freecam_has_state_ = true;
         prev_freecam_ = true;
+    } else if (resume_from_studio && freecam_handle_ >= 0) {
+        inv_.call<void>(natives::hash::SET_CAM_ACTIVE, freecam_handle_, true);
+        inv_.call<void>(natives::hash::RENDER_SCRIPT_CAMS,
+                        true, false, static_cast<int32_t>(0), true, false, static_cast<int32_t>(0));
     }
 
     if (cst.freeze_player && !noclip_active && !pending_tp_.active && ped.valid()) {
@@ -10656,6 +10675,7 @@ void Trainer::shutdown_restore() {
         noclip_land_grace_sec_ = 0.0;
         freecam_handle_ = -1;
         prev_freecam_ = false;
+        studio_suspended_camera_ = false;
         freecam_has_state_ = false;
         freecam_frozen_ent_ = {};
         freecam_lock_has_tid_ = false;
@@ -21153,7 +21173,7 @@ MenuPage Trainer::build_settings_page() {
         "Deletes locally captured auto-snap and studio 2D preset thumbnails from plugins/vise-menu-previews.",
         [this]() {
             enqueue([this]() {
-                if (studio_capture_.active()) {
+                if (studio_capture_.active() || preset_capture_worker_.pending_save_count() > 0u) {
                     notify("Stop studio capture before clearing cached previews");
                     return;
                 }

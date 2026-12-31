@@ -306,6 +306,56 @@ void test_concurrent_preset_store_stress() {
     }
 
     CHECK(store.clear_all() == 2u + kNumWriters * kPresetsPerWriter);
+
+    // Concurrent clear_all() vs save() race: after writers & clearer finish and one final
+    // consistency check runs, every file on disk must match store.tier() (no orphan files
+    // with tier()==None, and no leftover .tmp.* files).
+    {
+        std::atomic<bool> start_clear_race{false};
+        std::vector<std::thread> race_threads;
+        for (std::uint32_t tid = 0u; tid < 3u; ++tid) {
+            race_threads.emplace_back([&, tid]() {
+                while (!start_clear_race.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (std::uint32_t i = 0u; i < 8u; ++i) {
+                    const std::uint32_t p = 0xBEEF2000u + tid * 16u + i;
+                    (void)store.save(p, pic::PresetCaptureTier::Studio, frames[tid].data());
+                }
+            });
+        }
+        race_threads.emplace_back([&]() {
+            while (!start_clear_race.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int c = 0; c < 6; ++c) {
+                (void)store.clear_all();
+                std::this_thread::yield();
+            }
+        });
+        start_clear_race.store(true, std::memory_order_release);
+        for (auto& t : race_threads) {
+            t.join();
+        }
+        ec.clear();
+        for (const auto& entry : std::filesystem::directory_iterator(tmp_dir, ec)) {
+            CHECK(!ec);
+            const std::string name = entry.path().filename().string();
+            CHECK(name.find(".tmp.") == std::string::npos);
+            if (name.size() == 12u && (name.ends_with(".jpg") || name.ends_with(".bmp"))) {
+                const std::uint32_t p = static_cast<std::uint32_t>(std::stoul(name.substr(0u, 8u), nullptr, 16));
+                CHECK(store.tier(p) == pic::PresetCaptureTier::Studio);
+            }
+        }
+        (void)store.clear_all();
+        ec.clear();
+        for (const auto& entry : std::filesystem::directory_iterator(tmp_dir, ec)) {
+            CHECK(!ec);
+            (void)entry;
+            CHECK(false); // Zero orphan files may remain after clear_all()!
+        }
+    }
+
     store.clear_directory_override();
     std::filesystem::remove_all(tmp_dir, ec);
 }

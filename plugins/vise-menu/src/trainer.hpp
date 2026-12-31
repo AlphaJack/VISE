@@ -1377,7 +1377,7 @@ private:
     void stop_noclip_unconditionally(vise::NativeHandle target, vise::NativeHandle ped);
     void apply_camera_tick(vise::NativeHandle ped, double dt);
     void stop_freecam_unconditionally(vise::NativeHandle ped);
-    void apply_first_person_tick(vise::NativeHandle ped, double dt);
+    void apply_first_person_tick(vise::NativeHandle ped, double dt, bool resume_from_studio = false);
     void stop_first_person_unconditionally(bool is_shutdown = false);
     void apply_population_tick(double dt);
     void apply_chaos_tick(vise::NativeHandle ped, double dt);
@@ -1971,6 +1971,7 @@ private:
     vise::Vec3 freecam_rot_{};
     vise::Vec3 freecam_vel_{};
     bool prev_freecam_ = false;
+    bool studio_suspended_camera_ = false;
     bool freecam_has_state_ = false;
     float last_freecam_fov_ = 60.0f;
     float last_freecam_blur_ = 0.0f;

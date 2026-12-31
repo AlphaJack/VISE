@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace vise_menu {
@@ -80,7 +81,8 @@ public:
     void tick(const natives::Invoker& inv,
               vise::NativeHandle ped,
               double dt,
-              bool user_hide_hud);
+              bool user_hide_hud,
+              bool user_freeze_time = false);
     void shutdown(const natives::Invoker& inv);
 
 private:
@@ -115,6 +117,7 @@ private:
 
     void publish_overlay();
     void drain_async_saves();
+    void poll_abandoned_tasks(const natives::Invoker& inv);
     void teardown_world(const natives::Invoker& inv);
     void delete_vehicle_handle(const natives::Invoker& inv, vise::NativeHandle& veh);
     void delete_studio_vehicle(const natives::Invoker& inv);
@@ -169,7 +172,7 @@ private:
     std::shared_ptr<const std::vector<std::uint32_t>> empty_stage_rgba_{};
     std::vector<std::uint32_t> probe_a_rgba_{};
     std::uint64_t probe_job_seq_ = 0u;
-    std::uint32_t pending_async_saves_ = 0u;
+    std::unordered_set<std::uint64_t> owned_save_seqs_{};
     std::uint32_t pending_save_preset_ = 0u;
     std::vector<std::uint32_t> pending_save_car_rgba_{};
 
@@ -177,6 +180,7 @@ private:
     bool ped_hidden_ = false;
     bool hud_hidden_ = false;
     bool saved_user_hide_hud_ = false;
+    bool saved_user_freeze_time_ = false;
     bool focus_locked_ = false;
     bool atmosphere_overridden_ = false;
     std::int32_t orig_clock_h_ = 12;
@@ -201,6 +205,8 @@ private:
     double spawning_model_wait_ = 0.0;
     std::uint32_t bay_slot_counter_ = 0u;
     scarlett::AsyncEntityTask task_{};
+    bool task_abandoned_ = false;
+    std::vector<scarlett::AsyncEntityTask> abandoned_tasks_{};
     vise::NativeHandle vehicle_{};
     std::uint64_t light_calls_ = 0u;
 };

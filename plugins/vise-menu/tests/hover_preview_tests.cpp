@@ -633,6 +633,31 @@ void test_entity_previews() {
 
     preview.shutdown(inv);
 
+    // Persistent transient failures must keep retry elapsed_ across retries and hit the 3.0s deadline.
+    {
+        Mock m2;
+        m2.model_loaded = true;
+        m2.ground_found = true;
+        m2.transient_failures_left = 1000;
+        natives::Invoker inv2;
+        inv2.bind(&m2.host);
+        HoverPreview p2({&Mock::submit, &Mock::poll});
+        auto timeout_car = kVehicle;
+        timeout_car.row = 10;
+        timeout_car.target.hash = 0xDEADBEEFu;
+        p2.select(inv2, timeout_car);
+        p2.tick(inv2, kPed, 0.0, false);
+        p2.tick(inv2, kPed, 0.221, false);
+        for (int i = 0; i < 40; ++i) {
+            p2.tick(inv2, kPed, 0.100, false); // 4.0s total > 3.0s kSubmitRetryTimeout
+        }
+        const int subs_at_stop = m2.submissions;
+        CHECK(subs_at_stop >= 2 && subs_at_stop <= 33);
+        p2.tick(inv2, kPed, 0.500, false);
+        CHECK(m2.submissions == subs_at_stop && !m2.entity_exists);
+        p2.shutdown(inv2);
+    }
+
     const auto abi = scarlett::make_weapon_object_task_call(kCoilShocker, {1, 2, 3}, 0.5f, 42u);
     CHECK(abi.ctx.arg_count == 20u && abi.ctx.args[2] == kCoilShocker);
     CHECK(abi.ctx.args[0] == 0u && abi.ctx.args[1] == 0u);
@@ -2084,6 +2109,217 @@ void test_studio_curtain_photo_booth_and_cancel_cleanup() {
         CHECK(mock.entities.empty() && mock.live_preloaded.empty());
         CHECK(mock.calls[kNativePreloadModItemAsset] == mock.calls[kNativeReleaseItemAsset]);
 
+        worker.shutdown();
+    }
+
+    // 3) Major #12 + Minor #11: An invisible vehicle hitting the 3s convergence deadline MUST fail
+    //    instead of saving blank sky as Studio, and user Freeze Time must be preserved on teardown.
+    {
+        constexpr uint32_t kInvisiblePreset = 0x77770001u;
+        Mock mock;
+        mock.model_loaded = true;
+        mock.result_ready = true;
+        mock.provide_model_dimensions = true;
+        mock.clock_paused = true;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+
+        PresetCaptureWorker worker;
+        worker.set_frame_grabber([](uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
+            w = 640u;
+            h = 360u;
+            rgba.resize(640u * 360u * 4u);
+            for (std::size_t i = 0u; i < 640u * 360u; ++i) {
+                rgba[i * 4u + 0u] = 160u;
+                rgba[i * 4u + 1u] = 200u;
+                rgba[i * 4u + 2u] = 230u;
+                rgba[i * 4u + 3u] = 255u;
+            }
+            return true;
+        });
+
+        StudioOverlayBridge bridge;
+        StudioPresetCapture studio({&Mock::submit, &Mock::poll});
+        studio.set_capture_worker(&worker);
+        studio.set_overlay_bridge(&bridge);
+
+        std::vector<StudioCaptureItem> items = {
+            {coq_hash, "coquette4", "Invetero Coquette D10", kInvisiblePreset, "Invisible Car", false, 0xC5D61E8Bu},
+        };
+        CHECK(studio.start_custom(std::move(items), true, "Invetero Coquette D10"));
+        for (int i = 0; i < 100 && !bridge.curtain_visible(); ++i) {
+            studio.tick(inv, kPed, 0.016, false, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        bridge.note_curtain_frame_rendered();
+        bridge.note_curtain_frame_rendered();
+        for (int i = 0; i < 500 && studio.active(); ++i) {
+            studio.tick(inv, kPed, 0.100, false, true);
+            if (worker.is_busy() || worker.pending_save_count() > 0u) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(!studio.active());
+        CHECK(studio.debug_state().saved == 0u && studio.debug_state().failed == 1u);
+        CHECK(art::global_preset_preview_store().tier(kInvisiblePreset) == art::PresetCaptureTier::None);
+        CHECK(mock.clock_paused); // User Freeze Time preserved across studio teardown!
+        worker.shutdown();
+    }
+
+    // 4) Minor #7 + #9: Rejected enqueue_studio_save preserves caller pixels; stale worker save
+    //    results from an earlier run never pollute a new session's saved/failed counters.
+    {
+        constexpr uint32_t kStalePreset = 0x77770002u;
+        constexpr uint32_t kFreshPreset = 0x77770003u;
+        PresetCaptureWorker worker;
+        std::vector<std::uint32_t> bad_frame(512u * 256u, 0xFF112233u);
+        CHECK(worker.enqueue_studio_save(0u, std::move(bad_frame), {}) == 0u);
+        CHECK(bad_frame.size() == 512u * 256u && bad_frame[0] == 0xFF112233u);
+
+        // Enqueue an unrelated save outside the new Studio session and wait for it to finish.
+        std::vector<std::uint32_t> stale_frame(512u * 256u, 0xFF224466u);
+        const std::uint64_t stale_seq = worker.enqueue_studio_save(kStalePreset, std::move(stale_frame), {});
+        CHECK(stale_seq != 0u);
+        for (int i = 0; i < 200 && worker.pending_save_count() > 0u; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(worker.pending_save_count() == 0u);
+
+        Mock mock;
+        mock.model_loaded = true;
+        mock.result_ready = true;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+
+        StudioOverlayBridge bridge;
+        StudioPresetCapture studio({&Mock::submit, &Mock::poll});
+        studio.set_capture_worker(&worker);
+        studio.set_overlay_bridge(&bridge);
+
+        std::vector<StudioCaptureItem> items = {
+            {coq_hash, "coquette4", "Invetero Coquette D10", kFreshPreset, "Fresh", false, 0xC5D61E8Bu},
+        };
+        CHECK(studio.start_custom(std::move(items), true, "Fresh"));
+        studio.request_cancel();
+        for (int i = 0; i < 20 && studio.active(); ++i) {
+            studio.tick(inv, kPed, 0.016, false);
+        }
+        CHECK(!studio.active());
+        CHECK(studio.debug_state().saved == 0u && studio.debug_state().failed == 0u);
+
+        worker.shutdown();
+        // Shut-down worker rejects enqueue without consuming caller's pixels.
+        std::vector<std::uint32_t> retry_frame(512u * 256u, 0xFF445566u);
+        CHECK(worker.enqueue_studio_save(kFreshPreset, std::move(retry_frame), {}) == 0u);
+        CHECK(retry_frame.size() == 512u * 256u && retry_frame[0] == 0xFF445566u);
+    }
+
+    // 5) Minor #10: A pinned spawn task left in flight by a cancelled session is isolated in
+    //    abandoned_tasks_, deleted on completion, and never assigned to the next session's item 0.
+    {
+        constexpr uint32_t kOldPreset = 0x77770010u;
+        constexpr uint32_t kNewPreset = 0x77770011u;
+        Mock mock;
+        mock.model_loaded = true;
+        mock.manual_task_completion = true;
+        mock.pin_mock_tasks = true;
+        mock.provide_model_dimensions = true;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+
+        std::atomic<int> grab_n{0};
+        PresetCaptureWorker worker;
+        worker.set_frame_grabber([&](uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
+            const int g = grab_n.fetch_add(1);
+            w = 640u;
+            h = 360u;
+            rgba.resize(640u * 360u * 4u);
+            for (std::size_t i = 0u; i < 640u * 360u; ++i) {
+                rgba[i * 4u + 0u] = 160u;
+                rgba[i * 4u + 1u] = 200u;
+                rgba[i * 4u + 2u] = 230u;
+                rgba[i * 4u + 3u] = 255u;
+            }
+            // Draw car on probes once we're past the empty stage grabs.
+            if (g >= 4) {
+                for (uint32_t y = 110u; y < 250u; ++y) {
+                    for (uint32_t x = 160u; x < 480u; ++x) {
+                        const std::size_t off = (static_cast<std::size_t>(y) * 640u + x) * 4u;
+                        rgba[off + 0u] = 40u;
+                        rgba[off + 1u] = 190u;
+                        rgba[off + 2u] = 80u;
+                    }
+                }
+            }
+            return true;
+        });
+
+        StudioOverlayBridge bridge;
+        StudioPresetCapture studio({&Mock::submit, &Mock::poll});
+        studio.set_capture_worker(&worker);
+        studio.set_overlay_bridge(&bridge);
+
+        // Session 1: let backstage submit task #1, then cancel BEFORE task #1 completes.
+        CHECK(studio.start_custom(
+            {{coq_hash, "coquette4", "Invetero Coquette D10", kOldPreset, "Old", true, 0xC5D61E8Bu}},
+            true, "Session1"));
+        for (int i = 0; i < 100 && !bridge.curtain_visible(); ++i) {
+            studio.tick(inv, kPed, 0.016, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        bridge.note_curtain_frame_rendered();
+        bridge.note_curtain_frame_rendered();
+        for (int i = 0; i < 100 && mock.submissions == 0; ++i) {
+            studio.tick(inv, kPed, 0.050, false);
+            if (worker.is_busy()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(mock.submissions == 1 && studio.has_pinned_task());
+
+        studio.request_cancel();
+        for (int i = 0; i < 20 && studio.active(); ++i) {
+            studio.tick(inv, kPed, 0.016, false);
+        }
+        CHECK(!studio.active());
+        CHECK(studio.has_pinned_task()); // Task #1 stays pinned until engine completes it.
+
+        // Session 2: start a new queue while task #1 is still in flight; resolve task #1 first,
+        // verify it is deleted (NOT assigned to Session 2 item 0), then resolve task #2.
+        CHECK(studio.start_custom(
+            {{coq_hash, "coquette4", "Invetero Coquette D10", kNewPreset, "New", true, 0xC5D61E8Bu}},
+            true, "Session2"));
+        for (int i = 0; i < 100 && !bridge.curtain_visible(); ++i) {
+            studio.tick(inv, kPed, 0.016, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        bridge.note_curtain_frame_rendered();
+        bridge.note_curtain_frame_rendered();
+
+        mock.ready_task_ids.insert(1u); // Old session's vehicle resolves now!
+        for (int i = 0; i < 100 && mock.submissions < 2; ++i) {
+            studio.tick(inv, kPed, 0.050, false);
+            if (worker.is_busy()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(mock.submissions == 2); // Session 2 submitted its own fresh vehicle (task #2)!
+        CHECK(art::global_preset_preview_store().tier(kNewPreset) == art::PresetCaptureTier::None);
+
+        mock.ready_task_ids.insert(2u);
+        for (int i = 0; i < 300 && studio.active(); ++i) {
+            studio.tick(inv, kPed, 0.050, false);
+            if (worker.is_busy() || worker.pending_save_count() > 0u) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(!studio.active() && !studio.has_pinned_task());
+        CHECK(mock.entities.empty());
+        CHECK(studio.debug_state().saved == 1u && studio.debug_state().failed == 0u);
+        CHECK(art::global_preset_preview_store().tier(kNewPreset) == art::PresetCaptureTier::Studio);
+        CHECK(art::global_preset_preview_store().tier(kOldPreset) == art::PresetCaptureTier::None);
+
+        studio.shutdown(inv);
         worker.shutdown();
     }
 

@@ -148,7 +148,7 @@ bool StudioPresetCapture::start_custom(std::vector<StudioCaptureItem> items,
     convergence_retries_ = 0u;
     curtain_job_seq_ = 0u;
     probe_job_seq_ = 0u;
-    pending_async_saves_ = 0u;
+    owned_save_seqs_.clear();
     pending_save_preset_ = 0u;
     pending_save_car_rgba_.clear();
     curtain_rgba_.reset();
@@ -192,7 +192,15 @@ void StudioPresetCapture::request_cancel() noexcept {
 }
 
 bool StudioPresetCapture::has_pinned_task() const noexcept {
-    return scarlett::async_entity_task_pinned(task_);
+    if (scarlett::async_entity_task_pinned(task_)) {
+        return true;
+    }
+    for (const auto& t : abandoned_tasks_) {
+        if (scarlett::async_entity_task_pinned(t)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 StudioPresetCapture::DebugState StudioPresetCapture::debug_state() const noexcept {
@@ -241,10 +249,12 @@ void StudioPresetCapture::drain_async_saves() {
     if (done.empty()) {
         return;
     }
+    bool any_owned = false;
     for (auto& res : done) {
-        if (pending_async_saves_ > 0u) {
-            --pending_async_saves_;
+        if (owned_save_seqs_.erase(res.seq) == 0u) {
+            continue;
         }
+        any_owned = true;
         if (res.ok) {
             ++saved_;
             if (!res.thumb_rgba.empty()) {
@@ -255,12 +265,53 @@ void StudioPresetCapture::drain_async_saves() {
             ++failed_;
         }
     }
+    if (!any_owned) {
+        return;
+    }
     const std::uint32_t done_shots = saved_ + failed_;
     if (steady_start_elapsed_ < 0.0 && done_shots >= 1u) {
         steady_start_elapsed_ = session_elapsed_;
         steady_start_shots_ = done_shots;
     }
     publish_overlay();
+}
+
+void StudioPresetCapture::poll_abandoned_tasks(const natives::Invoker& inv) {
+    auto drain_one = [&](scarlett::AsyncEntityTask& t) -> bool {
+        if (!t.active && !scarlett::async_entity_task_pinned(t)) {
+            t = {};
+            return true;
+        }
+        vise::NativeHandle spawned{};
+        bool refused = false;
+        const int rc = tasks_.poll(t, spawned, refused);
+        if (rc != 0) {
+            if (rc > 0 && entity_exists(inv, spawned)) {
+                inv.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, spawned);
+                if (entity_exists(inv, spawned)) {
+                    natives::delete_vehicle_safe(inv, spawned);
+                }
+            }
+            if (!t.active && !scarlett::async_entity_task_pinned(t)) {
+                t = {};
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (task_abandoned_) {
+        if (drain_one(task_)) {
+            task_abandoned_ = false;
+        }
+    }
+    for (auto it = abandoned_tasks_.begin(); it != abandoned_tasks_.end();) {
+        if (drain_one(*it)) {
+            it = abandoned_tasks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void StudioPresetCapture::publish_overlay() {
@@ -611,8 +662,8 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
         }
     }
 
-    // 2. Poll any in-flight async vehicle spawn task.
-    if (task_.active) {
+    // 2. Poll any in-flight async vehicle spawn task owned by this session.
+    if (task_.active && !task_abandoned_) {
         vise::NativeHandle spawned{};
         bool refused = false;
         const int poll_rc = tasks_.poll(task_, spawned, refused);
@@ -670,7 +721,7 @@ void StudioPresetCapture::pump_warm_bays(const natives::Invoker& inv, double ste
     }
 
     // 4. Submit next backstage vehicle spawn while below bay capacity.
-    while (!task_.active && warm_bays_.size() < kMaxWarmBays && spawn_cursor_ < queue_.size()) {
+    while (!task_.active && !task_abandoned_ && warm_bays_.size() < kMaxWarmBays && spawn_cursor_ < queue_.size()) {
         const auto& next = queue_[spawn_cursor_];
         if (!force_reshoot_ &&
             art::global_preset_preview_store().tier(next.preset) == art::PresetCaptureTier::Studio) {
@@ -752,7 +803,7 @@ bool StudioPresetCapture::apply_fresh_own_kit_preset(const natives::Invoker& inv
 }
 
 void StudioPresetCapture::teardown_world(const natives::Invoker& inv) {
-    if (task_.active) {
+    if (task_.active || scarlett::async_entity_task_pinned(task_)) {
         vise::NativeHandle spawned{};
         bool refused = false;
         if (tasks_.poll(task_, spawned, refused) > 0 && entity_exists(inv, spawned)) {
@@ -761,10 +812,27 @@ void StudioPresetCapture::teardown_world(const natives::Invoker& inv) {
                 natives::delete_vehicle_safe(inv, spawned);
             }
         }
-        if (task_.active) {
-            (void)scarlett::retire_async_entity_task(task_);
+        if (task_.active || scarlett::async_entity_task_pinned(task_)) {
+            constexpr std::size_t kMaxAbandonedStudioTasks = 32u;
+            if (abandoned_tasks_.size() < kMaxAbandonedStudioTasks) {
+                abandoned_tasks_.push_back(task_);
+                task_ = {};
+                task_abandoned_ = false;
+            } else if (scarlett::retire_async_entity_task(task_)) {
+                task_abandoned_ = false;
+            } else {
+                // Keep task_ pinned in place, marked abandoned so a later session
+                // can never assign its resolved entity to queue_[0].
+                task_abandoned_ = true;
+            }
+        } else {
+            task_ = {};
+            task_abandoned_ = false;
         }
+    } else {
+        task_abandoned_ = false;
     }
+    poll_abandoned_tasks(inv);
     delete_studio_vehicle(inv);
     delete_all_warm_bays(inv);
     release_all_loaded_models(inv);
@@ -787,7 +855,7 @@ void StudioPresetCapture::teardown_world(const natives::Invoker& inv) {
     if (atmosphere_overridden_) {
         inv.call<void>(natives::hash::SET_CLOCK_TIME,
                        orig_clock_h_, orig_clock_m_, std::int32_t{0}, true);
-        inv.call<void>(natives::hash::PAUSE_CLOCK, false);
+        (void)scarlett::set_clock_paused_safe(inv, saved_user_freeze_time_);
         if (orig_weather_prev_ != 0u || orig_weather_next_ != 0u) {
             inv.call<void>(natives::hash::SET_CURR_WEATHER_STATE,
                            orig_weather_prev_, orig_weather_next_,
@@ -822,7 +890,9 @@ void StudioPresetCapture::teardown_world(const natives::Invoker& inv) {
 void StudioPresetCapture::tick(const natives::Invoker& inv,
                                vise::NativeHandle ped,
                                double dt,
-                               bool user_hide_hud) {
+                               bool user_hide_hud,
+                               bool user_freeze_time) {
+    poll_abandoned_tasks(inv);
     if (phase_ == Phase::Idle) {
         return;
     }
@@ -840,7 +910,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
          phase_ == Phase::ProbeFrameA ||
          phase_ == Phase::ProbeFrameB) && probe_job_seq_ != 0u;
     if (cancelled && phase_ != Phase::Teardown && phase_ != Phase::DrainingSaves && !job_in_flight) {
-        if (pending_async_saves_ > 0u || (worker_ != nullptr && worker_->pending_save_count() > 0u)) {
+        if (!owned_save_seqs_.empty()) {
             phase_ = Phase::DrainingSaves;
             phase_elapsed_ = 0.0;
             publish_overlay();
@@ -901,6 +971,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
         } else {
             owner_ped_ = ped;
             saved_user_hide_hud_ = user_hide_hud;
+            saved_user_freeze_time_ = user_freeze_time;
             const auto player = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
             if (!finite_v3(player)) {
                 phase_ = Phase::Teardown;
@@ -926,7 +997,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
                                &orig_weather_prev_, &orig_weather_next_, &orig_weather_blend_);
                 orig_weather_frozen_ = inv.call<bool>(natives::hash::GET_WEATHER_TYPE_FROZEN);
                 inv.call<void>(natives::hash::SET_CLOCK_TIME, 11, 30, std::int32_t{0}, true);
-                inv.call<void>(natives::hash::PAUSE_CLOCK, true);
+                (void)scarlett::set_clock_paused_safe(inv, true);
                 inv.call<void>(natives::hash::SET_CURR_WEATHER_STATE,
                                kSunWeatherHash, kSunWeatherHash, 0.0f, true);
                 inv.call<void>(natives::hash::SET_WETNESS_OVERRIDE, 0.0f);
@@ -992,7 +1063,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
             break;
         }
         if (index_ >= queue_.size()) {
-            if (pending_async_saves_ > 0u || (worker_ != nullptr && worker_->pending_save_count() > 0u)) {
+            if (!owned_save_seqs_.empty()) {
                 phase_ = Phase::DrainingSaves;
                 phase_elapsed_ = 0.0;
                 publish_overlay();
@@ -1137,7 +1208,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
             if (worker_->take_probe_result(res) && res.seq == probe_job_seq_) {
                 probe_job_seq_ = 0u;
                 if (cancelled) {
-                    phase_ = (pending_async_saves_ > 0u || worker_->pending_save_count() > 0u)
+                    phase_ = !owned_save_seqs_.empty()
                                  ? Phase::DrainingSaves
                                  : Phase::Teardown;
                     phase_elapsed_ = 0.0;
@@ -1165,6 +1236,17 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
                     stage_ticks_ = 0;
                     phase_ = Phase::WaitStability;
                     phase_elapsed_ = 0.0;
+                    return;
+                }
+                if (!present) {
+                    probe_a_rgba_.clear();
+                    delete_studio_vehicle(inv);
+                    ++failed_;
+                    ++index_;
+                    prune_unused_models(inv);
+                    phase_ = Phase::NextItem;
+                    phase_elapsed_ = 0.0;
+                    publish_overlay();
                     return;
                 }
                 probe_a_rgba_ = std::move(res.rgba_512x256);
@@ -1215,7 +1297,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
             if (worker_->take_probe_result(res) && res.seq == probe_job_seq_) {
                 probe_job_seq_ = 0u;
                 if (cancelled) {
-                    phase_ = (pending_async_saves_ > 0u || worker_->pending_save_count() > 0u)
+                    phase_ = !owned_save_seqs_.empty()
                                  ? Phase::DrainingSaves
                                  : Phase::Teardown;
                     phase_elapsed_ = 0.0;
@@ -1252,14 +1334,28 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
                     phase_elapsed_ = 0.0;
                     return;
                 }
+                if (!present) {
+                    // Vehicle never materialized on stage before the convergence deadline:
+                    // fail this preset instead of saving an empty sky frame as Studio.
+                    probe_a_rgba_.clear();
+                    delete_studio_vehicle(inv);
+                    ++failed_;
+                    ++index_;
+                    prune_unused_models(inv);
+                    phase_ = Phase::NextItem;
+                    phase_elapsed_ = 0.0;
+                    publish_overlay();
+                    return;
+                }
 
-                // Converged: hand frame to dedicated async save thread and advance immediately!
+                // Converged (or visible best-effort at deadline): hand frame to dedicated async
+                // save thread and advance immediately!
                 const auto& item = queue_[index_];
                 probe_a_rgba_.clear();
                 const std::uint64_t save_seq = worker_->enqueue_studio_save(
                     item.preset, std::move(res.rgba_512x256), empty_stage_rgba_);
                 if (save_seq != 0u) {
-                    ++pending_async_saves_;
+                    owned_save_seqs_.insert(save_seq);
                     delete_studio_vehicle(inv);
                     ++index_;
                     prune_unused_models(inv);
@@ -1268,7 +1364,8 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
                     publish_overlay();
                     return;
                 }
-                // Save queue temporarily at bounded capacity: stash and retry next tick.
+                // Save queue temporarily at bounded capacity: res.rgba_512x256 is untouched;
+                // stash and retry next tick.
                 pending_save_preset_ = item.preset;
                 pending_save_car_rgba_ = std::move(res.rgba_512x256);
                 phase_ = Phase::SavingFrame;
@@ -1296,7 +1393,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
             const std::uint64_t save_seq = worker_->enqueue_studio_save(
                 pending_save_preset_, std::move(pending_save_car_rgba_), empty_stage_rgba_);
             if (save_seq != 0u) {
-                ++pending_async_saves_;
+                owned_save_seqs_.insert(save_seq);
                 pending_save_preset_ = 0u;
                 pending_save_car_rgba_.clear();
                 delete_studio_vehicle(inv);
@@ -1324,9 +1421,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
 
     if (phase_ == Phase::DrainingSaves) {
         drain_async_saves();
-        const bool all_done =
-            (pending_async_saves_ == 0u) &&
-            (worker_ == nullptr || worker_->pending_save_count() == 0u);
+        const bool all_done = owned_save_seqs_.empty();
         if (!all_done && phase_elapsed_ < kDrainSavesTimeoutSec) {
             publish_overlay();
             return;
@@ -1336,6 +1431,7 @@ void StudioPresetCapture::tick(const natives::Invoker& inv,
 
     if (phase_ == Phase::Teardown) {
         drain_async_saves();
+        owned_save_seqs_.clear();
         const std::uint32_t final_saved = saved_;
         const std::uint32_t final_skipped = skipped_;
         const std::uint32_t final_failed = failed_;
@@ -1368,9 +1464,21 @@ void StudioPresetCapture::shutdown(const natives::Invoker& inv) {
         queue_.clear();
         index_ = 0u;
         cancel_local_ = false;
+        owned_save_seqs_.clear();
         curtain_rgba_.reset();
         last_thumb_rgba_.reset();
         phase_ = Phase::Idle;
+    }
+    poll_abandoned_tasks(inv);
+    if (task_abandoned_ && scarlett::retire_async_entity_task(task_)) {
+        task_abandoned_ = false;
+    }
+    for (auto it = abandoned_tasks_.begin(); it != abandoned_tasks_.end();) {
+        if (scarlett::retire_async_entity_task(*it)) {
+            it = abandoned_tasks_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 

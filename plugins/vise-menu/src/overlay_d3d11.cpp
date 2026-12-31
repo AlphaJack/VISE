@@ -666,9 +666,12 @@ struct InputPoller {
         }
 
         const MenuSettings cfg = ui->settings();
+        const bool curtain_visible = global_studio_overlay_bridge().curtain_visible();
         const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
         const bool alt_down = vk_down(VK_MENU);
-        if (toggle.poll(toggle_keys[0], toggle_keys[1], alt_down, &vk_down)) {
+        if (curtain_visible) {
+            toggle.reset();
+        } else if (toggle.poll(toggle_keys[0], toggle_keys[1], alt_down, &vk_down)) {
             last_input_was_gamepad = false;
             ui->toggle_open();
         }
@@ -680,11 +683,11 @@ struct InputPoller {
 
         if (cfg.gamepad_enabled && pad_connected) {
             const GamepadNavActions pad = gamepad.poll_snapshot(
-                pad_snap, ui->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
+                pad_snap, ui->is_open() || curtain_visible, cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
             if (pad.any()) {
                 last_input_was_gamepad = true;
             }
-            if (global_studio_overlay_bridge().curtain_visible()) {
+            if (curtain_visible) {
                 if (pad.back) {
                     global_studio_overlay_bridge().request_cancel();
                 }
@@ -705,7 +708,7 @@ struct InputPoller {
             gamepad.reset_all();
         }
 
-        if (global_studio_overlay_bridge().curtain_visible()) {
+        if (curtain_visible) {
             if (back.poll(vk_down(VK_ESCAPE) || vk_down(VK_BACK), now_ms, false)) {
                 global_studio_overlay_bridge().request_cancel();
             }
@@ -2317,10 +2320,13 @@ void OverlayD3D11::thread_main() {
             ui_->apply_open_request(target_ready);
             (void)ui_->apply_dev_actions(game_foreground);
         });
+        const bool studio_curtain_active = global_studio_overlay_bridge().curtain_visible();
         const bool menu_open_now = ui_->is_open();
-        host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active(),
-                              ui_->settings().lock_game_input);
-        xinput.set_suppress_mask(gamepad_suppress_mask(menu_open_now, ui_->settings().lock_game_input));
+        const bool lock_input_now = menu_open_now || studio_curtain_active;
+        const bool lock_game_now = studio_curtain_active || ui_->settings().lock_game_input;
+        host_key_guard.update(lock_input_now, menu_open_now && !studio_curtain_active && ui_->is_filter_active(),
+                              lock_game_now);
+        xinput.set_suppress_mask(gamepad_suppress_mask(lock_input_now, lock_game_now));
         const bool hud_poll_due =
             (last_hud_poll == Clock::time_point{}) ||
             menu_open_now || prev_menu_open || last_any_content ||
@@ -2348,7 +2354,6 @@ void OverlayD3D11::thread_main() {
         } else {
             external_hud.clear();
         }
-        const bool studio_curtain_active = global_studio_overlay_bridge().curtain_visible();
         const bool any_content = menu_any_content || external_hud.has_commands() || studio_curtain_active;
         const bool ready_for_passive =
             graphics_ready || studio_curtain_active ||

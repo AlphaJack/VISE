@@ -73,10 +73,11 @@ public:
 
     // Non-blocking fire-and-forget async studio save on a dedicated save thread so
     // cyclorama compositing + WIC JPEG encoding never stall the capture state machine.
-    // Returns seq > 0 when queued, or 0 when the bounded queue is full or shutting down.
+    // Returns seq > 0 when queued (moving car_rgba_512x256), or 0 when the bounded
+    // queue is full or shutting down (leaving car_rgba_512x256 intact for retry).
     [[nodiscard]] std::uint64_t enqueue_studio_save(
         std::uint32_t preset,
-        std::vector<std::uint32_t> car_rgba_512x256,
+        std::vector<std::uint32_t>&& car_rgba_512x256,
         std::shared_ptr<const std::vector<std::uint32_t>> empty_stage_512x256);
     [[nodiscard]] std::size_t pending_save_count() const noexcept;
     void drain_save_results(std::vector<PresetCaptureResult>& out);

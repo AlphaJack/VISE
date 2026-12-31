@@ -303,7 +303,7 @@ std::uint64_t PresetCaptureWorker::request_save_studio_frame(
 
 std::uint64_t PresetCaptureWorker::enqueue_studio_save(
     std::uint32_t preset,
-    std::vector<std::uint32_t> car_rgba_512x256,
+    std::vector<std::uint32_t>&& car_rgba_512x256,
     std::shared_ptr<const std::vector<std::uint32_t>> empty_stage_512x256) {
     constexpr std::size_t kExpected =
         static_cast<std::size_t>(art::PresetPreviewStore::kWidth) *

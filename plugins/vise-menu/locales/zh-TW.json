@@ -659,7 +659,7 @@
   "studio.desc.all_captured": "全部 {0} 個載具預設均已完成棚拍。按 Enter 將在高空純淨攝影棚重新拍攝全部預設（期間暫停操作並覆上定格幕布，按 Esc 或手把 B 可隨時中止）。",
   "studio.toast.started": "開始棚拍：待拍 {0} 項（已略過 {1} 項），按 Esc 或手把 B 可隨時中止。",
   "studio.toast.done": "棚拍完成：{0}",
-  "studio.toast.cancelled": "棚拍已中止：{0}（已拍圖片已自動儲存，下次將自動續拍）",
+  "studio.toast.cancelled": "棚拍已中止：{0}（已儲存的預覽圖會保留）",
   "studio.toast.part_saved": "已儲存 {0} 項",
   "studio.toast.part_skipped": "已略過 {0} 項",
   "studio.toast.part_failed": "失敗 {0} 項",

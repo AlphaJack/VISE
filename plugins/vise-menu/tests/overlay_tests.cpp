@@ -4,6 +4,7 @@
 #include "../src/external_hud_images_dx11.hpp"
 #include <vise/external_hud_images.hpp>
 #include <fstream>
+#include "../src/input_nav.hpp"
 #include "../src/menu_ui.hpp"
 #include "../src/overlay_boot_wait.hpp"
 #include "../src/overlay_d3d11.hpp"
@@ -648,6 +649,36 @@ void test_studio_curtain_cjk_fallback_and_null_provider() {
     ImGui::EndFrame();
 
     ImGui::DestroyContext(ctx);
+
+    // 5. Curtain input poller invariants (#5, #6, #13):
+    //    - Gamepad B cancels when menu is closed but curtain is visible (open || curtain_visible).
+    //    - Keyboard Escape cancels when foreground + curtain visible even if menu is closed,
+    //      and produces NO cancel action when the game is NOT in the foreground.
+    {
+        vise_menu::GamepadNavPoller pad_nav;
+        vise_menu::GamepadSnapshot b_down{};
+        b_down.connected = true;
+        b_down.buttons = vise_menu::kPadBtnEast;
+        const auto act_closed_no_curtain = pad_nav.poll_snapshot(
+            b_down, /*menu_open=*/false, true, 0, 80);
+        CHECK(!act_closed_no_curtain.back);
+        const auto act_closed_with_curtain = pad_nav.poll_snapshot(
+            b_down, /*menu_open=*/false || /*curtain_visible=*/true, true, 0, 100);
+        CHECK(act_closed_with_curtain.back);
+
+        vise_menu::KbdNavPoller kbd_nav;
+        auto esc_only = [](int vk) noexcept { return vk == VK_ESCAPE; };
+        auto no_char = [](int, bool, bool) noexcept { return vise_menu::FilterKeyText{}; };
+        const auto kbd_bg = kbd_nav.poll(
+            /*foreground=*/false, /*menu_open=*/true, false, false, false,
+            VK_F4, 0, true, 100, esc_only, no_char);
+        CHECK(!kbd_bg.back);
+        const auto kbd_fg_curtain = kbd_nav.poll(
+            /*foreground=*/true, /*menu_open=*/false || /*curtain_visible=*/true,
+            false, false, false, VK_F4, 0, true, 120, esc_only, no_char);
+        CHECK(kbd_fg_curtain.back);
+    }
+
     i18n.set_locales_dir(prev_locales_dir);
     i18n.refresh_locales();
     (void)i18n.set_language(prev_lang);

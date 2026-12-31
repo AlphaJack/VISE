@@ -1054,6 +1054,7 @@ struct PresetPreviewStore::Impl {
     bool has_override = false;
     std::filesystem::path dir_override{};
     bool scanned = false;
+    std::uint64_t clear_epoch = 0u;
     std::atomic<std::uint32_t> rev_counter{1u};
     std::unordered_map<std::uint32_t, Entry> index{};
     std::list<HotFrame> hot_frames{};
@@ -1140,6 +1141,7 @@ void PresetPreviewStore::set_directory_override(std::filesystem::path dir) {
     st.scanned = false;
     st.index.clear();
     st.hot_frames.clear();
+    ++st.clear_epoch;
     st.rev_counter.fetch_add(1u, std::memory_order_acq_rel);
 }
 
@@ -1151,6 +1153,7 @@ void PresetPreviewStore::clear_directory_override() {
     st.scanned = false;
     st.index.clear();
     st.hot_frames.clear();
+    ++st.clear_epoch;
     st.rev_counter.fetch_add(1u, std::memory_order_acq_rel);
 }
 
@@ -1244,11 +1247,13 @@ bool PresetPreviewStore::save(std::uint32_t preset,
         return false;
     }
     std::filesystem::path dir;
+    std::uint64_t start_clear_epoch = 0u;
     {
         auto& st = impl();
         std::lock_guard<std::mutex> lk(st.mutex);
         st.ensure_scanned_locked();
         dir = st.resolve_dir_locked();
+        start_clear_epoch = st.clear_epoch;
         // Never downgrade a Studio capture to an AutoSnap.
         const auto it = st.index.find(preset);
         if (it != st.index.end() &&
@@ -1310,6 +1315,13 @@ bool PresetPreviewStore::save(std::uint32_t preset,
     auto& st = impl();
     std::lock_guard<std::mutex> lk(st.mutex);
     st.ensure_scanned_locked();
+
+    // If clear_all() or a directory switch ran while this frame was encoding,
+    // discard the temp file so an invalidated save cannot resurrect cleared data.
+    if (st.clear_epoch != start_clear_epoch) {
+        cleanup_tmp();
+        return false;
+    }
 
     // Re-check under st.mutex: never let an in-flight AutoSnap overwrite or
     // resurrect .auto.* files after a concurrent Studio save has landed.
@@ -1456,11 +1468,8 @@ bool PresetPreviewStore::load(std::uint32_t preset,
 
 std::size_t PresetPreviewStore::clear_all() {
     auto& st = impl();
-    std::filesystem::path dir;
-    {
-        std::lock_guard<std::mutex> lk(st.mutex);
-        dir = st.resolve_dir_locked();
-    }
+    std::lock_guard<std::mutex> lk(st.mutex);
+    const std::filesystem::path dir = st.resolve_dir_locked();
 
     std::size_t removed = 0u;
     std::error_code ec;
@@ -1486,10 +1495,10 @@ std::size_t PresetPreviewStore::clear_all() {
         }
     }
 
-    std::lock_guard<std::mutex> lk(st.mutex);
     st.index.clear();
     st.hot_frames.clear();
     st.scanned = true;
+    ++st.clear_epoch;
     st.rev_counter.fetch_add(1u, std::memory_order_acq_rel);
     return removed;
 }
