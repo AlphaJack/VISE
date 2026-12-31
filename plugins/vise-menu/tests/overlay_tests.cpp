@@ -85,7 +85,18 @@ void test_external_image_cache_drops_old_canvases() {
         CHECK(texture != 0 && cache.resolve(device.Get(), id) != 0);
         CHECK(cache.resolve(device.Get(), kept) == texture);
     }
-    CHECK(cache.resource_count() <= 97u);
+    CHECK(cache.resource_count() <= 81u);
+
+    // One draw list may use more canvases than can be live at once.
+    std::vector<uint32_t> many;
+    external_hud_begin_canvas_frame();
+    for (int i = 0; i < 200; ++i) {
+        many.push_back(external_hud_create_canvas(8u, 8u));
+        CHECK(external_hud_destroy_canvas(many.back()));
+    }
+    cache.begin_frame();
+    for (const auto id : many)
+        CHECK(cache.resolve(device.Get(), id) != 0);
     CHECK(external_hud_destroy_canvas(kept));
 }
 

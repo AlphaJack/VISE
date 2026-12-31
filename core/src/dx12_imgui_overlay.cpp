@@ -924,11 +924,11 @@ void VISE_CALL bridge_draw_text_ex(void*, float x, float y, const char* text,
 
 uint32_t VISE_CALL bridge_create_canvas(void*, uint32_t width, uint32_t height)
 {
-    if (current_external_hud_capture() != nullptr ||
-        external_hud_buffer().is_external_active(frame_gen_shared_slots_restored()))
-        return external_hud_create_canvas(width, height);
-    if (g_active_overlay == nullptr)
-        return 0u;
+    // An installed DX12 overlay keeps its canvases while it is idle: it cannot draw external ones.
+    if (g_active_overlay == nullptr) {
+        return external_hud_buffer().is_external_active(frame_gen_shared_slots_restored())
+                   ? external_hud_create_canvas(width, height) : 0u;
+    }
     try {
         return g_active_overlay->create_canvas(width, height);
     } catch (...) {
