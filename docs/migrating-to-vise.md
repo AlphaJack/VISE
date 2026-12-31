@@ -18,7 +18,7 @@ You do **not** have to rewrite working mods on day one. VISE runs existing **Vic
 2. Drop your unmodified ViceHook `.asi` into `plugins/`.
 3. `vise_core.dll` preloads and binds `ViceHook.dll` to VISE Core ABI 1.6 before scanning `plugins/`, so Windows resolves your `.asi`'s `ViceHook.dll` imports directly to VISE's bridge.
 
-The bridge exposes the ViceHook 0.10.1 C ABI (77 exports, `getHookVersion` = `0x000A01`), including `ViceHookOnLoad` support for VISE-managed plugins. Run game natives from a registered script fiber. For 1.0.2.1 mission replay and the limits of story graph command support, see the [ViceHook export and command tables](compat-layer.md#1-vicehook-vicehookdll--vicehooklib).
+The bridge exposes the ViceHook 0.38.1 C ABI (363 exports, `getHookVersion` = `0x002601`), including `ViceHookOnLoad` support for VISE-managed plugins. Run game natives from a registered script fiber. Resolve new imports by name and check `getHookFeature` before using gravity or audio. For hotkey capture, call `passHookKeys(1000)` while the picker is active and `passHookKeys(0)` on exit. For 1.0.2.1 mission replay and the limits of story graph command support, see the [ViceHook export and command tables](compat-layer.md#1-vicehook-vicehookdll--vicehooklib).
 4. Reference source template: [`examples/compat-vicehook-sample/`](../examples/compat-vicehook-sample/README.md) (`sdk/compat/vicehook/`).
 
 ### Incremental C++ Migration Helper

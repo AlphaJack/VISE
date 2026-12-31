@@ -969,6 +969,9 @@ void HoverPreview::release_appearance(const natives::Invoker& inv) {
 }
 
 void HoverPreview::select(const natives::Invoker& inv, HoverPreviewSelection selection) {
+    if (selection.target.kind == HoverPreviewKind::None || selection.target.hash == 0u) {
+        selection = {};
+    }
     if (selection == selection_) {
         return;
     }
@@ -1285,6 +1288,12 @@ void HoverPreview::tick(const natives::Invoker& inv, vise::NativeHandle ped, dou
     poll_deferred_collections(inv, dt);
     poll_abandoned_tasks(inv);
     const auto target = selection_.target;
+    // Selection changes already released the entity. Drain late results without
+    // restarting debounce or running gameplay checks on idle rows.
+    if (target.kind == HoverPreviewKind::None && !owner_.valid() && !entity_.valid()) {
+        poll_entity(inv);
+        return;
+    }
     const bool ready = !activated_ && !blocked && target.kind != HoverPreviewKind::None &&
                        gameplay_ped_ready(inv, ped);
     if (!ready || !same_ped(ped, owner_)) {

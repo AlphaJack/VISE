@@ -686,6 +686,23 @@ pub fn replace_target_from_source_attempts(
     ))
 }
 
+fn helper_args(pid: u32, current_exe: &Path, updater_exe: &Path) -> [std::ffi::OsString; 7] {
+    [
+        std::ffi::OsString::from("--apply-self-update"),
+        std::ffi::OsString::from("--parent-pid"),
+        std::ffi::OsString::from(pid.to_string()),
+        std::ffi::OsString::from("--target"),
+        current_exe.as_os_str().to_owned(),
+        std::ffi::OsString::from("--source"),
+        updater_exe.as_os_str().to_owned(),
+    ]
+}
+
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+const HELPER_FLAGS: u32 = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
+
 fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(exe);
@@ -697,10 +714,7 @@ fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String>
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+        command.creation_flags(HELPER_FLAGS);
     }
     command
         .spawn()
@@ -809,15 +823,7 @@ pub fn launch_self_update_helper(staged_dir: &Path) -> ViseResult<()> {
                 e
             ))
         })?;
-        let args = [
-            std::ffi::OsString::from("--apply-self-update"),
-            std::ffi::OsString::from("--parent-pid"),
-            std::ffi::OsString::from(pid.to_string()),
-            std::ffi::OsString::from("--target"),
-            current_exe.as_os_str().to_owned(),
-            std::ffi::OsString::from("--source"),
-            updater_exe.as_os_str().to_owned(),
-        ];
+        let args = helper_args(pid, &current_exe, &updater_exe);
         if let Err(err) = spawn_detached(&updater_exe, &args) {
             let _ = fs::remove_file(&updater_exe);
             return Err(ViseError::update(err));
@@ -969,6 +975,20 @@ mod tests {
         let err = stage_manager_update(&release, tmp.path()).unwrap_err();
         assert!(err.message.contains("newer"));
         assert!(!tmp.path().join("self-update").exists());
+    }
+
+    #[test]
+    fn helper_command_roundtrip_without_detached_process() {
+        let target = Path::new("Manager Folder/manager.exe");
+        let source = updater_exe_path_for_pid(4321);
+        let mut argv = vec!["manager.exe".to_owned()];
+        argv.extend(helper_args(4321, target, &source).map(|a| a.into_string().unwrap()));
+        assert_eq!(argv[1], "--apply-self-update");
+        let parsed = parse_apply_self_update_args(&argv).unwrap();
+        assert_eq!(parsed.parent_pid, 4321);
+        assert_eq!(parsed.target, target);
+        assert_eq!(parsed.source, source);
+        assert_eq!(HELPER_FLAGS & 0x0000_0008, 0);
     }
 
     #[test]

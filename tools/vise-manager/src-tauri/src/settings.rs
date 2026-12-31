@@ -22,6 +22,8 @@ pub struct ManagerSettings {
     pub last_runner: String,
     #[serde(default)]
     pub custom_runners: Vec<String>,
+    #[serde(default)]
+    pub ignored_runner_keys: Vec<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
@@ -53,6 +55,7 @@ impl Default for ManagerSettings {
             game_dir: String::new(),
             last_runner: String::new(),
             custom_runners: Vec::new(),
+            ignored_runner_keys: Vec::new(),
             theme: DEFAULT_THEME.to_string(),
             window_geometry: String::new(),
             export_dir: String::new(),

@@ -5,11 +5,15 @@
 #include <vise/external_hud_images.hpp>
 #include <fstream>
 #include "../src/menu_ui.hpp"
+#include "../src/overlay_boot_wait.hpp"
 #include "../src/overlay_d3d11.hpp"
 #include "../src/studio_overlay_render.hpp"
+#include "staged_core.hpp"
 
+#include <vise/dx12_hook_discovery.hpp>
 #include <vise/dx12_imgui_overlay.hpp>
 #include <vise/external_hud.hpp>
+#include <vise/vise_ini_path.hpp>
 
 #include <imgui.h>
 
@@ -650,9 +654,104 @@ void test_studio_curtain_cjk_fallback_and_null_provider() {
     std::filesystem::remove_all(tmp_locales, ec);
 }
 
+void test_menu_window_ini() {
+    using vise_menu::overlay_popup_suppressed;
+    using vise_menu::parse_menu_window_ini;
+
+    const auto defaults = parse_menu_window_ini("[vise]\ntick_hz = 60\n");
+    CHECK(defaults.enable_overlay && !defaults.menu_window_hidden);
+    CHECK(!overlay_popup_suppressed(false, defaults));
+    CHECK(!overlay_popup_suppressed(true, defaults));
+
+    for (const char* text : {"[vise]\nmenu_window = hidden\n", "[VISE]\r\nMenu_Window=OFF ; note\r\n",
+                             "menu_window = none"}) {
+        const auto hidden = parse_menu_window_ini(text);
+        CHECK(hidden.menu_window_hidden);
+        CHECK(overlay_popup_suppressed(false, hidden));
+        CHECK(overlay_popup_suppressed(true, hidden));
+    }
+    CHECK(!parse_menu_window_ini("[luau]\nmenu_window = hidden\n").menu_window_hidden);
+
+    // enable_overlay = false hides the popup under Wine only.
+    const auto no_overlay = parse_menu_window_ini("[vise]\nenable_overlay = false\n");
+    CHECK(!no_overlay.enable_overlay);
+    CHECK(!overlay_popup_suppressed(false, no_overlay));
+    CHECK(overlay_popup_suppressed(true, no_overlay));
+
+    // A suppressed popup ignores HUD content and still shows the open menu.
+    using vise_menu::overlay_hwnd_should_show;
+    CHECK(overlay_hwnd_should_show(false, true, true, false, false));
+    CHECK(!overlay_hwnd_should_show(false, true, true, false, true));
+    CHECK(overlay_hwnd_should_show(true, true, true, false, true));
+}
+
+void test_vise_ini_path_order() {
+    using vise::core::pick_vise_ini_path;
+    using vise_menu_tests::write_text;
+
+    const vise_menu_tests::TempRoot root;
+    const auto exe_dir = root.path() / L"native";
+    std::error_code ec;
+    CHECK(std::filesystem::create_directories(exe_dir, ec));
+    const auto core = root.path() / L"vise_core.dll";
+    const auto exe = exe_dir / L"game.exe";
+    const auto core_ini = root.path() / L"vise.ini";
+    const auto exe_ini = exe_dir / L"vise.ini";
+
+    // Neither file: where vise_core would read it.
+    CHECK(pick_vise_ini_path(core, exe) == core_ini);
+    CHECK(pick_vise_ini_path({}, exe) == exe_ini);
+    CHECK(pick_vise_ini_path({}, {}).empty());
+
+    CHECK(write_text(exe_ini, "[vise]\n"));
+    CHECK(pick_vise_ini_path(core, exe) == exe_ini);
+
+    // Both: the one vise_core loaded.
+    CHECK(write_text(core_ini, "[vise]\n"));
+    CHECK(pick_vise_ini_path(core, exe) == core_ini);
+    CHECK(pick_vise_ini_path({}, exe) == exe_ini);
+
+    CHECK(std::filesystem::remove(exe_ini, ec));
+    CHECK(pick_vise_ini_path(core, exe) == core_ini);
+    CHECK(pick_vise_ini_path({}, exe) == exe_ini);
+
+    // A folder of that name is not a config file.
+    CHECK(std::filesystem::remove(core_ini, ec));
+    CHECK(std::filesystem::create_directory(core_ini, ec));
+    CHECK(write_text(exe_ini, "[vise]\n"));
+    CHECK(pick_vise_ini_path(core, exe) == exe_ini);
+}
+
+void test_overlay_reads_the_ini_vise_core_loaded() {
+    const vise_menu_tests::StagedCore core;
+    CHECK(core.loaded());
+    CHECK(vise_menu_tests::write_text(core.ini(),
+                                      "[vise]\n"
+                                      "menu_window = hidden\n"
+                                      "enable_overlay = false\n"
+                                      "overlay_defer_until_ready = false\n"
+                                      "overlay_init_delay_ms = 1234\n"
+                                      "frame_gen_compat = safe\n"));
+    std::error_code ec;
+    CHECK(std::filesystem::equivalent(vise::core::find_vise_ini_path(), core.ini(), ec));
+
+    const auto window = vise_menu::load_menu_window_ini();
+    CHECK(window.menu_window_hidden);
+    CHECK(!window.enable_overlay);
+
+    const auto boot = vise_menu::OverlayBootWait::capture();
+    CHECK(!boot.policy.defer_until_ready);
+    CHECK(boot.policy.init_delay_ms == 1234u);
+
+    using vise::core::FrameGenCompatMode;
+    CHECK(vise::core::resolve_frame_gen_mode(FrameGenCompatMode::automatic) == FrameGenCompatMode::safe);
+}
+
 } // namespace
 
 int main() {
+    test_menu_window_ini();
+    test_vise_ini_path_order();
     test_external_image_gpu_cache();
     test_worker_exit_callback_runs_once_per_worker();
     test_no_exit_callback_is_fine();
@@ -660,6 +759,8 @@ int main() {
     test_external_hud_client_and_imgui_render();
     test_dx12_bridge_and_public_api_external_hud_routing();
     test_studio_curtain_cjk_fallback_and_null_provider();
+    // Last: a loaded vise_core.dll makes the overlay worker wait for a game.
+    test_overlay_reads_the_ini_vise_core_loaded();
     if (g_failures > 0) {
         std::fprintf(stderr, "vise_menu_overlay_tests FAILED (%d failure(s))\n", g_failures);
         return 1;

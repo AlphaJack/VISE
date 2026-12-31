@@ -2,6 +2,7 @@
 #include <vicehook/main.h>
 #include <cstdint>
 namespace vise::compat {
+bool audio_ready();
 int audio_play(const wchar_t* path, Vector3 pos, float range, float volume, bool loop, HMODULE owner);
 int audio_error(char* out, int cap);
 bool audio_stop(int id);

@@ -2,6 +2,7 @@
 
 #include "hid_gamepad.hpp"
 #include "input_nav.hpp"
+#include "filter_keyboard.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 #include "menu_ui.hpp"
@@ -217,12 +218,14 @@ private:
 using HostGetAsyncKeyStateFn = SHORT(WINAPI*)(int);
 std::atomic<bool> g_host_menu_open{false};
 std::atomic<bool> g_host_filter_active{false};
+std::atomic<bool> g_host_lock_game_input{false};
 std::atomic<HostGetAsyncKeyStateFn> g_host_original{nullptr};
 
 SHORT WINAPI hooked_host_get_async_key_state(int vkey) {
     if (vkey >= 0 && g_host_menu_open.load(std::memory_order_acquire) &&
         should_suppress_game_vk(static_cast<std::uint32_t>(vkey), true,
-                                g_host_filter_active.load(std::memory_order_acquire))) {
+                                g_host_filter_active.load(std::memory_order_acquire),
+                                g_host_lock_game_input.load(std::memory_order_acquire))) {
         return 0;
     }
     const auto original = g_host_original.load(std::memory_order_acquire);
@@ -237,7 +240,8 @@ public:
     HostKeyIatGuard() { install(); }
     ~HostKeyIatGuard() { uninstall(); }
 
-    void update(bool menu_open, bool filter_active) noexcept {
+    void update(bool menu_open, bool filter_active, bool lock_game_input = false) noexcept {
+        g_host_lock_game_input.store(lock_game_input, std::memory_order_release);
         g_host_menu_open.store(menu_open, std::memory_order_release);
         g_host_filter_active.store(filter_active, std::memory_order_release);
     }
@@ -445,40 +449,6 @@ XInputPad* g_pad = nullptr;
 std::uint32_t g_pulse_until_ms = 0;
 std::uint16_t g_pulse_left = 0;
 std::uint16_t g_pulse_right = 0;
-
-// Translate a virtual key using the active Windows keyboard layout (supporting
-// Shift, AltGr, CapsLock, '@' / '_', and international layouts), with a US-QWERTY
-// fallback when ToUnicode produces no character.
-char filter_char_for(int vk, bool shift, bool altgr) noexcept {
-    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
-        return static_cast<char>('0' + (vk - VK_NUMPAD0));
-    }
-    BYTE key_state[256]{};
-    if (shift) {
-        key_state[VK_SHIFT] = 0x80u;
-        key_state[VK_LSHIFT] = 0x80u;
-    }
-    if (altgr) {
-        key_state[VK_CONTROL] = 0x80u;
-        key_state[VK_LCONTROL] = 0x80u;
-        key_state[VK_MENU] = 0x80u;
-        key_state[VK_RMENU] = 0x80u;
-    }
-    if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
-        key_state[VK_CAPITAL] = 0x01u;
-    }
-    wchar_t buf[4]{};
-    const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
-    // Flag 0x04 preserves kernel dead-key state on Windows 10 1607+.
-    const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 4, 0x04u);
-    if (n == 1 && buf[0] >= 0x20 && buf[0] <= 0x7E) {
-        return static_cast<char>(buf[0]);
-    }
-    if (n < 0) {
-        return '\0';
-    }
-    return altgr ? '\0' : fallback_filter_char_us(vk, shift);
-}
 
 bool is_process_foreground() noexcept {
     const HWND fg = GetForegroundWindow();
@@ -743,10 +713,11 @@ OverlayDx12::~OverlayDx12() {
 }
 
 bool OverlayDx12::start(MenuUi* ui,
+                        Dx12HookPolicy policy,
                         std::function<HudState()> hud_provider,
                         std::function<void()> on_quick_waypoint,
                         std::function<void()> on_worker_exit,
-                        std::function<void()> on_install_failed) {
+                        std::function<void(std::uint32_t)> on_install_failed) {
     if (!ui || installer_.joinable() || running_.load(std::memory_order_acquire)) {
         return false;
     }
@@ -828,6 +799,7 @@ bool OverlayDx12::start(MenuUi* ui,
     cfg.enable_insert_toggle = false;
     cfg.enable_f2_toggle = false;
     cfg.use_default_window = has_status_toggle;
+    cfg.in_process_overlay_required = dx12_overlay_required(policy);
 
     if (has_status_toggle) {
         const char* key = key_buf;
@@ -864,13 +836,14 @@ bool OverlayDx12::start(MenuUi* ui,
                                       std::stop_token stop) {
             OverlayBootWait boot = OverlayBootWait::capture();
             bool installed = false;
+            HRESULT hr = E_FAIL;
             try {
                 while (!stop.stop_requested()) {
                     if (!boot.settled() || !vise::core::dx12_overlay_ready()) {
                         Sleep(50);
                         continue;
                     }
-                    const HRESULT hr = overlay_->install_auto_hook(cfg);
+                    hr = overlay_->install_auto_hook(cfg);
                     if (SUCCEEDED(hr)) {
                         running_.store(true, std::memory_order_release);
                         installed = true;
@@ -899,7 +872,7 @@ bool OverlayDx12::start(MenuUi* ui,
             discard();
             if (!stop.stop_requested() && failed) {
                 try {
-                    failed();
+                    failed(static_cast<std::uint32_t>(hr));
                 } catch (...) {
                 }
             }
@@ -1032,7 +1005,7 @@ void OverlayDx12::render() {
         menu_home_key_is_free(cfg.toggle_vk),
         now_ms,
         [](int vk) noexcept { return key_down(vk); },
-        [](int vk, bool shift, bool altgr) noexcept { return filter_char_for(vk, shift, altgr); });
+        filter_key_text);
 
     if (kbd.any()) {
         g_last_input_was_gamepad = false;
@@ -1065,7 +1038,7 @@ void OverlayDx12::render() {
             }
         }
         for (int i = 0; i < kbd.filter_char_count; ++i) {
-            ui_->filter_push_char(kbd.filter_chars[i]);
+            ui_->filter_push_utf8(kbd.filter_chars[i].view());
         }
     }
 
@@ -1117,7 +1090,7 @@ void OverlayDx12::render() {
     overlay_->set_text_input_active(filter_now);
     static HostKeyIatGuard host_keys;
     g_host_keys.store(&host_keys, std::memory_order_release);
-    host_keys.update(menu_open, filter_now);
+    host_keys.update(menu_open, filter_now, cfg.lock_game_input);
 
     // Keep the game from also acting on the menu's buttons.
     pad.set_suppress_mask(gamepad_suppress_mask(menu_open, cfg.lock_game_input));

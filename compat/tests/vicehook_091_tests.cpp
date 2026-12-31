@@ -1,5 +1,5 @@
 #include <vicehook/main.h>
-#include <vise/compat/vicehook_v010.h>
+#include <vise/compat/vicehook_v038.h>
 #include <vise/compat/vicehook_host.hpp>
 #include <vise/object_spawn.hpp>
 #include <vise/ped_spawn.hpp>
@@ -25,9 +25,62 @@
 #include <thread>
 #include <vector>
 
+#include "../vicehook/src/gravity_signatures.hpp"
+#include <sstream>
+
 namespace {
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); return 1; } } while (false)
+
+// Sparse PE with real rel32 links. Keep the pool unready so no fixture bytes can execute.
+struct GravityFixture {
+    static constexpr DWORD size = 0xB06D000;
+    unsigned char* image = static_cast<unsigned char*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_READWRITE));
+    ~GravityFixture() { if (image) VirtualFree(image, 0, MEM_RELEASE); }
+
+    bool install()
+    {
+        if (!image || !VirtualAlloc(image, 4096, MEM_COMMIT, PAGE_READWRITE)) return false;
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(image);
+        dos->e_magic = IMAGE_DOS_SIGNATURE;
+        dos->e_lfanew = 128;
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image + 128);
+        nt->Signature = IMAGE_NT_SIGNATURE;
+        nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+        nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+        nt->FileHeader.TimeDateStamp = 1794606036;
+        nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+        nt->OptionalHeader.SizeOfImage = size;
+        auto* sections = IMAGE_FIRST_SECTION(nt);
+        auto write = [&](DWORD offset, const char* pattern) {
+            const DWORD page = offset & ~4095u;
+            if (!VirtualAlloc(image + page, 4096, MEM_COMMIT, PAGE_READWRITE)) return false;
+            auto& section = sections[nt->FileHeader.NumberOfSections++];
+            section.VirtualAddress = page;
+            section.Misc.VirtualSize = 4096;
+            section.Characteristics = IMAGE_SCN_CNT_CODE;
+            std::istringstream tokens(pattern);
+            for (std::string token; tokens >> token;)
+                image[offset++] = token == "?" ? 0 : static_cast<unsigned char>(std::stoul(token, nullptr, 16));
+            return true;
+        };
+        using namespace vh_gravity_signatures;
+        // Reset and set share a page, so list it once.
+        if (!write(0x59B2620, reset) || !write(0x59B2640, set)) return false;
+        --nt->FileHeader.NumberOfSections;
+        if (!write(0x1CA5040, cars) || !write(0x11D9480, car)) return false;
+        auto link = [&](int offset, int target) {
+            int delta = target - offset - 4;
+            std::memcpy(image + offset, &delta, 4);
+        };
+        link(0x59B2640 + 0xC1, 0x1CA5040);
+        link(0x1CA5040 + 0x74, 0x11D9480);
+        link(0x59B2640 + 0x5F, 0x800);
+        link(0x1CA5040 + 0xF, 0x808);
+        *reinterpret_cast<float*>(image + 0x800) = 9.8f;
+        return gameImageSet(image, size) != FALSE;
+    }
+};
 
 using vise::core::NativeCallContext;
 using vise::core::StorySaveHold;
@@ -331,7 +384,7 @@ int test_vicehook_091()
     CHECK(getLayerName(text, 4) == 15 && std::string_view(text) == "Off");
     CHECK(getLogPath(text, sizeof(text)) == 16 && std::string_view(text) == "fixture/vise.log");
     CHECK(getPatterns(text, sizeof(text)) == 16 && std::string_view(text) == "Offline patterns");
-    CHECK(getHookBuild(text, sizeof(text)) > 5 && std::string_view(text).starts_with("0.34.0"));
+    CHECK(getHookBuild(text, sizeof(text)) > 5 && std::string_view(text).starts_with("0.38.1"));
 
     control.record_plugin({"a.asi", 5}, 0);
     control.record_plugin({"b.asi", 5}, ERROR_MOD_NOT_FOUND);
@@ -341,6 +394,17 @@ int test_vicehook_091()
     CHECK(getPluginInfo(-1, text, sizeof(text), &error) == -1);
     CHECK(getPluginInfo(2, text, sizeof(text), &error) == -1);
 
+    char label[32]{};
+    CHECK(getHookKeyDefault(1) == VK_SCROLL && getHookKeyDefault(2) == -1);
+    CHECK(getHookKeyName(-1, label, 32) == 0 && !label[0]);
+    CHECK(getHookKeyName(1, label, 3) == 11 && std::string_view(label) == "Sc");
+    CHECK(getHookKeyName(1, nullptr, 0) == 11);
+    for (auto name : {"getHookKeyDefault", "getHookKeyName", "resetHookKeys", "passHookKeys"})
+        CHECK(getHookFeature(name) == 1);
+    for (auto name : {"gravitySet", "gravityReset", "gravityGet"})
+        CHECK(getHookFeature(name) == 0);
+    CHECK(!gravitySet(GetModuleHandleW(nullptr), 2.f) && !gravityReset(nullptr) && gravityGet() == 0.f);
+    CHECK(getHookFeature("gravityUnknown") == -1);
     const int prior = getHookKey(VH_KEY_RELOAD);
     CHECK(prior == VK_SCROLL);
     const int chosen = getHookKey(VH_KEY_CONSOLE) != VK_F12 ? VK_F12 : VK_F11;
@@ -349,14 +413,21 @@ int test_vicehook_091()
     CHECK(!setHookKey(VH_KEY_RELOAD, VK_GAMEPAD_A) && !setHookKey(VH_KEY_RELOAD, -1));
     CHECK(setHookKey(VH_KEY_RELOAD, chosen) && getHookKey(VH_KEY_RELOAD) == chosen);
     CHECK(!setHookKey(VH_KEY_CONSOLE, chosen));
-    CHECK(getHookKey(VH_KEY_CONSOLE) == 0);
+    CHECK(getHookKey(VH_KEY_CONSOLE) == getHookKeyDefault(0));
     CHECK(setHookKey(VH_KEY_CONSOLE, 0));
-    CHECK(!setHookKey(VH_KEY_CONSOLE, VK_OEM_3));
-    CHECK(!setHookKey(VH_KEY_CONSOLE, VK_F9));
+    CHECK(getHookKeyName(0, label, 32) == 4 && std::string_view(label) == "none");
+    CHECK(setHookKey(VH_KEY_CONSOLE, VK_OEM_3));
+    CHECK(setHookKey(VH_KEY_CONSOLE, VK_F9) && getHookKey(VH_KEY_CONSOLE) == VK_F9);
     CHECK(!setHookKey(VH_KEY_RELOAD, VK_OEM_3));
     CHECK(control.key_blocked(VK_OEM_3) == 0);
     const auto ini = std::filesystem::path(file).parent_path() / L"ViceHook.ini";
     CHECK(GetPrivateProfileIntW(L"keys", L"reload_key", 0, ini.c_str()) == static_cast<UINT>(chosen));
+    passHookKeys(5000);
+    CHECK(!control.key_blocked(chosen));
+    Sleep(1010);
+    CHECK(control.key_blocked(chosen));
+    passHookKeys(500);
+    passHookKeys(0);
     CHECK(control.key_blocked(static_cast<uint32_t>(chosen)) == 1);
     CHECK(core.dispatch_key(chosen, true, VISE_KEY_MOD_NONE) == VISE_OK);
     CHECK(core.dispatch_key(chosen, false, VISE_KEY_MOD_NONE) == VISE_OK);
@@ -592,6 +663,15 @@ int test_vicehook_091()
                 return VISE_OK;
             }, &ls) == VISE_OK);
 
+        Native control_calls{};
+        Native delete_calls{};
+        Native model_releases{};
+        CHECK(live_natives.register_native(vise::natives::PLAYER::SET_PLAYER_CONTROL,
+                                           Native::invoke, &control_calls) == VISE_OK);
+        CHECK(live_natives.register_native(vise::natives::PED::DELETE_PED,
+                                           Native::invoke, &delete_calls) == VISE_OK);
+        CHECK(live_natives.register_native(vise::natives::STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED,
+                                           Native::invoke, &model_releases) == VISE_OK);
         vise::offline::Core live_core(nullptr, nullptr, true);
         live_core.set_native_registry(&live_natives);
 
@@ -612,6 +692,26 @@ int test_vicehook_091()
         vise::compat::ViceHookHostAttachment live_att(live_core);
         CHECK(live_att.attach_from_path(file, &live_services));
 
+        GravityFixture world;
+        CHECK(world.install());
+        CHECK(getHookFeature("gravitySet") == 1 && getHookFeature("gravityReset") == 1 &&
+              getHookFeature("gravityGet") == 1 && gravityGet() == 9.8f);
+        CHECK(!gravitySet(GetModuleHandleW(nullptr), 1.6f));
+        CHECK(!resetHookKeys());
+        blockGameInput(VH_BLOCK_PAD_NAV);
+        CHECK(live_core.dispatch(0.016) == VISE_OK);
+        CHECK(setHookKey(VH_KEY_RELOAD, VK_F12) && resetHookKeys());
+        CHECK(getHookKey(VH_KEY_RELOAD) == VK_SCROLL && getHookKey(0) == getHookKeyDefault(0));
+        CHECK(GetPrivateProfileIntW(L"keys", L"reload_key", 999, ini.c_str()) == 999);
+        CHECK(GetPrivateProfileIntW(L"keys", L"console_key", 999, ini.c_str()) == 999);
+        CHECK(control_calls.calls == 1 && control_calls.last.args[1] == 0);
+        CHECK(live_core.dispatch(0.016) == VISE_OK);
+        CHECK(live_core.dispatch(0.016) == VISE_OK);
+        CHECK(control_calls.calls == 2 && control_calls.last.args[1] == 1);
+        blockGameInput(VH_BLOCK_KEYBOARD);
+        CHECK(live_core.dispatch(0.016) == VISE_OK && control_calls.last.args[1] == 0);
+        CHECK(live_core.dispatch(0.016) == VISE_OK && control_calls.last.args[1] == 1);
+        CHECK(control_calls.calls == 4);
         const auto dll_dir = std::filesystem::path(file).parent_path();
         const auto plugins_art = dll_dir / L"plugins" / L"Kerosene" / L"art";
         const auto mods_art = dll_dir / L"mods" / L"Kerosene" / L"art";
@@ -671,6 +771,15 @@ int test_vicehook_091()
             s.spawns_ok = (ok_obj == TRUE && obj.a == 0xA1A1A1A1u && obj.b == 0xA2A2A2A2u &&
                            ok_veh == TRUE && veh.a == 0xB1B1B1B1u && veh.b == 0xB2B2B2B2u &&
                            ok_ped == TRUE && ped.a == 0xC1C1C1C1u && ped.b == 0xC2C2C2C2u);
+            const auto holder = GetModuleHandleW(nullptr);
+            const auto other = GetModuleHandleW(L"kernel32.dll");
+            s.spawns_ok = s.spawns_ok && !gravitySet(nullptr, 2.f) &&
+                          !gravitySet(holder, 1.59f) && !gravitySet(holder, 9.81f) &&
+                          gravitySet(holder, 1.6f) && !gravityReset(other) &&
+                          gravitySet(other, 9.8f) && !gravityReset(holder) &&
+                          gravityReset(other) && !gravityReset(other);
+            Ped failed = ped;
+            s.spawns_ok = s.spawns_ok && !spawnPedOutfit(kPedModel, {}, 0.f, 0, &failed) && !failed.valid();
             s.spawns_done = true;
             for (;;) {
                 ++s.fiber_b_ticks;
@@ -682,7 +791,8 @@ int test_vicehook_091()
         CHECK(ls.spawns_done && ls.spawns_ok);
         CHECK(ls.fiber_a_ticks >= 5 && ls.fiber_b_ticks >= 1);
         CHECK(ls.request_model_calls >= 1 && ls.veh_create_calls == 2 &&
-              ls.obj_find_calls == 2 && ls.veh_find_calls == 2 && ls.ped_find_calls == 2);
+              ls.obj_find_calls == 2 && ls.veh_find_calls == 2 && ls.ped_find_calls == 3);
+        CHECK(delete_calls.calls == 1 && model_releases.calls == 1);
 
         scriptUnregister(fake_kerosene);
         CHECK(live_core.dispatch(0.016) == VISE_OK);
@@ -693,6 +803,129 @@ int test_vicehook_091()
         live = nullptr;
         std::filesystem::remove_all(dll_dir / L"plugins" / L"Kerosene", ec);
         std::filesystem::remove_all(dll_dir / L"mods" / L"Kerosene", ec);
+    }
+
+    // ViceHook flowRun("active 50000"), flowRun("finished 50000"), flowRun("ctl"), and
+    // flowRun("guid <HEX>") compatibility for Mission & Moments Replay.
+    {
+        struct StoryFlowMock {
+            uint64_t controller = 0x263ED4B30ull;
+            uint64_t runner = 0x263ED5100ull;
+            uint64_t context = 0x263ED6200ull;
+            uint64_t api = 0x263ED4001ull;
+            bool valid = true;
+            bool running = true;
+            bool busy = false;
+            uint8_t b57 = 0;
+            uint8_t b58 = 1;
+            std::vector<uint32_t> active{0x5C26B547u, 0x92396B93u};
+            std::vector<uint32_t> finished{0x8584206Eu};
+
+            static vise_status_t VISE_CALL ctl_info(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                auto& s = *static_cast<StoryFlowMock*>(u);
+                if (ctx.arg_count == 1 && ctx.arg_u64(0) == 1u) {
+                    ctx.set_return_u64(s.api);
+                    return VISE_OK;
+                }
+                ctx.set_return_u64(s.controller, 0);
+                ctx.set_return_u64(s.runner, 1);
+                ctx.set_return_u64(s.context, 2);
+                ctx.set_return_u64(vise::story::pack_flow_ctl_flags(
+                    s.valid, !s.busy && s.running, s.busy, s.b57, s.b58, s.running), 3);
+                return VISE_OK;
+            }
+            static vise_status_t VISE_CALL active_count(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                ctx.set_return_u64(static_cast<StoryFlowMock*>(u)->active.size());
+                return VISE_OK;
+            }
+            static vise_status_t VISE_CALL active_node(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                auto& v = static_cast<StoryFlowMock*>(u)->active;
+                const auto i = static_cast<size_t>(ctx.arg_u64(0));
+                ctx.set_return_u64(i < v.size() ? v[i] : 0u);
+                return VISE_OK;
+            }
+            static vise_status_t VISE_CALL finished_count(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                ctx.set_return_u64(static_cast<StoryFlowMock*>(u)->finished.size());
+                return VISE_OK;
+            }
+            static vise_status_t VISE_CALL finished_node(void* u, vise::core::NativeCallContext& ctx) noexcept {
+                auto& v = static_cast<StoryFlowMock*>(u)->finished;
+                const auto i = static_cast<size_t>(ctx.arg_u64(0));
+                ctx.set_return_u64(i < v.size() ? v[i] : 0u);
+                return VISE_OK;
+            }
+        } mock;
+
+        vise::core::NativeRegistry flow_natives;
+        CHECK(flow_natives.register_native(vise::story::flow_controller_info_hash, &StoryFlowMock::ctl_info, &mock) == VISE_OK);
+        CHECK(flow_natives.register_native(vise::story::flow_active_count_hash, &StoryFlowMock::active_count, &mock) == VISE_OK);
+        CHECK(flow_natives.register_native(vise::story::flow_active_node_hash, &StoryFlowMock::active_node, &mock) == VISE_OK);
+        CHECK(flow_natives.register_native(vise::story::flow_finished_count_hash, &StoryFlowMock::finished_count, &mock) == VISE_OK);
+        CHECK(flow_natives.register_native(vise::story::flow_finished_node_hash, &StoryFlowMock::finished_node, &mock) == VISE_OK);
+
+        vise::offline::Core flow_core(nullptr, nullptr, true);
+        flow_core.set_native_registry(&flow_natives);
+        flow_core.set_target_image(reinterpret_cast<uintptr_t>(image.data()), image.size(), 1794606036, "1.0.2.1");
+        vise_vh_compat_services_v1 flow_svc{};
+        flow_svc.size = sizeof(flow_svc);
+        vise::compat::ViceHookHostAttachment flow_att(flow_core);
+        CHECK(flow_att.attach_from_path(file, &flow_svc));
+
+        static StoryFlowMock* s_mock = nullptr;
+        static int s_flow_rc = -1;
+        s_mock = &mock;
+        s_flow_rc = -1;
+        const HMODULE fake_replay = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x8888u));
+        scriptRegister(fake_replay, []() {
+            auto& m = *s_mock;
+            char out[512]{};
+            int rc = 0;
+            do {
+                if (flowRun("active 50000", out, sizeof(out)) != 1) { rc = 1; break; }
+                const std::string_view active_sv(out);
+                if (active_sv.find("runner 0x263ED5100  state 0x263ED6200\n") != 0u ||
+                    active_sv.find("5C26B547 92396B93") == std::string_view::npos) { rc = 2; break; }
+
+                if (flowRun("finished 50000", out, sizeof(out)) != 1) { rc = 3; break; }
+                const std::string_view fin_sv(out);
+                if (fin_sv.find("runner 0x263ED5100  state 0x263ED6200\n") != 0u ||
+                    fin_sv.find("8584206E") == std::string_view::npos) { rc = 4; break; }
+
+                if (flowRun("ctl", out, sizeof(out)) != 1) { rc = 5; break; }
+                const std::string_view ctl_sv(out);
+                if (ctl_sv.find("controller 0x263ED4B30") != 0u ||
+                    ctl_sv.find("  busy 0") == std::string_view::npos ||
+                    ctl_sv.find("IsRunning true") == std::string_view::npos ||
+                    ctl_sv.find("api 0x263ED4001") == std::string_view::npos) { rc = 6; break; }
+
+                m.busy = true;
+                if (flowRun("ctl", out, sizeof(out)) != 1) { rc = 7; break; }
+                const std::string_view busy_sv(out);
+                if (busy_sv.find("  busy 1") == std::string_view::npos ||
+                    busy_sv.find("IsRunning false") == std::string_view::npos) { rc = 8; break; }
+
+                m.busy = false;
+                if (flowRun("guid 5C26B547", out, sizeof(out)) != 1) { rc = 9; break; }
+                const std::string_view guid_sv(out);
+                if (guid_sv.find("guid 0x5C26B547") != 0u ||
+                    guid_sv.find("active 1") == std::string_view::npos ||
+                    guid_sv.find("Prologue") == std::string_view::npos) { rc = 10; break; }
+
+                m.valid = false;
+                if (flowRun("active 50000", out, sizeof(out)) != 0 ||
+                    flowRun("ctl", out, sizeof(out)) != 0) { rc = 11; break; }
+            } while (false);
+            s_flow_rc = rc;
+            for (;;) WAIT(0);
+        });
+        for (int tick = 0; tick < 5 && s_flow_rc < 0; ++tick)
+            CHECK(flow_core.dispatch(0.016) == VISE_OK);
+        if (s_flow_rc != 0)
+            std::fprintf(stderr, "MissionReplay flowRun check failed at step rc=%d\n", s_flow_rc);
+        CHECK(s_flow_rc == 0);
+        scriptUnregister(fake_replay);
+        s_mock = nullptr;
+        flow_att.detach();
     }
 
     return 0;

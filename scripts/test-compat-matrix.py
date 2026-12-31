@@ -384,6 +384,13 @@ HISTORICAL_ORDINALS: dict[str, int] = {
     "phoneSims": 354,
     "phoneSimThreads": 355,
     "phoneCall": 356,
+    "gravitySet": 357,
+    "gravityReset": 358,
+    "gravityGet": 359,
+    "getHookKeyName": 360,
+    "getHookKeyDefault": 361,
+    "resetHookKeys": 362,
+    "passHookKeys": 363,
 }
 
 _EXPORT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+@(\d+)\s*$")

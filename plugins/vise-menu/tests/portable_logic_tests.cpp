@@ -291,6 +291,12 @@ void test_input_nav() {
 
     // Menu closed suppresses navigation inputs.
     CHECK(!poller.poll(kXInputDpadUp, false, true, 0, 1200).any());
+    for (const auto vk : {0x57u, 0x41u, 0x53u, 0x44u, 0x20u, 0x10u, 0x11u,
+                          0xA0u, 0xA1u, 0xA2u, 0xA3u, 1u, 2u, 4u}) {
+        CHECK(should_suppress_game_vk(vk, true, false, true));
+        CHECK(!should_suppress_game_vk(vk, true, false, false));
+        CHECK(!should_suppress_game_vk(vk, false, false, true));
+    }
     CHECK(should_suppress_game_vk(0x26u, /*menu_open=*/true, /*filter_active=*/false));
     CHECK(!should_suppress_game_vk(0x26u, /*menu_open=*/false, /*filter_active=*/false));
     CHECK(should_suppress_game_vk(0xE2u, /*menu_open=*/true, /*filter_active=*/true));
@@ -3647,6 +3653,8 @@ void test_menu_i18n_prefix_fallback() {
         ru << R"({"Active":"Активно"})";
         std::ofstream ja(locales_dir / "ja-JP.json", std::ios::binary);
         ja << R"({"Active":"有効"})";
+        std::ofstream vi(locales_dir / "vi.json", std::ios::binary);
+        vi << R"({"Play on this NPC":"Phát trên NPC này"})";
     }
     i18n.refresh_locales();
     CHECK(i18n.translate("BODYGUARDS (12)") == "护卫 (12)");
@@ -3663,6 +3671,7 @@ void test_menu_i18n_prefix_fallback() {
     CHECK(i18n.translate("Time 12") == "时间 12");
     CHECK(i18n.translate_in("ru-RU", "Active: 3 mods") == "Активно: 3 mods");
     CHECK(i18n.translate_in("ja-JP", "Active: 3 mods") == "有効：3 mods");
+    CHECK(i18n.translate_in("vi", "Play on this NPC | Key: dance") == "Phát trên NPC này | Key: dance");
     CHECK(i18n.set_language("es-ES"));
     CHECK(i18n.translate("Active: 3 mods") == "Activos: 3 mods");
     CHECK(i18n.translate("Active:3 mods") == "Activos:3 mods");
@@ -3870,6 +3879,19 @@ void test_community_locale_packs() {
           "dog | Enter 키로 경호원 소환: 'Dog' [0x01].");
     CHECK(i18n.translate("Enter: Play | Right/F7/X: Toggle Favorite | Key: dance") ==
           "Enter: 재생 | 오른쪽/F7/X: 즐겨찾기 전환 | 키: dance");
+    CHECK(i18n.translate("Play on this NPC | Key: dance") == "이 NPC에게 재생 | 키: dance");
+    CHECK(i18n.translate("Enter to spawn 'Vice City Cop' as an NPC [0x1234].") ==
+          "Enter 키로 NPC 소환: 'Vice City Cop' [0x1234]");
+    CHECK(i18n.translate("Verified model 'a_c_alligator' [0x1234] - Enter to spawn NPC.") ==
+          "확인된 모델 'a_c_alligator' [0x1234] - Enter 키로 NPC를 소환합니다.");
+    CHECK(i18n.translate("Found 12 preset(s) for Coquette D10 (Wrapped 1) (3 unlisted / standout)") ==
+          "Coquette D10 (Wrapped 1) 프리셋 12개를 찾았습니다 (목록에 없음: 3)");
+    CHECK(i18n.translate("Found 12 live preset(s) (3 unlisted / standout)") ==
+          "실시간 프리셋 12개를 찾았습니다 (목록에 없음: 3)");
+    CHECK(i18n.translate("ALL LIVE PRESETS (2 / 2)") == "실시간 프리셋 전체 (2 / 2)");
+    CHECK(i18n.translate("UNLISTED FOR X (3 / 12)") == "목록에 없는 프리셋: X (3 / 12)");
+    CHECK(i18n.translate("Spawned NPCs") == "소환한 NPC");
+    CHECK(i18n.translate("TRACKED NPCS (3)") == "관리 중인 NPC (3)");
     CHECK(i18n.translate("Animals | Enter to morph [0x1234].") == "동물 | Enter 키로 변신 [0x1234].");
     CHECK(i18n.translate("model_id | Choose a factory preset.") == "model_id | 출고 사양을 선택합니다.");
     CHECK(i18n.translate("Vice City \u2014 (1, 2, 3) [0x1234] via safe ground-sweep teleport.") ==
@@ -4428,24 +4450,66 @@ void test_relationship_logic() {
     }
 }
 
-// Startup toggles (ON by default): persistence, blocked rows, one-time apply, toasts.
+// Start states of toggles: cycle, persistence, migration, one-time apply, SAVE, toasts.
 void test_startup_toggles_portable() {
     using namespace vise_menu;
-    // JSON round trip, with a bad id and a duplicate dropped.
+    // Cycle: menu rows skip LEAVE.
+    CHECK(default_start_state("misc/hide_hud") == StartState::Off);
+    CHECK(default_start_state("self/god_mode") == StartState::Save);
+    CHECK(default_start_state("ext_mod/x") == StartState::Leave);
+    for (const auto& [row, count] : {std::pair{"misc/hide_hud", 3}, std::pair{"ext_mod/x", 4}}) {
+        StartState s = default_start_state(row);
+        std::unordered_set<int> seen;
+        for (int i = 0; i < count; ++i) {
+            seen.insert(static_cast<int>(s));
+            s = next_start_state(row, s);
+        }
+        CHECK(s == default_start_state(row) && seen.size() == static_cast<std::size_t>(count));
+    }
+
+    // JSON round trip. A bad id, a duplicate, a blocked row, default states and LEAVE on a
+    // menu row are dropped.
     MenuProfileData prof{};
     prof.startup_toggles = {{"self/super_jump", "Super \"Jump\""}, {"bad id", "x"},
                             {"self/super_jump", "again"}, {"misc/pause_game", "Pause Game"},
-                            {"ext_my_mod/radar", "Radar"}};
+                            {"ext_my_mod/radar", "Radar", StartState::Save, true},
+                            {"self/god_mode", "God Mode", StartState::Save, true},
+                            {"misc/hide_hud", "Hide HUD", StartState::Off},
+                            {"misc/hide_minimap", "Hide Minimap", StartState::Leave},
+                            {"self/no_ragdoll", "No Ragdoll", StartState::Off}};
     MenuSettingsStore store;
     store.set_data(prof);
     MenuProfileData back{};
     CHECK(MenuSettingsStore::parse_json(store.serialize_json(), back));
-    CHECK(back.startup_toggles.size() == 2u);
-    CHECK(back.startup_toggles[0].row_id == "self/super_jump");
+    CHECK(back.startup_toggles.size() == 3u);
+    CHECK(back.startup_toggles[0].row_id == "self/super_jump" && back.startup_toggles[0].wanted());
     CHECK(back.startup_toggles[0].label == "Super \"Jump\"");
     CHECK(back.startup_toggles[1].row_id == "ext_my_mod/radar");
+    CHECK(back.startup_toggles[1].state == StartState::Save && back.startup_toggles[1].last);
+    CHECK(back.startup_toggles[2].state == StartState::Off && !back.startup_toggles[2].wanted());
+    back.startup_toggles.pop_back();
+
+    // Settings of v1.2.2: its rows are ON, and core persistence that was off becomes OFF.
+    MenuProfileData v122{};
+    CHECK(MenuSettingsStore::parse_json(
+        R"({"tuning": {"save_toggles": true, "godmode": true}, "startup_toggles": [{"row": "misc/hide_hud", "label": "Hide HUD"}]})",
+        v122));
+    CHECK(v122.startup_toggles.size() == 1u && v122.startup_toggles[0].state == StartState::On);
+    CHECK(v122.prefs.godmode);
+    CHECK(MenuSettingsStore::parse_json(
+        R"({"tuning": {"save_toggles": false}, "startup_toggles": [{"row": "self/god_mode", "label": "God Mode"}]})", v122));
+    CHECK(v122.startup_toggles.size() == std::size(kRememberedRows) - 1u);
+    for (const auto& t : v122.startup_toggles) {
+        CHECK(t.row_id != "self/super_jump");
+        CHECK(t.state == (t.row_id == "self/god_mode" ? StartState::On : StartState::Off));
+    }
+    // An unknown state is skipped.
+    CHECK(MenuSettingsStore::parse_json(
+        R"({"start_states": [{"row": "misc/hide_hud", "state": "MAYBE"}, {"row": "misc/hide_minimap", "state": "ON"}]})", v122));
+    CHECK(v122.startup_toggles.size() == 1u && v122.startup_toggles[0].row_id == "misc/hide_minimap");
     for (const char* id : {"settings/lock_game_input", "luau_scripts/a_luau", "self_training_jason/lock",
-                           "veh_extras/emergency_siren", "self/noclip", "camera/freecam", "bad id"}) {
+                           "veh_extras/emergency_siren", "misc/pause_game", "world_carry/carry_gravity_hold",
+                           "model_changer/save_protection", "bad id"}) {
         CHECK(!is_startup_row_allowed(id));
     }
     for (const char* id : {"self/god_mode", "vehicle/seatbelt", "veh_handling/drift_mode", "ext_mod/x"}) {
@@ -4461,10 +4525,10 @@ void test_startup_toggles_portable() {
     StartupToggleRunner run(back.startup_toggles);
     int jump = 0, radar = 0;
     bool radar_exists = false;
-    auto apply = [&](const std::string& id) {
-        if (id == "self/super_jump") { ++jump; return true; }
+    auto apply = [&](const StartupToggle& t, bool) {
+        if (t.row_id == "self/super_jump") { ++jump; return StartupApply::Done; }
         ++radar;
-        return radar_exists;
+        return radar_exists ? StartupApply::Done : StartupApply::Missing;
     };
     CHECK(run.poll(false, 0.0, apply).empty() && jump == 0);
     (void)run.poll(true, 10.0, apply);
@@ -4476,6 +4540,7 @@ void test_startup_toggles_portable() {
     CHECK(jump == 0);
     (void)run.poll(true, 20.0, apply);
     CHECK(jump == 1 && radar == 1 && !run.done());
+    CHECK(run.is_pending("ext_my_mod/radar") && !run.is_pending("self/super_jump"));
     radar_exists = true;
     (void)run.poll(true, 20.5, apply);
     CHECK(radar == 1);
@@ -4483,10 +4548,39 @@ void test_startup_toggles_portable() {
     CHECK(jump == 1 && radar == 2 && run.done());
     // A row that never appears is given up on and reported once.
     StartupToggleRunner gone(std::vector<StartupToggle>{StartupToggle{"self/removed", "Removed"}});
-    auto never = [](const std::string&) { return false; };
+    auto never = [](const StartupToggle&, bool) { return StartupApply::Missing; };
     CHECK(gone.poll(true, 0.0, never).empty());
     CHECK(gone.poll(true, 59.0, never).empty());
     CHECK(gone.poll(true, 60.0, never).size() == 1u && gone.done());
+    // An extension row is reported once too, but keeps waiting for its script.
+    StartupToggleRunner late(std::vector<StartupToggle>{StartupToggle{"ext_a/late", "Late"}});
+    CHECK(late.poll(true, 0.0, never).empty());
+    CHECK(late.poll(true, 60.0, never).size() == 1u);
+    CHECK(late.poll(true, 61.0, never).empty() && late.is_pending("ext_a/late"));
+    (void)late.poll(true, 62.0, [](const StartupToggle&, bool) { return StartupApply::Done; });
+    CHECK(late.done());
+    // One whose script went away is waited for without a report.
+    late.wait_for({"ext_a/late", "Late"});
+    late.wait_for({"ext_a/late", "Late"});
+    CHECK(late.poll(true, 200.0, never).empty() && late.is_pending("ext_a/late"));
+    // A command that never arrives is sent three times. The row then stays pending, so the
+    // reader keeps its stored value, until it has the value after all.
+    StartupToggleRunner lost(std::vector<StartupToggle>{StartupToggle{"ext_a/lost", "Lost"}});
+    int sends = 0;
+    for (double now = 0.0; now < 40.0; now += 0.5) {
+        (void)lost.poll(true, now, [&](const StartupToggle&, bool may_send) {
+            sends += may_send ? 1 : 0;
+            return StartupApply::Sent;
+        });
+    }
+    CHECK(sends == 3 && lost.is_pending("ext_a/lost"));
+    (void)lost.poll(true, 41.0, [](const StartupToggle&, bool) { return StartupApply::Done; });
+    CHECK(lost.done());
+
+    // Only the list of v1.2.2 has rows without a state.
+    const std::string_view no_state = R"([{"row":"self/noclip"},{"row":"misc/hide_hud","state":7},{"row":"world/x","state":"MAYBE"}])";
+    CHECK(parse_startup_toggles_json(no_state).empty());
+    CHECK(parse_startup_toggles_json(no_state, true).size() == 3u);
 
     // Several rows given up on at once share one toast.
     const auto same = [](const std::string& s) { return s; };
@@ -4498,10 +4592,11 @@ void test_startup_toggles_portable() {
     // Extension rows share a one-command mailbox: one at a time, built-in rows all at
     // once, and a missing extension row does not use up the turn.
     std::vector<std::string> ran;
-    auto record = [&](const std::string& id) {
-        if (id == "ext_a/missing") { return false; }
-        ran.push_back(id);
-        return true;
+    auto record = [&](const StartupToggle& t, bool) {
+        if (t.row_id == "ext_a/missing") { return StartupApply::Missing; }
+        if (std::find(ran.begin(), ran.end(), t.row_id) != ran.end()) { return StartupApply::Done; }
+        ran.push_back(t.row_id);
+        return is_extension_row(t.row_id) ? StartupApply::Sent : StartupApply::Done;
     };
     StartupToggleRunner mixed(std::vector<StartupToggle>{
         {"ext_a/missing", ""}, {"ext_a/one", ""}, {"self/super_jump", ""},
@@ -4529,13 +4624,34 @@ void test_startup_toggles_portable() {
         CHECK(queue.poll(true, 5.0 + static_cast<double>(i) * kStartupToggleExtensionGapSec, record).empty());
         CHECK(ran.size() == i + 1u);
     }
+    (void)queue.poll(true, 5.0 + static_cast<double>(kMaxStartupToggles) * kStartupToggleExtensionGapSec, record);
     CHECK(queue.done());
 
-    // Pin toasts are composed with the row's label and still translated.
+    // SAVE rows are read one per second, and all of them shortly after an action.
+    SavedToggleReader reader;
+    std::vector<std::string> reads;
+    const auto rows = [] { return std::vector<std::string>{"a/1", "a/2", "a/3"}; };
+    const auto read = [&](const std::string& id) { reads.push_back(id); };
+    reader.poll(false, 9.0, rows, read);
+    CHECK(reads.empty());
+    reader.poll(true, 10.0, rows, read);
+    reader.poll(true, 10.5, rows, read);
+    reader.poll(true, 11.0, rows, read);
+    CHECK((reads == std::vector<std::string>{"a/1", "a/2"}));
+    reader.action_ran();
+    reader.poll(true, 11.1, rows, read);
+    CHECK(reads.size() == 2u);
+    reader.poll(true, 11.4, rows, read);
+    CHECK(reads.size() == 5u);
+    reader.poll(true, 11.5, rows, read);
+    CHECK(reads.size() == 5u);
+
+    // Toasts are composed with the row's label and still translated.
     const auto& i18n = global_menu_i18n();
-    for (const std::string toast : {"Super Jump: ON by default", "Super Jump: no longer ON by default"}) {
+    for (const std::string_view name : kStartStateNames) {
+        const std::string toast = "Super Jump: " + std::string(name) + " at start";
         const std::string zh = i18n.translate_in("zh-CN", toast);
-        CHECK(zh != toast && zh.find("default") == std::string::npos);
+        CHECK(zh != toast && zh.find("start") == std::string::npos);
     }
 }
 

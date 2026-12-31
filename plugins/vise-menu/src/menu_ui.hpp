@@ -252,6 +252,7 @@ struct MenuRow {
 
     std::vector<std::string> choices;
     int choice_index = 0;
+    std::optional<StartState> start_mark; // Choice rows: draws the mark of this start state.
 
     std::string input_prompt;
     std::string input_initial;
@@ -585,16 +586,29 @@ public:
     [[nodiscard]] bool is_key_capture_active() const noexcept { return key_capture_active_; }
     [[nodiscard]] KeyCaptureResult poll_row_binding_keys(const std::function<bool(int vk)>& key_down);
 
-    // Secondary (F7, X / Square) on a toggle row without a secondary action of
-    // its own hands that row to `handler`, which pins or unpins it as a startup toggle.
-    // A row for which `is_pinned` is true shows a dot next to ON / OFF.
-    void set_startup_pin_handler(std::function<void(const StartupToggle&)> handler,
-                                 std::function<bool(std::string_view)> is_pinned = {}) {
-        startup_pin_handler_ = std::move(handler);
-        startup_is_pinned_ = std::move(is_pinned);
+    // Secondary (F7, X / Square) on a toggle row without a secondary action of its own
+    // hands that row to `cycle`, which picks its next start state. `state` returns the
+    // current one, for the mark next to ON / OFF and the line in the description box.
+    void set_start_state_handler(std::function<void(const StartupToggle&)> cycle,
+                                 std::function<StartState(std::string_view)> state) {
+        start_state_cycle_ = std::move(cycle);
+        start_state_of_ = std::move(state);
     }
-    // Explains Secondary on the highlighted row, translated. Empty when it cannot be pinned.
-    [[nodiscard]] std::string startup_pin_hint() const;
+    // Opens a window over the menu, for any action that should be confirmed. Until it is
+    // closed the navigation only moves between "Cancel", selected first, and
+    // `accept_label`, which runs `on_confirm`. `warning` adds a red "!" and a red
+    // edge. All texts are English and get translated.
+    void ask_confirm(std::string title, std::string text, std::string accept_label, std::function<void()> on_confirm,
+                     bool warning = false);
+    [[nodiscard]] bool is_confirm_open() const noexcept { return static_cast<bool>(confirm_action_); }
+
+    // The line about the start state of the highlighted row; empty when it cannot have one.
+    struct StartStateHint {
+        std::string text;       // Translated, e.g. "F7 / X: Change start mode | Now:".
+        std::string state_name; // Translated; drawn after it in the color of the state.
+        StartState state = StartState::Off;
+    };
+    [[nodiscard]] std::optional<StartStateHint> start_state_hint() const;
 
     // Builds the row's page fresh (English, ids assigned) and returns that row
     // (resolving legacy_row_aliases when needed).
@@ -640,7 +654,7 @@ private:
     void ensure_page_loaded(bool force = true);
     void rebuild_filtered_indices();
     [[nodiscard]] bool is_selectable(int index) const noexcept;
-    [[nodiscard]] bool can_pin_row(const MenuRow& row) const;
+    [[nodiscard]] bool has_start_state(const MenuRow& row) const;
     void clamp_selection();
     void enter_submenu(const std::string& target_id);
     void step_row_horizontal(int delta);
@@ -669,6 +683,18 @@ private:
     int selectable_total_ = 0;
     float filter_blink_sec_ = 0.0f;
 
+    // Moves between the buttons of the confirm window; false when it is not open.
+    bool step_confirm(bool accept) noexcept;
+    void draw_confirm(ImDrawList* dl, ImFont* body_font, ImFont* bold_font, float font_size, float x, float y,
+                      float w, float ui_scale, const FallbackGlyphProvider* fb) const;
+
+    std::function<void()> confirm_action_;
+    std::string confirm_title_;
+    std::string confirm_text_;
+    std::string confirm_accept_label_;
+    bool confirm_accept_ = false; // The second button is selected.
+    bool confirm_warning_ = false;
+
     bool text_input_active_ = false;
     std::string text_input_prompt_;
     std::string text_input_text_;
@@ -676,8 +702,8 @@ private:
 
     bool key_capture_active_ = false;
     bool capture_trigger_was_down_ = false;
-    std::function<void(const StartupToggle&)> startup_pin_handler_;
-    std::function<bool(std::string_view)> startup_is_pinned_;
+    std::function<void(const StartupToggle&)> start_state_cycle_;
+    std::function<StartState(std::string_view)> start_state_of_;
     std::string key_capture_row_id_;
     std::string key_capture_label_;   // English
     std::string key_capture_display_; // As shown (translated)

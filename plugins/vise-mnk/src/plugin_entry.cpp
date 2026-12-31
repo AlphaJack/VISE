@@ -398,7 +398,7 @@ void poll_thread_main(MnkRuntime* rt) {
             rid.dwFlags = vise_mnk::kRawMouseInputSink;
             rid.hwndTarget = msg_hwnd;
             raw_mouse_registered = (RegisterRawInputDevices(&rid, 1u, sizeof(rid)) != FALSE);
-        } else {
+        } else if (raw_mouse_registered) {
             RAWINPUTDEVICE rid{};
             rid.usUsagePage = 0x01u;
             rid.usUsage = 0x02u;
@@ -510,7 +510,7 @@ void poll_thread_main(MnkRuntime* rt) {
 
         // F2 toggles Mouse Look Lock while game window is focused and vise-menu is closed.
         // Runs before the focus gate so this tick's edge is visible to mouse_look_active.
-        const bool f2_down = focused && !menu_open && cfg.enabled && !physical_pad && key_down(VK_F2);
+        const bool f2_down = focused && !menu_open && cfg.enabled && !rt->native_mnk_runner_detected && !physical_pad && key_down(VK_F2);
         if (f2_down && !f2_was_down) {
             const bool next_lock = !rt->mouse_look_desired.load(std::memory_order_acquire);
             rt->mouse_look_desired.store(next_lock, std::memory_order_release);
@@ -520,10 +520,10 @@ void poll_thread_main(MnkRuntime* rt) {
         }
         f2_was_down = f2_down;
 
-        // Sticky mouse-look survives Alt-Tab. Disable and a physical pad still clear it.
+        // Focus loss releases the lock until the next toggle.
         // mouse_look_active / ClipCursor / raw capture are off while unfocused (focus_gate.hpp).
         const vise_mnk::FocusGateDecision focus_gate = vise_mnk::decide_focus_gate({
-            cfg.enabled,
+            cfg.enabled && !rt->native_mnk_runner_detected,
             focused,
             physical_pad,
             menu_open,
@@ -538,10 +538,10 @@ void poll_thread_main(MnkRuntime* rt) {
         // Standby and disabled install nothing. ClipCursor(nullptr) runs only to
         // undo a confinement this plugin created (cursor_clipped). Never ShowCursor,
         // and never touch the runner's F6 cursor lock.
-        const bool native_standby = !cfg.enabled && rt->native_mnk_runner_detected;
+        const bool native_runner = rt->native_mnk_runner_detected;
         const vise_mnk::MouseHookPolicy hooks = vise_mnk::decide_mouse_hook_policy(
             cfg.enabled,
-            native_standby,
+            native_runner,
             focus_gate.raw_mouse_capture,
             focus_gate.clip_cursor,
             cursor_clipped);
@@ -788,7 +788,7 @@ void VISE_CALL menu_on_toggle_mouse_look(void* user, int32_t enabled) {
         return;
     }
     const bool cfg_enabled = snapshot_config(*rt).enabled;
-    const bool on = cfg_enabled && (enabled != 0);
+    const bool on = cfg_enabled && !rt->native_mnk_runner_detected && (enabled != 0);
     rt->mouse_look_desired.store(on, std::memory_order_release);
     rt->menu_refresh_needed.store(true, std::memory_order_release);
     log_msg(rt->host, VISE_LOG_INFO,
@@ -1409,7 +1409,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                 host->is_menu_open != nullptr,
             std::memory_order_release);
         rt->mouse_look_desired.store(
-            rt->config.enabled && rt->config.mouse_look_on_start,
+            rt->config.enabled && !rt->native_mnk_runner_detected && rt->config.mouse_look_on_start,
             std::memory_order_release);
 
         const bool native_standby = !rt->config.enabled && rt->native_mnk_runner_detected;

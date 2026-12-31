@@ -296,9 +296,11 @@ host begins running game scripts:
    test. Prevent the top-level core from starting, or stop it and wait for it
    to close the log before bootstrapping the child. Bootstrap truncates
    `vise.log`, so the child must be its only writer.
-5. Load `vise_core.dll` and call `vise_core_set_game_image(base, size)` followed
-   by `vise_core_bootstrap(vise_root)`. Make these calls outside the Windows
-   loader lock. Keep the mapped image alive for the lifetime of the core.
+5. Load `vise_core.dll` from that root and call `vise_core_set_game_image(base, size)`
+   followed by `vise_core_bootstrap(vise_root)`. Make these calls outside the Windows
+   loader lock. Keep the mapped image alive for the lifetime of the core. VISE Menu
+   and the DX12 overlay look for `vise.ini` beside `vise_core.dll`, so a core loaded
+   from another folder leaves them on a different file from the one the core loads.
 6. Record the child's bootstrap return value separately. A return value of
    `1` means startup was accepted. Confirm the image match and Luau plugin
    load in an intact log written only by that child. Verify that an expected enabled mod loads.

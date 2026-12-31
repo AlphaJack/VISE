@@ -109,11 +109,20 @@ Remove existing `UI.mods_key` assignments from scripts that should use the share
 | **Activate / Enter Submenu** | `Enter` / `Numpad 5` | `A` / `Cross` |
 | **Back / Close Menu** | `Backspace` / `Numpad 0` | `B` / `Circle` |
 | **Favorite / Secondary Action** | `F7` (or `Left` / `Right` on vehicles) | `X` / `Square` |
-| **Default ON / OFF (toggle ON at every start)** | `F7` on a toggle row | `X` / `Square` |
+| **Start setting of a toggle (OFF / ON / SAVE)** | `F7` on a toggle row | `X` / `Square` |
 | **Quick Waypoint Teleport** | `F6` | *(via Teleport Menu)* |
 | **Noclip / Freecam Flight** | `W A S D` / `Space` / `Ctrl` / `Shift` / `Alt` | — |
 | **Freecam Look / Roll / Level** | `I J K L` / `Q E` / `R` | — |
 | **Horn Boost (in vehicle)** | `E` (when enabled) | — |
+
+### Reset the Start Modes of Toggles
+
+A toggle that is ON or SAVE is applied a few seconds after every game start. To undo that:
+
+- **In the menu:** open **Settings -> At Start**. Change a toggle with Left / Right, or select **Reset All** to give every toggle its default back.
+- **When the game does not start properly:** close the game and open `vise-menu-settings.json` in a text editor. It is next to `vise-menu.asi` (or in `%LOCALAPPDATA%\VISE\`). Make a copy of it first.
+  - To reset everything, replace the whole `"start_states"` list with `"start_states": []`.
+  - To turn off one toggle, set its `"state"` to `"OFF"`. If it is not in the list, add it, for example `{"row": "self/god_mode", "state": "OFF"}`. God Mode, Super Jump and 17 other toggles are SAVE by default, so a reset alone does not turn them off.
 
 ### What's Inside `vise-menu.asi`
 

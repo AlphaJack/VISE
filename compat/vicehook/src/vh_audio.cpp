@@ -85,6 +85,27 @@ bool decode(Audio& state, const wchar_t* path, Sound& sound, std::vector<uint8_t
     return !sound.bytes.empty();
 }
 }
+
+static bool ensure_device(Audio& state)
+{
+    if (state.engine) return true;
+    if (FAILED(XAudio2Create(&state.engine, 0, XAUDIO2_DEFAULT_PROCESSOR)) ||
+        FAILED(state.engine->CreateMasteringVoice(&state.master))) {
+        state.engine.Reset();
+        last_error = "audio device unavailable";
+        return false;
+    }
+    return true;
+}
+
+bool audio_ready()
+{
+    ComScope com;
+    auto& state = audio();
+    std::lock_guard lock(state.mutex);
+    return ensure_device(state);
+}
+
 int audio_play(const wchar_t* path, Vector3 pos, float range, float volume, bool loop, HMODULE owner)
 {
     last_error.clear();
@@ -99,10 +120,7 @@ int audio_play(const wchar_t* path, Vector3 pos, float range, float volume, bool
         auto sound = std::make_unique<Sound>();
         std::vector<uint8_t> format;
         if (!decode(state, path, *sound, format)) { last_error = "sound file cannot be decoded"; return 0; }
-        if (!state.engine && (FAILED(XAudio2Create(&state.engine, 0, XAUDIO2_DEFAULT_PROCESSOR)) ||
-            FAILED(state.engine->CreateMasteringVoice(&state.master)))) {
-            state.engine.Reset(); last_error = "audio device unavailable"; return 0;
-        }
+        if (!ensure_device(state)) return 0;
         if (state.sounds.size() >= 256u || state.next_id == std::numeric_limits<int>::max()) {
             last_error = "too many sounds"; return 0;
         }

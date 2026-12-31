@@ -288,8 +288,8 @@ hook_memory::PatchResult commit_patch(void* target, const InlineHookPatch& patch
     return {nullptr, true};
 }
 
-// Tequila's 5-byte E9 steals 6 bytes and resumes at +6. Byte 5 is CC or the
-// leftover stock byte; it is not executed. The tail from byte 6 must match.
+// Accept a stock tail with an optional breakpoint at +5, or Tequila Native's
+// full breakpoint fill. The previous detour owns the displaced instructions.
 bool decode_e9_chain(std::uintptr_t site, std::span<const uint8_t> observed,
                      std::span<const uint8_t> expected, std::uintptr_t& dest) noexcept
 {
@@ -298,10 +298,11 @@ bool decode_e9_chain(std::uintptr_t site, std::span<const uint8_t> observed,
         return false;
     if (observed[5] != 0xCCu && observed[5] != expected[5])
         return false;
-    if (std::memcmp(observed.data() + 6, expected.data() + 6, observed.size() - 6u) != 0)
+    if (!std::all_of(observed.begin() + 5, observed.end(), [](uint8_t b) { return b == 0xCCu; }) &&
+        std::memcmp(observed.data() + 6, expected.data() + 6, observed.size() - 6u) != 0)
         return false;
     constexpr uint64_t user_max = 0x00007FFFFFFFFFFFull;
-    if (site > user_max - 6u)
+    if (site > user_max - observed.size())
         return false;
     int32_t displacement = 0;
     std::memcpy(&displacement, observed.data() + 1, sizeof(displacement));
@@ -309,7 +310,7 @@ bool decode_e9_chain(std::uintptr_t site, std::span<const uint8_t> observed,
     if (sum <= 0 || static_cast<uint64_t>(sum) > user_max)
         return false;
     dest = static_cast<std::uintptr_t>(sum);
-    if (dest >= site && dest < site + 6u) {
+    if (dest >= site && dest < site + observed.size()) {
         dest = 0u;
         return false;
     }
@@ -1193,7 +1194,9 @@ bool InlineHook::install_impl(void* target, void* detour,
             if (!read_ok ||
                 !decode_e9_chain(target_addr, std::span(snapshot).first(patch_len),
                                  expected_prologue, previous_detour) ||
-                previous_detour == detour_addr) {
+                previous_detour == detour_addr ||
+                // LMB relays own a published original and require install_lmb_relay.
+                inspect_lmb_relay(target, expected_prologue, relay)) {
                 set_error(out_error, "inline hook target prologue does not match expected bytes");
                 return false;
             }

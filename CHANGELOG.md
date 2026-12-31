@@ -8,6 +8,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.2.5] - 2026-12-31
+
+[Full release notes](docs/releases/v1.2.5.md)
+
+### Added
+
+- **ViceHook 0.38.1 ABI Parity & Bundled Kerosene v0.15.5-alpha (`compat/vicehook/`, `packaging/kerosene.json`):** upgrades the ViceHook bridge to `0.38.1` (`0x002601`, `363` exports including `gravitySet`, `gravityReset`, `gravityGet`, `getHookKeyName`, `getHookKeyDefault`, `resetHookKeys`, `passHookKeys`, and `flowRun` mission replay parity), pins bundled Kerosene to `v0.15.5-alpha`, raises the plugin text-label cap to `1,024`, fixes `spawnPedOutfit` leak cleanup, adds Tequila/GameInput `SET_PLAYER_CONTROL` menu input locking, optimizes idle input polling (#635), and gates audio readiness.
+- **Core Language Auto-Detection, Cross-Plugin Sync & 12-Locale UI (`core/`, `plugins/vise-menu/`, `plugins/luau/`, #672, #694):** adds automatic OS/game/config language detection synced across plugins, 12-locale Pause/Settings UI, on-demand DX12 CJK font merging, and 196 Korean NPC spawner & preset lines.
+- **Donor Texture Lists for Add-on Models (`plugins/vise-vfs/`, #690):** a `<file>.like` sidecar next to an add-on `.zft`, `.zdr`, or `.zdd` copies the stock donor model's external texture list at registration (with deferred retries and late-replacement cancellation).
+- **VISE Manager Runner & Mod Hub Upgrades (`tools/vise-manager/`):** distinguishes **Vodka Continued**, adds persistent hide/restore for discovered runner folders, validates Hub `vise.install_config.v1` install layouts and approved companion helper `.exe` routing, and guards self-updater flags.
+
+### Changed
+
+- **Start Settings for Toggles (`plugins/vise-menu/`, #667, #677):** Secondary (`F7`, `X` / `Square`) on a toggle row steps through **OFF**, **ON**, and **SAVE** (plus **LEAVE** for script toggles), listed under **Settings -> At Start**, with confirmation prompts for Noclip/Freecam/script toggles.
+- **Raised Package & Luau Source Limits with Skipped-Package Alerts (`core/include/vise/mod_package.hpp`, `plugins/luau/`, `plugins/vise-menu/`):** raises core package file cap (`256 -> 2,048` files, `1,024 -> 8,192` scan entries) and Luau source size limit (`256 KiB -> 1 MiB` default, `1 MiB -> 4 MiB` max) across runtime, CLI, and schema, and displays an on-screen HUD toast whenever a Luau package is skipped at startup.
+
+### Fixed
+
+- **Antivirus Hygiene & Companion `vise_table_merge.dll` Split (`plugins/vise-vfs/`, `plugins/hello-asi/`, `scripts/`):** moves RPF9 archive reading and shared-table merging out of `vise-vfs.asi` into a standalone companion `vise_table_merge.dll` (`/GUARD:CF`, zero hooking imports) loaded on demand, and embeds full Win32 version info, checksum, and stripped PDB metadata on `hello.asi`.
+- **Merged Shared Tables Reach the Game (`plugins/vise-vfs/`, #686):** serves merged `register` and `vehicles` tables by name (`lights_and_vehicleinfo.zmt`, `vehiclecontent.zmt`) and `handling` through Layer 1 (`platform/data/vehiclehandling.zmt` via `mods/.vise_cache/table-paths/`).
+- **Tequila Native, Suspect Native, Bloody & LMB 0.9.1 Compatibility (#647, #670, #687, #689, #702):** chains Tequila's `E9` + `0xCC` detours and locks keyboard/mouse gameplay input when menus are open, leaves native mouse capture with Suspect Native and clears look lock on focus loss, adds `bloody.dll` runner/save/range recognition, accepts runner-rewritten TLS redirects in `is_find_entry` (`vise-textures` & `vise-vfs`), and waits cleanly for exiting threads (`STATUS_THREAD_IS_TERMINATING`) during hook suspension.
+- **DX12 Overlay, Frame-Gen, DualSense & Menu Fixes (#681, #692, #695, #699, #700, #701, #703, #705, #707, #708, #710):** resolves `vise.ini` from `vise_core.dll`'s directory, honors `menu_window = hidden` and `VISE_MENU_OVERLAY=dx12` under frame generation, counts serviced presents before external HUD handoff, halves DX12 canvas upload VRAM (`16 -> 8` buffers), accepts DualSense pause input when XInput/SDL pads are idle, follows the active keyboard layout in search with full UTF-8 codepoint backspace in text prompts, releases weapon hover previews on close/page change, enforces the shared `ui_kit` sprite cap with script-hash logging, hardens `Warp Into Nearest Vehicle` pool handle checks, and fixes `StoryFlow::install` empty `std::string_view` registration.
+
 ## [1.2.2] - 2026-12-30
 
 [Full release notes](docs/releases/v1.2.2.md)

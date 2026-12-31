@@ -2,6 +2,7 @@
 
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
+#include <vise/core_language.hpp>
 #include <vise/update_reminder.hpp>
 #include <vise/overlay_boot_gate.hpp>
 #include <vise/bink_skip.hpp>
@@ -280,6 +281,60 @@ std::mutex g_core_dispatch_mutex{};
 std::mutex g_active_core_mutex{};
 vise::offline::Core* g_active_core = nullptr;
 std::atomic<bool> g_external_menu_open{false};
+std::atomic<int64_t> g_last_game_lang_poll_ms{0};
+
+std::string make_language_event_payload(std::string_view lang)
+{
+    std::string payload;
+    payload.reserve(lang.size() + 2u);
+    payload.push_back('"');
+    for (char c : lang) {
+        if (c == '"' || c == '\\')
+            payload.push_back('\\');
+        payload.push_back(c);
+    }
+    payload.push_back('"');
+    return payload;
+}
+
+void broadcast_core_language_event(vise::offline::Core* core,
+                                   std::string_view active_lang) noexcept
+{
+    if (core == nullptr || active_lang.empty())
+        return;
+    try {
+        const std::string payload = make_language_event_payload(active_lang);
+        (void)core->emit_event("vise.language", payload, VISE_EVENT_EMIT_DEFERRED);
+    } catch (...) {
+    }
+}
+
+void broadcast_active_core_language_event(std::string_view active_lang) noexcept
+{
+    if (active_lang.empty())
+        return;
+    try {
+        std::lock_guard<std::mutex> lk(g_active_core_mutex);
+        if (g_active_core != nullptr)
+            broadcast_core_language_event(g_active_core, active_lang);
+    } catch (...) {
+    }
+}
+
+int copy_utf8_to_c_buf(std::string_view src, char* out_buf, uint32_t cap) noexcept
+{
+    if (out_buf == nullptr || cap == 0u)
+        return 0;
+    if (src.size() >= static_cast<std::size_t>(cap) ||
+        src.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        out_buf[0] = '\0';
+        return 0;
+    }
+    if (!src.empty())
+        std::memcpy(out_buf, src.data(), src.size());
+    out_buf[src.size()] = '\0';
+    return static_cast<int>(src.size());
+}
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 std::mutex g_active_overlay_mutex{};
 std::condition_variable g_active_overlay_cv{};
@@ -353,28 +408,20 @@ public:
             buffer.set_viewport_size(io_poll->viewport_width, io_poll->viewport_height);
 
         if (attached_.load(std::memory_order_acquire)) {
-            std::uint64_t frames = 0u;
+            std::uint64_t presents_serviced = 0u;
             bool have_overlay = false;
             {
                 std::lock_guard<std::mutex> overlay_lock(g_active_overlay_mutex);
                 if (g_active_dx12_overlay != nullptr) {
                     have_overlay = true;
-                    frames = g_active_dx12_overlay->stats().frames_rendered;
+                    presents_serviced = g_active_dx12_overlay->stats().presents_serviced;
                 }
             }
             if (have_overlay) {
-                if (frames != dx12_frames_seen_) {
-                    dx12_frames_seen_ = frames;
-                    dx12_idle_polls_ = 0u;
-                } else if (dx12_idle_polls_ < vise::core::kExternalHudIdlePolls) {
-                    ++dx12_idle_polls_;
-                }
-                const auto next = vise::core::external_hud_mode_after_present_sample(
-                    buffer.mode(), frames, dx12_idle_polls_, hud_promoted_from_idle_dx12_);
-                if (next != buffer.mode()) {
-                    hud_promoted_from_idle_dx12_ = next == vise::core::ExternalHudMode::external_active;
+                const auto mode = buffer.mode();
+                const auto next = dx12_present_watch_.sample(mode, presents_serviced);
+                if (next != mode)
                     buffer.set_mode(next);
-                }
             }
         }
 
@@ -486,9 +533,7 @@ private:
     uint64_t image_base_ = 0u;
     vise::core::GameUiRuntime* game_ui_ = nullptr;
     vise::core::ExternalHudCaptureContext capture_{};
-    std::uint64_t dx12_frames_seen_ = 0u;
-    std::uint32_t dx12_idle_polls_ = 0u;
-    bool hud_promoted_from_idle_dx12_ = false;
+    vise::core::ExternalHudPresentWatch dx12_present_watch_{};
 };
 
 ExternalHudHost& external_hud_host() noexcept
@@ -497,6 +542,20 @@ ExternalHudHost& external_hud_host() noexcept
     return *instance;
 }
 #endif
+
+void maybe_request_overlay_cjk_font_rebuild() noexcept
+{
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    if (!vise::core::active_core_language_needs_cjk())
+        return;
+    try {
+        std::lock_guard<std::mutex> lk(g_active_overlay_mutex);
+        if (g_active_dx12_overlay != nullptr)
+            g_active_dx12_overlay->request_font_rebuild();
+    } catch (...) {
+    }
+#endif
+}
 
 struct ScriptReadableRegionEntry {
     uintptr_t base = 0u;
@@ -1033,12 +1092,9 @@ void log_game_ui_message(void*, const char* text) noexcept
 void log_sprite_budget(uint32_t current, int over) noexcept
 {
     char line[160]{};
-    if (over)
-        std::snprintf(line, sizeof(line),
-                      "game ui: script sprites %u/400, over the game cap", current);
-    else
-        std::snprintf(line, sizeof(line),
-                      "game ui: script sprites %u/400 (warn 360)", current);
+    std::snprintf(line, sizeof(line), "game ui: script sprites %u/400 %s (script_hash=0x%08X)",
+                  current, over ? "at or over the game cap" : "(warn 360)",
+                  vise::core::sprite_budget_last_script());
     log_game_ui_message(nullptr, line);
 }
 
@@ -6214,6 +6270,7 @@ bool pin_vise_core() noexcept;
 #include "vehicle_labels.inc"
 
 constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
+constexpr uint64_t kGetCurrentLanguageHash = 0x397CA033246E825Aull; // LOCALIZATION::GET_CURRENT_LANGUAGE
 
 struct FrameCountRead {
     const vise::core::NativeRegistry* registry = nullptr;
@@ -6228,6 +6285,59 @@ void read_frame_count_thunk(void* user)
     if (read.registry->invoke(kGetFrameCountHash, ctx) == VISE_OK && ctx.return_count >= 1u) {
         read.frame = static_cast<uint32_t>(ctx.returns[0]);
         read.ok = true;
+    }
+}
+
+struct GameLanguageRead {
+    const vise::core::NativeRegistry* registry = nullptr;
+    bool ok = false;
+    uint32_t raw = 0u;
+};
+
+void read_game_language_thunk(void* user)
+{
+    auto& read = *static_cast<GameLanguageRead*>(user);
+    vise::core::NativeCallContext ctx{};
+    if (read.registry->invoke(kGetCurrentLanguageHash, ctx) == VISE_OK && ctx.return_count >= 1u) {
+        read.raw = static_cast<uint32_t>(ctx.returns[0]);
+        read.ok = true;
+    }
+}
+
+void poll_game_language_if_due(std::chrono::steady_clock::time_point now,
+                               vise::offline::Core& core) noexcept
+{
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               now.time_since_epoch())
+                               .count();
+    const int64_t prev_ms = g_last_game_lang_poll_ms.load(std::memory_order_relaxed);
+    if (prev_ms != 0 && (now_ms - prev_ms) < 2000)
+        return;
+    const auto* registry = core.native_registry();
+    if (!registry || !registry->contains(kGetCurrentLanguageHash))
+        return;
+    g_last_game_lang_poll_ms.store(now_ms != 0 ? now_ms : 1, std::memory_order_relaxed);
+
+    GameLanguageRead read{};
+    read.registry = registry;
+    if (vise::core::invoke_guarded(read_game_language_thunk, &read).faulted || !read.ok)
+        return;
+    const std::string_view detected = vise::core::core_language_from_game_hash(read.raw);
+    if (detected.empty())
+        return;
+    if (vise::core::update_detected_game_language(detected)) {
+        try {
+            const std::string active = vise::core::active_core_language();
+            log_runtime_message(
+                VISE_LOG_INFO,
+                "language: game reported " + std::string(detected) +
+                    " (raw=" + format_hex_u32(read.raw) +
+                    "); active=" + active +
+                    " (setting=" + vise::core::active_core_language_setting() + ")");
+            maybe_request_overlay_cjk_font_rebuild();
+            broadcast_core_language_event(&core, active);
+        } catch (...) {
+        }
     }
 }
 
@@ -6391,7 +6501,7 @@ void script_tick_detour(void* script_thread)
                         probe.script_thread = script_thread;
                         probe.img_base = g_script_bridge.image_base;
                         probe.img_size = g_script_bridge.image_size;
-                        probe.want_script_hash = !g_script_bridge.logged_rich_program.load(std::memory_order_relaxed);
+                        probe.want_script_hash = true; // Attribute shared sprite budget crossings.
                         const auto probe_report = vise::core::invoke_guarded(probe_script_thread_thunk, &probe);
                         if (probe_report.faulted) {
                             clear_spawn_regions();
@@ -6449,9 +6559,10 @@ void script_tick_detour(void* script_thread)
                             in_vise_tick = true;
                             {
                                 struct ActiveTickGuard {
-                                    explicit ActiveTickGuard(uintptr_t thread) noexcept
+                                    ActiveTickGuard(uintptr_t thread, uint32_t script_id) noexcept
                                     {
                                         g_active_script_thread = thread;
+                                        vise::core::sprite_budget_script_id = script_id;
                                         auto& mem = spawn_memory();
                                         mem.tick_thread = 0u;
                                         mem.tick_collector_owner = 0u;
@@ -6462,8 +6573,9 @@ void script_tick_detour(void* script_thread)
                                         mem.tick_thread = 0u;
                                         mem.tick_collector_owner = 0u;
                                         g_active_script_thread = 0u;
+                                        vise::core::sprite_budget_script_id = 0u;
                                     }
-                                } active_tick_guard(reinterpret_cast<uintptr_t>(script_thread));
+                                } active_tick_guard(reinterpret_cast<uintptr_t>(script_thread), probe.script_hash);
                                 if (g_script_bridge.vh_reload.pending()) {
                                     g_script_bridge.vh_reload.dispatch([](auto& work) {
                                         if (!g_script_bridge.active.load(std::memory_order_acquire) ||
@@ -6495,6 +6607,7 @@ void script_tick_detour(void* script_thread)
                                             vise::core::collect_tracked_spawns(*g_script_bridge.tracked_spawn);
                                         if (auto* const story = g_script_bridge.story.load(std::memory_order_acquire))
                                             story->sample_mission_flag();
+                                        poll_game_language_if_due(now, *g_script_bridge.core);
                                         (void)g_script_bridge.core->dispatch(dt_seconds);
                                         note_perf_hitch(*g_script_bridge.core);
                                         replay_held_story_saves();
@@ -8589,6 +8702,18 @@ public:
         vise::core::set_game_input_fallback_mode(config.game_input_fallback);
         min_log_level_.store(static_cast<int32_t>(config.min_log_level),
                              std::memory_order_relaxed);
+        {
+            const std::string detected_menu_lang =
+                vise::core::detect_vise_menu_language(root_path);
+            const std::string detected_os_lang = vise::core::detect_os_language();
+            vise::core::initialize_core_language(
+                config.language, detected_menu_lang, detected_os_lang);
+            log(VISE_LOG_INFO,
+                "language: " + vise::core::active_core_language() +
+                    " (setting=" + vise::core::active_core_language_setting() +
+                    ", menu=" + (detected_menu_lang.empty() ? std::string("none") : detected_menu_lang) +
+                    ", os=" + (detected_os_lang.empty() ? std::string("none") : detected_os_lang) + ")");
+        }
 
         auto loaded = load_profiles_and_maps(root_path / utf8_to_path(config.profiles_dir));
 
@@ -11703,6 +11828,7 @@ private:
                     , ini_path(std::move(ini_in))
                     , qol_ref(qol_in)
                 {
+                    cached.language = vise::core::core_language_setting_index(cfg.language);
                     cached.hide_cursor = cfg.hide_cursor;
                     cached.auto_skip_intro = cfg.auto_skip_intro;
                     cached.skip_intro_videos = cfg.skip_intro_videos;
@@ -11720,6 +11846,7 @@ private:
                         if (!user || !out) return;
                         auto& self = *static_cast<ViseSettingsBridgeGuard*>(user);
                         std::scoped_lock lk(self.mu);
+                        self.cached.language = vise::core::active_core_language_setting_index();
                         self.cached.update_reminder = vise::core::update_reminder_state().enabled();
                         *out = self.cached;
                     };
@@ -11767,6 +11894,10 @@ private:
                                 if (l == 3u) return "debug";
                                 return "info";
                             };
+                            if (v.language != prev.language)
+                                content = rewrite_ini_key(
+                                    content, "language",
+                                    vise::core::core_language_setting_code(v.language));
                             if (v.hide_cursor != prev.hide_cursor)
                                 content = rewrite_ini_key(content, "hide_cursor", bstr(v.hide_cursor));
                             if (v.auto_skip_intro != prev.auto_skip_intro)
@@ -11810,6 +11941,23 @@ private:
                                 return false;
                             }
                             self.cached = v;
+                            if (v.language != prev.language) {
+                                const std::string before_lang = vise::core::active_core_language();
+                                const std::string_view code =
+                                    vise::core::core_language_setting_code(v.language);
+                                (void)vise::core::set_core_language_setting(code);
+                                const std::string after_lang = vise::core::active_core_language();
+                                if (after_lang != before_lang) {
+                                    if (self.runtime_ptr) {
+                                        self.runtime_ptr->log(
+                                            VISE_LOG_INFO,
+                                            "language: changed via settings to " + after_lang +
+                                                " (setting=" + std::string(code) + ")");
+                                    }
+                                    maybe_request_overlay_cjk_font_rebuild();
+                                    broadcast_core_language_event(&self.core_ref, after_lang);
+                                }
+                            }
                             if (v.update_reminder != prev.update_reminder) {
                                 vise::core::update_reminder_state().set_enabled(v.update_reminder);
                                 if (v.update_reminder) {
@@ -11856,6 +12004,8 @@ private:
                 }
 
                 uint32_t native_page_id = 0u;
+                std::string native_page_lang{};
+                uint32_t row_language = 0u;
                 uint32_t row_hide_cursor = 0u;
                 uint32_t row_auto_skip_intro = 0u;
                 uint32_t row_skip_intro_videos = 0u;
@@ -11875,8 +12025,9 @@ private:
                     const auto* api = vise::core::make_game_ui_api(g_game_ui);
                     if (!api || !api->settings_page_create)
                         return;
+                    const auto& tr = vise::core::active_pause_ui_strings();
                     uint32_t page_id = 0u;
-                    if (api->settings_page_create(api->ctx, "VISE Settings", &page_id) != VISE_OK ||
+                    if (api->settings_page_create(api->ctx, tr.settings_title, &page_id) != VISE_OK ||
                         page_id == 0u)
                         return;
 
@@ -11885,11 +12036,11 @@ private:
                     uint32_t sec_qol = 0u;
                     uint32_t sec_compat = 0u;
                     uint32_t sec_runtime = 0u;
-                    if (api->settings_page_tab_add(api->ctx, page_id, "General", &tab_general) != VISE_OK ||
-                        api->settings_page_tab_add(api->ctx, page_id, "Advanced", &tab_advanced) != VISE_OK ||
-                        api->settings_page_section_add(api->ctx, tab_general, "Quality of Life", &sec_qol) != VISE_OK ||
-                        api->settings_page_section_add(api->ctx, tab_general, "Compatibility", &sec_compat) != VISE_OK ||
-                        api->settings_page_section_add(api->ctx, tab_advanced, "Runtime & Hooks", &sec_runtime) != VISE_OK) {
+                    if (api->settings_page_tab_add(api->ctx, page_id, tr.tab_general, &tab_general) != VISE_OK ||
+                        api->settings_page_tab_add(api->ctx, page_id, tr.tab_advanced, &tab_advanced) != VISE_OK ||
+                        api->settings_page_section_add(api->ctx, tab_general, tr.sec_qol, &sec_qol) != VISE_OK ||
+                        api->settings_page_section_add(api->ctx, tab_general, tr.sec_compat, &sec_compat) != VISE_OK ||
+                        api->settings_page_section_add(api->ctx, tab_advanced, tr.sec_runtime, &sec_runtime) != VISE_OK) {
                         (void)api->settings_page_destroy(api->ctx, page_id);
                         return;
                     }
@@ -11920,44 +12071,40 @@ private:
                         return api->settings_page_row_add(api->ctx, sec, &d, &out_id) == VISE_OK;
                     };
 
-                    static constexpr const char* kFgOpts[] = {"Auto", "Safe", "Off"};
-                    static constexpr const char* kLogOpts[] = {"Error", "Warn", "Info", "Debug"};
                     const bool ok =
-                        add_bool(sec_qol, "Hide Cursor on Controller",
-                                 "Automatically hides the Windows mouse cursor while using a controller and restores it when you move the mouse or type.",
+                        add_list(sec_qol, tr.label_language, tr.help_language,
+                                 tr.language_options,
+                                 static_cast<uint32_t>(vise::core::kCoreLanguageSettingCount),
+                                 static_cast<int32_t>(cached.language), 0, row_language) &&
+                        add_bool(sec_qol, tr.label_hide_cursor, tr.help_hide_cursor,
                                  cached.hide_cursor, false, row_hide_cursor) &&
-                        add_bool(sec_qol, "Auto-Skip Title Screen",
-                                 "Automatically advances past the startup title screen into gameplay, even when the game is in the background. Restart required.",
+                        add_bool(sec_qol, tr.label_auto_skip_intro, tr.help_auto_skip_intro,
                                  cached.auto_skip_intro, false, row_auto_skip_intro) &&
-                        add_bool(sec_qol, "Skip Intro Videos",
-                                 "Skips startup logo and intro videos before gameplay begins while leaving in-world TVs untouched. Restart required.",
+                        add_bool(sec_qol, tr.label_skip_intro_videos, tr.help_skip_intro_videos,
                                  cached.skip_intro_videos, false, row_skip_intro_videos) &&
-                        add_bool(sec_qol, "Update Reminder",
-                                 "Checks GitHub once per session and displays a subtle watermark when a newer VISE release is available.",
+                        add_bool(sec_qol, tr.label_update_reminder, tr.help_update_reminder,
                                  cached.update_reminder, true, row_update_reminder) &&
-                        add_list(sec_compat, "Frame Gen Compatibility",
-                                 "Auto keeps overlays active when plugins need them; Safe prioritizes DLSS/FSR Frame Generation; Off disables compatibility handling. Restart required.",
-                                 kFgOpts, 3u, static_cast<int32_t>(cached.frame_gen_compat), 0, row_frame_gen_compat) &&
-                        add_bool(sec_compat, "Story Save Blobs",
-                                 "Stores plugin and script state inside story save files. Restart required.",
+                        add_list(sec_compat, tr.label_frame_gen_compat, tr.help_frame_gen_compat,
+                                 tr.fg_options, 3u, static_cast<int32_t>(cached.frame_gen_compat), 0, row_frame_gen_compat) &&
+                        add_bool(sec_compat, tr.label_save_blob, tr.help_save_blob,
                                  cached.enable_save_blob, true, row_save_blob) &&
-                        add_bool(sec_runtime, "Luau Script Hot-Reload",
-                                 "Watches the scripts directory and automatically reloads edited Luau scripts without restarting. Restart required.",
+                        add_bool(sec_runtime, tr.label_luau_watch, tr.help_luau_watch,
                                  cached.enable_luau_watch, true, row_luau_watch) &&
-                        add_list(sec_runtime, "Log Level",
-                                 "Minimum severity written to vise.log. Keep Info for normal play or switch to Debug for troubleshooting. Restart required.",
-                                 kLogOpts, 4u, static_cast<int32_t>(cached.log_level), 2, row_log_level) &&
-                        add_bool(sec_runtime, "Game UI Phone Hooks",
-                                 "Enables VISE's native phone app, contacts, and messaging hooks. Restart required.",
+                        add_list(sec_runtime, tr.label_log_level, tr.help_log_level,
+                                 tr.log_options, 4u, static_cast<int32_t>(cached.log_level), 2, row_log_level) &&
+                        add_bool(sec_runtime, tr.label_game_ui_phone, tr.help_game_ui_phone,
                                  cached.game_ui_phone, true, row_game_ui_phone) &&
-                        add_bool(sec_runtime, "Game UI Text Hooks",
-                                 "Enables VISE's custom text label and override hooks. Restart required.",
+                        add_bool(sec_runtime, tr.label_game_ui_text, tr.help_game_ui_text,
                                  cached.game_ui_text, true, row_game_ui_text);
                     if (!ok) {
                         (void)api->settings_page_destroy(api->ctx, page_id);
                         return;
                     }
                     native_page_id = page_id;
+                    try {
+                        native_page_lang = vise::core::active_core_language();
+                    } catch (...) {
+                    }
                     vise::core::game_ui_set_settings_page_change_callback(
                         g_game_ui,
                         [](void* user, uint32_t pid, uint32_t rid) noexcept {
@@ -11977,9 +12124,11 @@ private:
                     vise::offline::Core::ViseSettingsValues cur{};
                     {
                         std::scoped_lock lk(mu);
+                        cached.language = vise::core::active_core_language_setting_index();
                         cached.update_reminder = vise::core::update_reminder_state().enabled();
                         cur = cached;
                     }
+                    (void)api->settings_page_row_set_int(api->ctx, row_language, static_cast<int32_t>(cur.language));
                     (void)api->settings_page_row_set_int(api->ctx, row_hide_cursor, cur.hide_cursor ? 1 : 0);
                     (void)api->settings_page_row_set_int(api->ctx, row_auto_skip_intro, cur.auto_skip_intro ? 1 : 0);
                     (void)api->settings_page_row_set_int(api->ctx, row_skip_intro_videos, cur.skip_intro_videos ? 1 : 0);
@@ -11994,8 +12143,24 @@ private:
 
                 bool open_native_page() noexcept
                 {
-                    if (native_page_id == 0u ||
-                        !g_game_ui.settings_pages_ready.load(std::memory_order_acquire))
+                    if (!g_game_ui.settings_pages_ready.load(std::memory_order_acquire))
+                        return false;
+                    try {
+                        const std::string cur_lang = vise::core::active_core_language();
+                        if (native_page_id == 0u || native_page_lang != cur_lang) {
+                            if (native_page_id != 0u) {
+                                vise::core::game_ui_set_settings_page_change_callback(
+                                    g_game_ui, nullptr, nullptr);
+                                if (g_game_ui.api.settings_page_destroy)
+                                    (void)g_game_ui.api.settings_page_destroy(
+                                        g_game_ui.api.ctx, native_page_id);
+                                native_page_id = 0u;
+                            }
+                            init_native_settings_page();
+                        }
+                    } catch (...) {
+                    }
+                    if (native_page_id == 0u)
                         return false;
                     sync_native_rows();
                     const auto* api = &g_game_ui.api;
@@ -12016,7 +12181,10 @@ private:
                         std::scoped_lock lk(mu);
                         next = cached;
                     }
-                    if (rid == row_hide_cursor) next.hide_cursor = iv != 0;
+                    if (rid == row_language)
+                        next.language = static_cast<uint8_t>(std::clamp(
+                            iv, 0, static_cast<int32_t>(vise::core::kCoreLanguageSettingCount) - 1));
+                    else if (rid == row_hide_cursor) next.hide_cursor = iv != 0;
                     else if (rid == row_auto_skip_intro) next.auto_skip_intro = iv != 0;
                     else if (rid == row_skip_intro_videos) next.skip_intro_videos = iv != 0;
                     else if (rid == row_update_reminder) next.update_reminder = iv != 0;
@@ -12098,6 +12266,7 @@ private:
                 g_script_bridge.scheduler.every_frame =
                     (config.game_tick == vise::core::GameTick::frame);
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
+                g_last_game_lang_poll_ms.store(0, std::memory_order_relaxed);
                 g_script_bridge.logged_rich_program.store(false, std::memory_order_relaxed);
                 g_script_bridge.program_cache.clear();
                 g_script_bridge.next_program_scan_at = {};
@@ -12606,6 +12775,7 @@ private:
                         std::to_string(package_report.plain.size()) + ", packages=" +
                         std::to_string(package_scan.active.size()));
             }
+            broadcast_core_language_event(&core, vise::core::active_core_language());
 
             const auto luau_set_gameui_bridge =
                 manager.find_loaded_symbol<vise_luau_set_gameui_bridge_fn>(
@@ -12828,6 +12998,9 @@ private:
                 const auto menu_install_pending =
                     manager.find_loaded_symbol<bool (VISE_CALL*)() noexcept>(
                         "vise_menu_dx12_install_pending", "vise-menu.asi");
+                const auto menu_dx12_required =
+                    manager.find_loaded_symbol<bool (VISE_CALL*)() noexcept>(
+                        "vise_menu_dx12_required", "vise-menu.asi");
 
                 vise::core::Dx12ImGuiOverlay::Config overlay_cfg{};
                 overlay_cfg.prefer_warp = false;
@@ -12838,7 +13011,10 @@ private:
                 overlay_cfg.in_process_overlay_required =
                     vise::core::frame_gen_pause_overlay_required(core.pause_entry_count(), vise_menu_loaded) ||
                     vise::core::frame_gen_overlay_required(manager.has_vicehook_plugins(),
-                        core.hud_count(), vicehook_hud_callbacks, core.ui_count());
+                        core.hud_count(), vicehook_hud_callbacks, core.ui_count()) ||
+                    // A menu forced in process patches the shared functions anyway, and it
+                    // does not draw the external HUD that a skipped hook would hand it.
+                    (menu_dx12_required != nullptr && menu_dx12_required());
                 if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
                     overlay_cfg.in_process_overlay_required &&
                     vise::core::frame_gen_stack_detected(
@@ -13989,6 +14165,63 @@ VISE_CORE_API int VISE_CALL vise_core_poll_external_hud_v1(vise_external_hud_pol
 #else
     return vise::core::external_hud_buffer().read_snapshot(io_poll, false);
 #endif
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_language_v1(char* out_code, uint32_t cap)
+{
+    try {
+        const std::string lang = vise::core::active_core_language();
+        return copy_utf8_to_c_buf(lang, out_code, cap);
+    } catch (...) {
+        if (out_code != nullptr && cap > 0u)
+            out_code[0] = '\0';
+        return 0;
+    }
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_language_setting_v1(char* out_setting, uint32_t cap)
+{
+    try {
+        const std::string setting = vise::core::active_core_language_setting();
+        return copy_utf8_to_c_buf(setting, out_setting, cap);
+    } catch (...) {
+        if (out_setting != nullptr && cap > 0u)
+            out_setting[0] = '\0';
+        return 0;
+    }
+}
+
+VISE_CORE_API int VISE_CALL vise_core_set_language_v1(const char* code)
+{
+    if (code == nullptr || code[0] == '\0')
+        return 0;
+    try {
+        std::string_view sv(code);
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+            sv.remove_prefix(1u);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+            sv.remove_suffix(1u);
+        if (sv.empty())
+            return 0;
+        const bool is_auto =
+            sv.size() == 4u &&
+            (sv[0] == 'a' || sv[0] == 'A') &&
+            (sv[1] == 'u' || sv[1] == 'U') &&
+            (sv[2] == 't' || sv[2] == 'T') &&
+            (sv[3] == 'o' || sv[3] == 'O');
+        if (!is_auto && vise::core::normalize_core_language(sv).empty())
+            return 0;
+        const std::string before = vise::core::active_core_language();
+        (void)vise::core::set_core_language_setting(sv);
+        const std::string after = vise::core::active_core_language();
+        if (after != before) {
+            maybe_request_overlay_cjk_font_rebuild();
+            broadcast_active_core_language_event(after);
+        }
+        return 1;
+    } catch (...) {
+        return 0;
+    }
 }
 
 VISE_CORE_API int VISE_CALL vise_core_early_register_hook_v1(

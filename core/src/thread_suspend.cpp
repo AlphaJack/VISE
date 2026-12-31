@@ -47,6 +47,21 @@ QueryThreadFn query_thread_fn() noexcept
     return fn;
 }
 
+// NtSuspendThread, for its status: SuspendThread maps a terminating thread and a
+// handle without the right to suspend to the same ERROR_ACCESS_DENIED.
+using SuspendThreadFn = LONG(NTAPI*)(HANDLE thread, ULONG* previous_count);
+constexpr LONG status_thread_is_terminating = static_cast<LONG>(0xC000004Bu);
+// How long a patch waits for a terminating thread to be gone. A thread that has
+// started to exit is gone within a scheduler tick or two; the bound keeps a
+// thread that never finishes from stalling the patch (which then fails).
+constexpr DWORD terminating_thread_wait_ms = 1000u;
+
+SuspendThreadFn suspend_thread_fn() noexcept
+{
+    static const SuspendThreadFn fn = ntdll_fn<SuspendThreadFn>("NtSuspendThread");
+    return fn;
+}
+
 // Under Wine a thread is listed before it runs: it has no TEB until then, and
 // GetThreadContext waits for it to start. When the thread creating it is
 // suspended here, that never happens. It has run none of the game's code and
@@ -83,6 +98,7 @@ bool OtherThreadsSuspended::suspend() noexcept
     // Looked up before any thread is suspended: the lookup takes the loader's lock.
     const auto next_thread = ntdll_fn<NextThreadFn>("NtGetNextThread");
     (void)query_thread_fn();
+    (void)suspend_thread_fn();
 
     // Suspends the thread unless it is this one or already dealt with.
     const auto take = [&](DWORD id) noexcept {
@@ -174,8 +190,8 @@ void OtherThreadsSuspended::resume() noexcept
 }
 
 // Suspends one of this process's threads and records it. True also when
-// the thread has exited since the snapshot; false when a live thread could
-// not be suspended, so the patch must not go in.
+// the thread has exited, or is exiting, since the snapshot; false when a
+// live thread could not be suspended, so the patch must not go in.
 bool OtherThreadsSuspended::suspend_one(DWORD pid, DWORD id) noexcept
 {
     HANDLE thread = OpenThread(SYNCHRONIZE | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
@@ -201,7 +217,16 @@ bool OtherThreadsSuspended::suspend_one(DWORD pid, DWORD id) noexcept
         (void)CloseHandle(thread);
         return owner != 0u;
     }
-    if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+    LONG status = 0;
+    bool suspended = false;
+    if (const SuspendThreadFn nt_suspend = suspend_thread_fn(); nt_suspend != nullptr) {
+        ULONG previous = 0u;
+        status = nt_suspend(thread, &previous);
+        suspended = status >= 0;
+    } else {
+        suspended = SuspendThread(thread) != static_cast<DWORD>(-1);
+    }
+    if (suspended) {
         threads_[count_++] = {id, thread};
         if (not_started(thread))
             return true;
@@ -210,7 +235,16 @@ bool OtherThreadsSuspended::suspend_one(DWORD pid, DWORD id) noexcept
         return GetThreadContext(thread, &context) != 0 ||
                WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
     }
-    const bool exited = WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
+    // STATUS_THREAD_IS_TERMINATING: the thread is on its way out, but its
+    // handle is not signaled yet. A thread that ends while a patch lists the
+    // threads (such as another thread that has just made its own patch) used to
+    // fail that patch. The status alone does not stop the thread: one that
+    // TerminateThread aims at runs user code until its exit APC is delivered.
+    // So it counts as exited only once its handle is signaled, waited for a
+    // bounded time. Any other failure, such as a handle without the right to
+    // suspend, still fails the patch at once.
+    const DWORD wait = status == status_thread_is_terminating ? terminating_thread_wait_ms : 0u;
+    const bool exited = WaitForSingleObject(thread, wait) == WAIT_OBJECT_0;
     (void)CloseHandle(thread);
     return exited;
 }

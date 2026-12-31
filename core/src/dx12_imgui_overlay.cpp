@@ -9,6 +9,7 @@
 #ifdef _WIN32
 
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+#  include <vise/core_language.hpp>
 #  include <imgui.h>
 #  include <imgui_internal.h>
 #  include <imgui_impl_dx12.h>
@@ -199,6 +200,8 @@ ImFont* g_draw_text_fonts[kTextWeightCount][std::size(kDrawTextSizesPx)]{};
 // Pre-bake Regular (0), SemiBold (1), and Bold (2) during initial overlay boot so
 // opening VISE Plugins for the first time never stalls on a lazy font-atlas rebuild.
 std::atomic<uint32_t> g_text_weights_wanted{0x7u};
+std::atomic<bool> g_text_cjk_wanted{false};
+std::vector<ImWchar> g_cjk_glyph_ranges{};
 float g_text_pixel_scale = 1.0f;
 #endif
 std::atomic<SwapChainPresentFn> g_orig_present{nullptr};
@@ -1029,7 +1032,9 @@ ImFont* default_font()
 ImFont* baked_text_font(std::size_t weight, float font_size, const char* begin, const char* end)
 {
     ImFont* baked = g_draw_text_fonts[weight][nearest_draw_text_size(font_size)];
-    if (baked == nullptr || !baked->IsLoaded())
+    bool usable = (baked != nullptr && baked->IsLoaded());
+    const bool check_cjk = !g_text_cjk_wanted.load(std::memory_order_relaxed);
+    if (!usable && !check_cjk)
         return nullptr;
     for (const char* at = begin; at < end;) {
         unsigned int c = 0u;
@@ -1037,10 +1042,21 @@ ImFont* baked_text_font(std::size_t weight, float font_size, const char* begin, 
         if (used <= 0)
             break;
         at += used;
-        if (c >= 0x20u && baked->FindGlyphNoFallback(static_cast<ImWchar>(c)) == nullptr)
+        if (c >= 0x2E80u) {
+            if (!g_text_cjk_wanted.exchange(true, std::memory_order_acq_rel) &&
+                g_active_overlay != nullptr) {
+                g_active_overlay->request_font_rebuild();
+            }
             return nullptr;
+        }
+        if (usable && c >= 0x20u &&
+            baked->FindGlyphNoFallback(static_cast<ImWchar>(c)) == nullptr) {
+            usable = false;
+            if (!check_cjk)
+                return nullptr;
+        }
     }
-    return baked;
+    return usable ? baked : nullptr;
 }
 
 ImFont* draw_text_font(ImFont* current, float font_size, const char* begin, const char* end)
@@ -1800,6 +1816,8 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     gpu_wait_timeout_noted_.store(false, std::memory_order_relaxed);
     frames_rendered_.store(0u, std::memory_order_relaxed);
     present_calls_.store(0u, std::memory_order_relaxed);
+    presents_serviced_.store(0u, std::memory_order_relaxed);
+    output_window_destroyed_.store(false, std::memory_order_relaxed);
     execute_lists_calls_.store(0u, std::memory_order_relaxed);
     width_.store(0u, std::memory_order_relaxed);
     height_.store(0u, std::memory_order_relaxed);
@@ -2097,6 +2115,11 @@ Dx12ImGuiStats Dx12ImGuiOverlay::stats() const noexcept
     Dx12ImGuiStats out{};
     out.frames_rendered = frames_rendered_.load(std::memory_order_relaxed);
     out.present_calls = present_calls_.load(std::memory_order_relaxed);
+    // A hook whose output window was destroyed cannot draw until it has a window again.
+    // Its earlier presents stop counting, as for a hook that never presented.
+    out.presents_serviced = output_window_destroyed_.load(std::memory_order_acquire)
+        ? 0u
+        : presents_serviced_.load(std::memory_order_relaxed);
     out.execute_lists_calls = execute_lists_calls_.load(std::memory_order_relaxed);
     out.width = width_.load(std::memory_order_relaxed);
     out.height = height_.load(std::memory_order_relaxed);
@@ -3504,10 +3527,10 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
     upload_heap.CreationNodeMask = 1u;
     upload_heap.VisibleNodeMask = 1u;
 
-    std::array<ComPtr<ID3D12Resource>, max_buffers> uploads{};
-    std::array<uint8_t*, max_buffers> mapped{};
+    std::array<ComPtr<ID3D12Resource>, frame_ring_size> uploads{};
+    std::array<uint8_t*, frame_ring_size> mapped{};
     const D3D12_RANGE read_none{0u, 0u};
-    for (uint32_t i = 0u; i < max_buffers; ++i) {
+    for (uint32_t i = 0u; i < frame_ring_size; ++i) {
         hr = device_->CreateCommittedResource(
             &upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploads[i]));
@@ -3538,7 +3561,7 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
     info.UserData = this;
     alloc_srv_descriptor(&info, &cpu, &gpu);
     if (cpu.ptr == 0u) {
-        for (uint32_t i = 0u; i < max_buffers; ++i) {
+        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
             if (mapped[i] != nullptr)
                 uploads[i]->Unmap(0u, nullptr);
         }
@@ -3649,7 +3672,7 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
     (void)frame_slot;
     return false;
 #else
-    if (!command_list_ || frame_slot >= max_buffers)
+    if (!command_list_ || frame_slot >= frame_ring_size)
         return false;
 
     bool recorded_commands = false;
@@ -3731,7 +3754,7 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
         auto it = retired_canvases_.begin();
         while (it != retired_canvases_.end()) {
             if (completed >= it->retire_fence) {
-                for (uint32_t i = 0u; i < max_buffers; ++i) {
+                for (uint32_t i = 0u; i < frame_ring_size; ++i) {
                     if (it->upload_buffers[i] && it->upload_mapped[i] != nullptr) {
                         it->upload_buffers[i]->Unmap(0u, nullptr);
                         it->upload_mapped[i] = nullptr;
@@ -3810,7 +3833,7 @@ void Dx12ImGuiOverlay::release_canvas_gpu_resources() noexcept
 {
     std::lock_guard<std::mutex> lock(canvas_mutex_);
     for (LiveCanvas& canvas : canvases_) {
-        for (uint32_t i = 0u; i < max_buffers; ++i) {
+        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
             if (canvas.upload_buffers[i] && canvas.upload_mapped[i] != nullptr) {
                 canvas.upload_buffers[i]->Unmap(0u, nullptr);
                 canvas.upload_mapped[i] = nullptr;
@@ -3826,7 +3849,7 @@ void Dx12ImGuiOverlay::release_canvas_gpu_resources() noexcept
         canvas.dirty = true;
     }
     for (RetiredCanvas& retired : retired_canvases_) {
-        for (uint32_t i = 0u; i < max_buffers; ++i) {
+        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
             if (retired.upload_buffers[i] && retired.upload_mapped[i] != nullptr) {
                 retired.upload_buffers[i]->Unmap(0u, nullptr);
                 retired.upload_mapped[i] = nullptr;
@@ -3966,7 +3989,8 @@ void Dx12ImGuiOverlay::draw_rect_outline(float x, float y, float w, float h,
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
 namespace {
 
-void* read_windows_font(const wchar_t* file_name, int& out_len)
+void* read_windows_font(const wchar_t* file_name, int& out_len,
+                        uint64_t max_bytes = kMaxFontFileBytes)
 {
     out_len = 0;
     wchar_t win_dir[MAX_PATH]{};
@@ -3983,7 +4007,7 @@ void* read_windows_font(const wchar_t* file_name, int& out_len)
     file.seekg(0, std::ios::end);
     const std::streamoff len = file.tellg();
     file.seekg(0, std::ios::beg);
-    if (len <= 0 || static_cast<uint64_t>(len) > kMaxFontFileBytes)
+    if (len <= 0 || static_cast<uint64_t>(len) > max_bytes)
         return nullptr;
     void* owned = IM_ALLOC(static_cast<std::size_t>(len));
     if (owned == nullptr)
@@ -4040,6 +4064,114 @@ void add_crisp_default_font(ImGuiIO& io, float ui_scale)
     if (io.Fonts->AddFontFromMemoryTTF(regular, len, 16.0f, &cfg, kDefaultRanges) == nullptr) {
         io.Fonts->AddFontDefault();
         return;
+    }
+    if (g_text_cjk_wanted.load(std::memory_order_acquire) ||
+        vise::core::active_core_language_needs_cjk()) {
+        static constexpr ImWchar kCjkPunctRanges[] = {
+            0x3000, 0x30FF, // CJK Symbols and Punctuation + Hiragana + Katakana
+            0xFF00, 0xFFEF, // Halfwidth and Fullwidth Forms
+            0,
+        };
+        const std::string active_lang = vise::core::active_core_language();
+        ImFontGlyphRangesBuilder builder;
+        if (active_lang == "zh-TW") {
+            builder.AddRanges(io.Fonts->GetGlyphRangesChineseFull());
+        } else if (active_lang == "ko-KR") {
+            builder.AddRanges(io.Fonts->GetGlyphRangesKorean());
+            builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        } else {
+            builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        }
+        builder.AddRanges(kCjkPunctRanges);
+        const auto add_ui_str = [&](const char* s) {
+            if (s != nullptr && s[0] != '\0')
+                builder.AddText(s);
+        };
+        const auto& ui_tr = vise::core::active_pause_ui_strings();
+        add_ui_str(ui_tr.pause_entry_plugins);
+        add_ui_str(ui_tr.sidebar_header);
+        add_ui_str(ui_tr.sidebar_settings_row);
+        add_ui_str(ui_tr.sidebar_footer_settings);
+        add_ui_str(ui_tr.settings_title);
+        add_ui_str(ui_tr.settings_header_overlay);
+        add_ui_str(ui_tr.tab_general);
+        add_ui_str(ui_tr.tab_advanced);
+        add_ui_str(ui_tr.tab_general_upper);
+        add_ui_str(ui_tr.tab_advanced_upper);
+        add_ui_str(ui_tr.sec_qol);
+        add_ui_str(ui_tr.sec_compat);
+        add_ui_str(ui_tr.sec_runtime);
+        add_ui_str(ui_tr.sec_qol_upper);
+        add_ui_str(ui_tr.sec_compat_upper);
+        add_ui_str(ui_tr.sec_runtime_upper);
+        add_ui_str(ui_tr.label_language);
+        add_ui_str(ui_tr.help_language);
+        for (const char* opt : ui_tr.language_options) add_ui_str(opt);
+        add_ui_str(ui_tr.label_hide_cursor);
+        add_ui_str(ui_tr.help_hide_cursor);
+        add_ui_str(ui_tr.label_auto_skip_intro);
+        add_ui_str(ui_tr.help_auto_skip_intro);
+        add_ui_str(ui_tr.label_skip_intro_videos);
+        add_ui_str(ui_tr.help_skip_intro_videos);
+        add_ui_str(ui_tr.label_update_reminder);
+        add_ui_str(ui_tr.help_update_reminder);
+        add_ui_str(ui_tr.label_frame_gen_compat);
+        add_ui_str(ui_tr.help_frame_gen_compat);
+        add_ui_str(ui_tr.label_save_blob);
+        add_ui_str(ui_tr.help_save_blob);
+        add_ui_str(ui_tr.label_luau_watch);
+        add_ui_str(ui_tr.help_luau_watch);
+        add_ui_str(ui_tr.label_log_level);
+        add_ui_str(ui_tr.help_log_level);
+        add_ui_str(ui_tr.label_game_ui_phone);
+        add_ui_str(ui_tr.help_game_ui_phone);
+        add_ui_str(ui_tr.label_game_ui_text);
+        add_ui_str(ui_tr.help_game_ui_text);
+        for (const char* opt : ui_tr.fg_options) add_ui_str(opt);
+        for (const char* opt : ui_tr.log_options) add_ui_str(opt);
+        add_ui_str(ui_tr.on_label);
+        add_ui_str(ui_tr.off_label);
+        add_ui_str(ui_tr.badge_live);
+        add_ui_str(ui_tr.badge_restart);
+        add_ui_str(ui_tr.status_auto_saved);
+        add_ui_str(ui_tr.status_restart_needed);
+        add_ui_str(ui_tr.status_save_failed);
+        add_ui_str(ui_tr.prompt_back);
+        add_ui_str(ui_tr.prompt_change);
+        add_ui_str(ui_tr.prompt_toggle);
+        ImVector<ImWchar> built_ranges;
+        builder.BuildRanges(&built_ranges);
+        if (!built_ranges.empty()) {
+            g_cjk_glyph_ranges.assign(built_ranges.Data, built_ranges.Data + built_ranges.Size);
+            const wchar_t* cjk_candidates[4] = {
+                L"msyh.ttc", L"simhei.ttf", L"msjh.ttc", L"malgun.ttf"};
+            if (active_lang == "zh-TW") {
+                cjk_candidates[0] = L"msjh.ttc";
+                cjk_candidates[1] = L"msyh.ttc";
+                cjk_candidates[2] = L"simhei.ttf";
+                cjk_candidates[3] = L"malgun.ttf";
+            } else if (active_lang == "ko-KR") {
+                cjk_candidates[0] = L"malgun.ttf";
+                cjk_candidates[1] = L"msyh.ttc";
+                cjk_candidates[2] = L"simhei.ttf";
+                cjk_candidates[3] = L"msjh.ttc";
+            }
+            constexpr uint64_t kMaxCjkFontBytes = 32u * 1024u * 1024u;
+            for (const wchar_t* font_file : cjk_candidates) {
+                int cjk_len = 0;
+                void* cjk_data = read_windows_font(font_file, cjk_len, kMaxCjkFontBytes);
+                if (cjk_data == nullptr)
+                    continue;
+                ImFontConfig cjk_cfg{};
+                cjk_cfg.MergeMode = true;
+                cjk_cfg.FontNo = 0;
+                cjk_cfg.RasterizerDensity = scaled_font_density(1.5f, ui_scale);
+                if (io.Fonts->AddFontFromMemoryTTF(
+                        cjk_data, cjk_len, 16.0f, &cjk_cfg, g_cjk_glyph_ranges.data()) != nullptr) {
+                    break;
+                }
+            }
+        }
     }
     add_draw_text_sizes(io, regular, len, false, 0u, ui_scale);
     const uint32_t wanted = g_text_weights_wanted.load();
@@ -4398,6 +4530,7 @@ void Dx12ImGuiOverlay::hook_wndproc(HWND hwnd) noexcept
     g_orig_wndproc = original_wndproc_;
     g_wndproc_overlay = this;
     wndproc_hooked_.store(true, std::memory_order_release);
+    output_window_destroyed_.store(false, std::memory_order_release);
 }
 
 void Dx12ImGuiOverlay::unhook_wndproc() noexcept
@@ -5269,6 +5402,16 @@ HRESULT Dx12ImGuiOverlay::ensure_hdr_targets(uint32_t width,
     return S_OK;
 }
 
+Dx12ClientSize Dx12ImGuiOverlay::output_client_size() const noexcept
+{
+    RECT client{};
+    if (hwnd_ == nullptr || !IsWindow(hwnd_) || !GetClientRect(hwnd_, &client))
+        return {Dx12ClientSizeKind::minimized, 0u, 0u};
+    return classify_overlay_client_size(
+        static_cast<int64_t>(client.right) - static_cast<int64_t>(client.left),
+        static_cast<int64_t>(client.bottom) - static_cast<int64_t>(client.top));
+}
+
 bool Dx12ImGuiOverlay::should_render_frame() const noexcept
 {
     if (visible_.load(std::memory_order_acquire))
@@ -5312,15 +5455,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
             return reason;
     }
 
-    if (hwnd_ == nullptr || !IsWindow(hwnd_))
-        return S_FALSE;
-
-    RECT client{};
-    if (!GetClientRect(hwnd_, &client))
-        return S_FALSE;
-    const Dx12ClientSize client_size = classify_overlay_client_size(
-        static_cast<int64_t>(client.right) - static_cast<int64_t>(client.left),
-        static_cast<int64_t>(client.bottom) - static_cast<int64_t>(client.top));
+    const Dx12ClientSize client_size = output_client_size();
     if (client_size.kind != Dx12ClientSizeKind::usable) {
         if (client_size.kind == Dx12ClientSizeKind::bogus) {
             note_cycle_once(
@@ -6056,8 +6191,14 @@ void Dx12ImGuiOverlay::on_present(IDXGISwapChain* swap_chain) noexcept
     if (should_render_frame()) {
         const HRESULT render_hr = render_imgui_frame();
         last_hr_.store(render_hr, std::memory_order_relaxed);
+        // S_OK means drawn, or no geometry to draw. S_FALSE is a draw that was skipped.
+        if (render_hr == S_OK)
+            presents_serviced_.fetch_add(1u, std::memory_order_relaxed);
         if (is_dxgi_device_lost(render_hr))
             handle_device_lost(render_hr);
+    } else if (output_client_size().kind == Dx12ClientSizeKind::usable) {
+        // Nothing asks to draw: the hook is alive and could have drawn into this present.
+        presents_serviced_.fetch_add(1u, std::memory_order_relaxed);
     }
 
     if (screenshot_pending_.load(std::memory_order_acquire) &&
@@ -6207,8 +6348,15 @@ LRESULT Dx12ImGuiOverlay::handle_wndproc(HWND hwnd,
         }
     }
 
-    if (message == WM_NCDESTROY)
+    if (message == WM_NCDESTROY) {
+        {
+            // Under the lock, so a hook onto another window that ran meanwhile stays unmarked.
+            SrwSharedLock lock(g_wndproc_lock);
+            if (hwnd_ == hwnd)
+                output_window_destroyed_.store(true, std::memory_order_release);
+        }
         unhook_wndproc();
+    }
 
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
     if (message != WM_NCDESTROY &&
