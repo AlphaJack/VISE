@@ -42,6 +42,7 @@
 #endif
 #include <windows.h>
 #include <wincodec.h>
+#include <vise/vtable_hook.hpp>
 #if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
 #endif
@@ -3267,6 +3268,7 @@ struct PictureInsert {
     const GameUiRuntime::PictureEntry* replacing = nullptr;
     bool store_ok = false;
     bool created = false;
+    bool inplace_gpu = false;
     bool collision = false;
     bool registered = false;
     // What the game refused, for the log ("the game <refused> for ...").
@@ -3346,6 +3348,352 @@ void** picture_texture_slot(const GameUiRuntime::PictureEntry& entry) noexcept
     return textures;
 }
 
+#ifdef _WIN32
+// --- D3D12 in-place texture update ------------------------------------------
+// The game builds a texture object per picture and, on first draw, a GPU
+// texture (ID3D12Resource) for it; the renderer keeps that resource for the
+// life of the texture object. Keep the texture object and copy new pixels into
+// the cached resource on the game's queue instead of creating a texture per
+// upload.
+namespace {
+
+std::atomic<void*> g_gpu_device{nullptr};
+std::atomic<void*> g_gpu_queue{nullptr};
+std::atomic<int> g_gpu_hook_state{0};
+
+struct GpuResourceSlot {
+    std::atomic<uint32_t> width{0u};
+    std::atomic<uint32_t> height{0u};
+    std::atomic<void*> resource{nullptr};
+};
+GpuResourceSlot g_gpu_resources[16];
+
+vise::core::VtableSlotHook g_gpu_placed_hook;
+vise::core::VtableSlotHook g_gpu_committed_hook;
+vise::core::VtableSlotHook g_gpu_reserved_hook;
+void* g_gpu_orig_placed = nullptr;
+void* g_gpu_orig_committed = nullptr;
+void* g_gpu_orig_reserved = nullptr;
+
+bool gpu_make_writable(void** slot, void*, uintptr_t* previous) noexcept
+{
+    DWORD old = 0u;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    *previous = old;
+    return true;
+}
+
+void gpu_restore_protect(void** slot, void*, uintptr_t previous) noexcept
+{
+    DWORD old = 0u;
+    (void)VirtualProtect(slot, sizeof(void*), static_cast<DWORD>(previous), &old);
+}
+
+constexpr vise::core::VtableSlotProtectOps kGpuProtect{&gpu_make_writable, &gpu_restore_protect,
+                                                       nullptr};
+
+void gpu_note_created(const void* desc, void* resource) noexcept
+{
+    if (desc == nullptr || resource == nullptr)
+        return;
+    const auto* d = static_cast<const D3D12_RESOURCE_DESC*>(desc);
+    if (d->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+        return;
+    const uint32_t width = static_cast<uint32_t>(d->Width);
+    const uint32_t height = d->Height;
+    if (width < 256u || height < 256u)
+        return;
+    GpuResourceSlot* free_slot = nullptr;
+    for (auto& slot : g_gpu_resources) {
+        if (slot.resource.load(std::memory_order_acquire) == resource)
+            return;
+        if (slot.width.load(std::memory_order_relaxed) == width &&
+            slot.height.load(std::memory_order_relaxed) == height) {
+            slot.resource.store(resource, std::memory_order_release);
+            return;
+        }
+        if (free_slot == nullptr && slot.resource.load(std::memory_order_acquire) == nullptr)
+            free_slot = &slot;
+    }
+    if (free_slot == nullptr)
+        return;
+    free_slot->width.store(width, std::memory_order_relaxed);
+    free_slot->height.store(height, std::memory_order_relaxed);
+    free_slot->resource.store(resource, std::memory_order_release);
+}
+
+using GpuCommittedFn = HRESULT(WINAPI*)(void*, const void*, uint32_t, const void*, uint32_t,
+                                        const void*, const void*, void**);
+using GpuPlacedFn = HRESULT(WINAPI*)(void*, void*, uint64_t, const void*, uint32_t,
+                                     const void*, const void*, void**);
+using GpuReservedFn = HRESULT(WINAPI*)(void*, const void*, uint32_t, const void*, const void*,
+                                       void**);
+
+HRESULT WINAPI gpu_create_committed(void* self, const void* heap, uint32_t flags,
+                                    const void* desc, uint32_t state, const void* clear,
+                                    const void* iid, void** out) noexcept
+{
+    const auto original = reinterpret_cast<GpuCommittedFn>(g_gpu_orig_committed);
+    if (original == nullptr)
+        return E_FAIL;
+    const HRESULT hr = original(self, heap, flags, desc, state, clear, iid, out);
+    if (SUCCEEDED(hr) && out != nullptr)
+        gpu_note_created(desc, *out);
+    return hr;
+}
+
+HRESULT WINAPI gpu_create_placed(void* self, void* heap, uint64_t offset, const void* desc,
+                                 uint32_t state, const void* clear, const void* iid,
+                                 void** out) noexcept
+{
+    const auto original = reinterpret_cast<GpuPlacedFn>(g_gpu_orig_placed);
+    if (original == nullptr)
+        return E_FAIL;
+    const HRESULT hr = original(self, heap, offset, desc, state, clear, iid, out);
+    if (SUCCEEDED(hr) && out != nullptr)
+        gpu_note_created(desc, *out);
+    return hr;
+}
+
+HRESULT WINAPI gpu_create_reserved(void* self, const void* desc, uint32_t layout,
+                                   const void* clear, const void* iid, void** out) noexcept
+{
+    const auto original = reinterpret_cast<GpuReservedFn>(g_gpu_orig_reserved);
+    if (original == nullptr)
+        return E_FAIL;
+    const HRESULT hr = original(self, desc, layout, clear, iid, out);
+    if (SUCCEEDED(hr) && out != nullptr)
+        gpu_note_created(desc, *out);
+    return hr;
+}
+
+void gpu_try_install() noexcept
+{
+    if (g_gpu_hook_state.load(std::memory_order_acquire) != 0)
+        return;
+    void* const device = g_gpu_device.load(std::memory_order_acquire);
+    if (device == nullptr)
+        return;
+    int expected = 0;
+    if (!g_gpu_hook_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
+        return;
+    (void)g_gpu_committed_hook.install(device, 27u, reinterpret_cast<void*>(&gpu_create_committed),
+                                       &g_gpu_orig_committed, &kGpuProtect);
+    (void)g_gpu_placed_hook.install(device, 29u, reinterpret_cast<void*>(&gpu_create_placed),
+                                    &g_gpu_orig_placed, &kGpuProtect);
+    (void)g_gpu_reserved_hook.install(device, 30u, reinterpret_cast<void*>(&gpu_create_reserved),
+                                      &g_gpu_orig_reserved, &kGpuProtect);
+}
+
+} // namespace
+#endif
+#ifdef _WIN32
+namespace {
+
+struct GpuUploadState {
+    std::mutex mutex;
+    ID3D12Resource* buffer = nullptr;
+    uint8_t* mapped = nullptr;
+    UINT64 row_pitch = 0u;
+    UINT64 size = 0u;
+    ID3D12CommandAllocator* allocator = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    UINT64 fence_value = 0u;
+    HANDLE event = nullptr;
+};
+
+GpuUploadState g_gpu_upload;
+
+bool gpu_ensure_objects(ID3D12Device* device, UINT64 row_pitch, uint32_t height) noexcept
+{
+    const UINT64 size = row_pitch * height;
+    if (g_gpu_upload.buffer == nullptr || g_gpu_upload.size < size) {
+        if (g_gpu_upload.buffer != nullptr) {
+            g_gpu_upload.buffer->Release();
+            g_gpu_upload.buffer = nullptr;
+            g_gpu_upload.mapped = nullptr;
+            g_gpu_upload.size = 0u;
+        }
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        heap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        heap.CreationNodeMask = 1u;
+        heap.VisibleNodeMask = 1u;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Alignment = 0u;
+        desc.Width = size;
+        desc.Height = 1u;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1u;
+        desc.SampleDesc.Quality = 0u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ID3D12Resource* buffer = nullptr;
+        const HRESULT hr = device->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(&buffer));
+        if (FAILED(hr) || buffer == nullptr)
+            return false;
+        D3D12_RANGE read_range{0u, 0u};
+        void* mapped = nullptr;
+        if (FAILED(buffer->Map(0u, &read_range, &mapped)) || mapped == nullptr) {
+            buffer->Release();
+            return false;
+        }
+        g_gpu_upload.buffer = buffer;
+        g_gpu_upload.mapped = static_cast<uint8_t*>(mapped);
+        g_gpu_upload.row_pitch = row_pitch;
+        g_gpu_upload.size = size;
+    }
+    if (g_gpu_upload.allocator == nullptr) {
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&g_gpu_upload.allocator))))
+            return false;
+    }
+    if (g_gpu_upload.list == nullptr) {
+        if (FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                             g_gpu_upload.allocator, nullptr,
+                                             IID_PPV_ARGS(&g_gpu_upload.list))))
+            return false;
+        (void)g_gpu_upload.list->Close();
+    }
+    if (g_gpu_upload.fence == nullptr) {
+        if (FAILED(device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_gpu_upload.fence))))
+            return false;
+    }
+    if (g_gpu_upload.event == nullptr) {
+        g_gpu_upload.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (g_gpu_upload.event == nullptr)
+            return false;
+    }
+    return true;
+}
+
+bool gpu_update_texture(void* texture, const uint8_t* pixels, std::size_t bytes, uint32_t width,
+                        uint32_t height) noexcept
+{
+    if (texture == nullptr || pixels == nullptr ||
+        bytes < static_cast<std::size_t>(width) * height * 4u)
+        return false;
+    gpu_try_install();
+    void* const device = g_gpu_device.load(std::memory_order_acquire);
+    void* const queue = g_gpu_queue.load(std::memory_order_acquire);
+    if (device == nullptr || queue == nullptr)
+        return false;
+    void* resource = nullptr;
+    for (auto& slot : g_gpu_resources) {
+        if (slot.width.load(std::memory_order_relaxed) == width &&
+            slot.height.load(std::memory_order_relaxed) == height) {
+            resource = slot.resource.load(std::memory_order_acquire);
+            if (resource != nullptr)
+                break;
+        }
+    }
+    if (resource == nullptr)
+        return false;
+
+    std::lock_guard<std::mutex> guard(g_gpu_upload.mutex);
+    auto* const dev = static_cast<ID3D12Device*>(device);
+    auto* const q = static_cast<ID3D12CommandQueue*>(queue);
+    auto* const target = static_cast<ID3D12Resource*>(resource);
+    const UINT64 row_pitch = ((static_cast<UINT64>(width) * 4u + 255u) / 256u) * 256u;
+    if (!gpu_ensure_objects(dev, row_pitch, height))
+        return false;
+    if (g_gpu_upload.row_pitch != row_pitch) {
+        // Buffer was sized for another pitch: recreate.
+        g_gpu_upload.buffer->Release();
+        g_gpu_upload.buffer = nullptr;
+        g_gpu_upload.mapped = nullptr;
+        g_gpu_upload.size = 0u;
+        if (!gpu_ensure_objects(dev, row_pitch, height))
+            return false;
+    }
+
+    // Wait for the previous copy so the upload buffer is free to reuse.
+    if (g_gpu_upload.fence != nullptr && g_gpu_upload.fence_value != 0u) {
+        const UINT64 done = g_gpu_upload.fence->GetCompletedValue();
+        if (done < g_gpu_upload.fence_value) {
+            if (g_gpu_upload.event == nullptr)
+                return false;
+            (void)g_gpu_upload.fence->SetEventOnCompletion(g_gpu_upload.fence_value,
+                                                           g_gpu_upload.event);
+            (void)WaitForSingleObject(g_gpu_upload.event, 100u);
+            if (g_gpu_upload.fence->GetCompletedValue() < g_gpu_upload.fence_value)
+                return false;
+        }
+    }
+
+    const std::size_t row_bytes = static_cast<std::size_t>(width) * 4u;
+    for (uint32_t y = 0u; y < height; ++y)
+        std::memcpy(g_gpu_upload.mapped + row_pitch * y, pixels + row_bytes * y, row_bytes);
+
+    if (FAILED(g_gpu_upload.allocator->Reset()))
+        return false;
+    if (FAILED(g_gpu_upload.list->Reset(g_gpu_upload.allocator, nullptr)))
+        return false;
+
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = target;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    g_gpu_upload.list->ResourceBarrier(1u, &barrier);
+
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = target;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0u;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = g_gpu_upload.buffer;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Offset = 0u;
+    src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    src.PlacedFootprint.Footprint.Width = width;
+    src.PlacedFootprint.Footprint.Height = height;
+    src.PlacedFootprint.Footprint.Depth = 1u;
+    src.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(row_pitch);
+    g_gpu_upload.list->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    g_gpu_upload.list->ResourceBarrier(1u, &barrier);
+
+    if (FAILED(g_gpu_upload.list->Close()))
+        return false;
+    ID3D12CommandList* lists[] = {g_gpu_upload.list};
+    q->ExecuteCommandLists(1u, lists);
+    const UINT64 target_value = ++g_gpu_upload.fence_value;
+    if (FAILED(q->Signal(g_gpu_upload.fence, target_value)))
+        return false;
+    return true;
+}
+
+bool picture_gpu_try_update(void** slot, PictureInsert& insert) noexcept
+{
+    if (slot == nullptr || *slot == nullptr || insert.replacing == nullptr)
+        return false;
+    if (!gpu_update_texture(*slot, insert.pixels.data(), insert.pixels.size(), insert.width,
+                            insert.height))
+        return false;
+    insert.texture = *slot;
+    insert.created = true;
+    insert.registered = true;
+    insert.dictionary = insert.replacing->dictionary;
+    insert.slot = insert.replacing->slot;
+    insert.inplace_gpu = true;
+    return true;
+}
+
+} // namespace
+#endif
+
 void picture_insert_thunk(void* user)
 {
     auto& insert = *static_cast<PictureInsert*>(user);
@@ -3374,6 +3722,8 @@ void picture_insert_thunk(void* user)
             insert.refused = "could not find the existing picture texture";
             return;
         }
+        if (picture_gpu_try_update(texture_slot, insert))
+            return;
     } else if (game.key_exists(store, insert.key)) {
         insert.collision = true;
         return;
@@ -3715,6 +4065,11 @@ vise_status_t insert_txd_pixels(
                                          : "game ui phone: GameDevice texture refresh unavailable");
         if (status < 0 && !out_insert.created)
             return VISE_ERR_UNAVAILABLE;
+    }
+    if (out_insert.inplace_gpu) {
+        static std::atomic<int> reported{0};
+        if (reported.fetch_add(1, std::memory_order_acq_rel) == 0)
+            report(runtime, "game ui picture: D3D12 in-place update on");
     }
     if (!out_insert.created || !out_insert.registered) {
         std::array<char, 256> line{};
@@ -28696,6 +29051,17 @@ bool init_game_ui(
            runtime.pause_close_ready.load(std::memory_order_acquire) ||
            runtime.settings_symbols_ok || runtime.phone_symbols_ok || runtime.map_symbols_ok ||
            runtime.map_sprites_symbols_ok;
+}
+
+void vise_picture_note_overlay_device(void* device, void* queue) noexcept
+{
+#ifdef _WIN32
+    g_gpu_device.store(device, std::memory_order_release);
+    g_gpu_queue.store(queue, std::memory_order_release);
+#else
+    (void)device;
+    (void)queue;
+#endif
 }
 
 } // namespace vise::core

@@ -45,6 +45,8 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 
 namespace vise::core {
 
+void vise_picture_note_overlay_device(void* device, void* queue) noexcept;
+
 Dx12ImGuiOverlay* g_active_overlay = nullptr;
 
 namespace {
@@ -4414,6 +4416,8 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     swap_chain_ = swap_chain;
     command_queue_ = command_queue;
     device_ = sc_device;
+    if (device_ && command_queue_)
+        vise_picture_note_overlay_device(device_.Get(), command_queue_.Get());
     rtv_descriptor_size_ =
         device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     srv_descriptor_size_ =
