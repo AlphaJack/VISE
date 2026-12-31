@@ -356,6 +356,48 @@ class ViseManageTests(unittest.TestCase):
         # A likely typo points at the key.
         self.assertEqual(mod.INI_KEY_ALIAS_HINTS.get("tick_mode"), "game_tick")
 
+    def test_menu_plugin_config_keys(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("vise_manage_menu_keys", str(CLI_PATH))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["vise_manage_menu_keys"] = mod
+        spec.loader.exec_module(mod)
+
+        for value in ("hidden", "OFF", "none"):
+            parsed = mod.parse_vise_ini_text(f"[vise]\nmenu_window = {value}\n")
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertEqual(parsed.config["menu_window"], value.lower())
+        for value, want in (("true", True), ("0", False)):
+            parsed = mod.parse_vise_ini_text(f"[vise]\nlock_game_input = {value}\n")
+            self.assertTrue(parsed.ok, parsed.errors)
+            self.assertIs(parsed.config["lock_game_input"], want)
+
+        # VISE Menu finds lock_game_input only under an explicit header. menu_window needs none.
+        headerless = mod.parse_vise_ini_text("menu_window = hidden\nlock_game_input = false\n")
+        self.assertFalse(headerless.ok)
+        self.assertEqual(len(headerless.errors), 1, headerless.errors)
+        self.assertIn("line 2: lock_game_input has no effect without a [vise] header", headerless.errors[0])
+        self.assertEqual(headerless.error_details[0]["kind"], "missing_section")
+        self.assertTrue(mod.parse_vise_ini_text("menu_window = hidden\n").ok)
+        self.assertTrue(mod.parse_vise_ini_text("[luau]\nmax_scripts = 8\n[VISE]\nlock_game_input = false\n").ok)
+
+        bad = mod.parse_vise_ini_text("menu_window = hiden\nlock_game_input = maybe\n")
+        self.assertIn("invalid menu_window 'hiden'", " ".join(bad.errors))
+        self.assertIn("invalid boolean for lock_game_input", " ".join(bad.errors))
+        # A typo points at the key.
+        typo = mod.parse_vise_ini_text("[vise]\nmenu_windw = hidden\n")
+        self.assertIn("unknown key 'menu_windw'", " ".join(typo.errors))
+        self.assertIn("'menu_window'", typo.error_details[0]["fix"])
+
+        schema = json.loads(
+            (CLI_PATH.resolve().parent.parent / "sdk" / "vscode" / "vise.ini.schema.json").read_text(encoding="utf-8")
+        )
+        vise_props = schema["properties"]["vise"]["properties"]
+        self.assertEqual(set(vise_props["menu_window"]["enum"]), set(mod.VALID_MENU_WINDOW_VALUES))
+        self.assertEqual(vise_props["lock_game_input"]["type"], "boolean")
+
     def test_qol_config_is_opt_in(self) -> None:
         spec = importlib.util.spec_from_file_location("vise_manage_qol", str(CLI_PATH))
         assert spec is not None and spec.loader is not None
@@ -1705,14 +1747,14 @@ class ViseManageTests(unittest.TestCase):
     def test_validate_forwards_max_source_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             big = Path(tmp) / "big.luau"
-            big.write_bytes(b"-- " + b"a" * (300 * 1024 - 3))
+            big.write_bytes(b"-- " + b"a" * (1200 * 1024 - 3))
 
             res_default = run_cli("validate", str(big), "--strict", "--json")
             self.assertEqual(res_default.returncode, 1, res_default.stdout + res_default.stderr)
-            self.assertIn("262144-byte", res_default.stdout)
+            self.assertIn("1048576-byte", res_default.stdout)
 
             res_raised = run_cli(
-                "validate", str(big), "--strict", "--json", "--max-source-bytes", "524288"
+                "validate", str(big), "--strict", "--json", "--max-source-bytes", "2097152"
             )
             self.assertEqual(res_raised.returncode, 0, res_raised.stdout + res_raised.stderr)
             self.assertTrue(json.loads(res_raised.stdout)["passed"])
@@ -3333,9 +3375,9 @@ local api = require( --[[ shared API ]] "api")
                 encoding="utf-8",
             )
 
-            # Oversized script exceeding 262,144 B watcher cap.
+            # Oversized script exceeding 1,048,576 B watcher cap.
             (scripts_dir / "oversized_script.luau").write_text(
-                "-- " + ("X" * 270000) + "\nvise.log('big')\n",
+                "-- " + ("X" * 1100000) + "\nvise.log('big')\n",
                 encoding="utf-8",
             )
 
@@ -3368,7 +3410,7 @@ local api = require( --[[ shared API ]] "api")
             oversized_chk = checks["script.oversized_script.luau"]
             self.assertEqual(oversized_chk["severity"], "warn")
             self.assertEqual(oversized_chk["path"], str(scripts_dir / "oversized_script.luau"))
-            self.assertIn("262144", oversized_chk["message"])
+            self.assertIn("1048576", oversized_chk["message"])
             self.assertTrue(oversized_chk["fix"])
 
             # Broken local require() targets flagged as error with path and fix hint.

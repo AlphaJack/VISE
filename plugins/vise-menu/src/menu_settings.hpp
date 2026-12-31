@@ -247,7 +247,6 @@ struct TrainerPreferences {
     int longarm_carry_limit = 2;
     float noclip_speed = 35.0f;
     float freecam_speed = 30.0f;
-    bool save_toggles = true;
     bool save_protection = true;
     bool godmode = false;
     bool never_wanted = false;
@@ -305,7 +304,7 @@ struct MenuProfileData {
     TrainerPreferences prefs{};
     std::vector<CustomBookmark> bookmarks;
     RowKeyBindingSet row_bindings{}; // Off and empty by default (issue #219).
-    std::vector<StartupToggle> startup_toggles; // Toggle rows switched on once per launch.
+    std::vector<StartupToggle> startup_toggles; // Toggle rows with a start state other than their default.
 };
 
 [[nodiscard]] inline MenuSettings sanitize_menu_settings(MenuSettings s) {
@@ -1085,22 +1084,29 @@ inline void retarget_settings_filename_case(std::filesystem::path& file_path) {
     return out;
 }
 
-// "startup_toggles" member of vise-menu-settings.json:
-//   "startup_toggles": [ {"row": "self/super_jump", "label": "Super Jump"} ],
+// "start_states" member of vise-menu-settings.json; "last" is only used by "SAVE":
+//   "start_states": [ {"row": "misc/hide_hud", "label": "Hide HUD", "state": "SAVE", "last": true} ],
 [[nodiscard]] inline std::string serialize_startup_toggles_json(const std::vector<StartupToggle>& raw) {
     const std::vector<StartupToggle> items = sanitize_startup_toggles(raw);
-    std::string out = "  \"startup_toggles\": [";
+    std::string out = "  \"start_states\": [";
     for (std::size_t i = 0u; i < items.size(); ++i) {
         out += (i == 0u) ? "\n" : ",\n";
         out += "    {\"row\": \"" + menu_settings_detail::escape_json(items[i].row_id) +
-               "\", \"label\": \"" + menu_settings_detail::escape_json(items[i].label) + "\"}";
+               "\", \"label\": \"" + menu_settings_detail::escape_json(items[i].label) +
+               "\", \"state\": \"" + std::string(start_state_name(items[i].state)) + "\"";
+        if (items[i].state == StartState::Save) {
+            out += items[i].last ? ", \"last\": true" : ", \"last\": false";
+        }
+        out += "}";
     }
     out += items.empty() ? "],\n" : "\n  ],\n";
     return out;
 }
 
-// Never fails: bad items are skipped. `arr` includes its brackets.
-[[nodiscard]] inline std::vector<StartupToggle> parse_startup_toggles_json(std::string_view arr) {
+// Never fails: bad items are skipped. `arr` includes its brackets. `legacy` is for
+// "startup_toggles" of v1.2.2, which held only ON rows and has no states.
+[[nodiscard]] inline std::vector<StartupToggle> parse_startup_toggles_json(std::string_view arr,
+                                                                            bool legacy = false) {
     std::vector<StartupToggle> items;
     std::size_t pos = 1u;
     while (items.size() < kMaxStartupToggles * 2u) {
@@ -1117,6 +1123,16 @@ inline void retarget_settings_filename_case(std::filesystem::path& file_path) {
         StartupToggle t{};
         if (menu_settings_detail::find_json_string(item, "row", t.row_id)) {
             (void)menu_settings_detail::find_json_string(item, "label", t.label);
+            if (!legacy) {
+                std::string state;
+                (void)menu_settings_detail::find_json_string(item, "state", state);
+                const auto* const name = std::find(std::begin(kStartStateNames), std::end(kStartStateNames), state);
+                if (name == std::end(kStartStateNames)) {
+                    continue;
+                }
+                t.state = static_cast<StartState>(name - std::begin(kStartStateNames));
+            }
+            (void)menu_settings_detail::find_json_bool(item, "last", t.last);
             items.push_back(std::move(t));
         }
     }
@@ -1363,7 +1379,6 @@ public:
                       "    \"longarm_carry_limit\": %d,\n"
                       "    \"noclip_speed\": %.1f,\n"
                       "    \"freecam_speed\": %.1f,\n"
-                      "    \"save_toggles\": %s,\n"
                       "    \"save_protection\": %s,\n"
                       "    \"godmode\": %s,\n"
                       "    \"never_wanted\": %s,\n"
@@ -1402,7 +1417,6 @@ public:
                       pr.longarm_carry_limit,
                       static_cast<double>(pr.noclip_speed),
                       static_cast<double>(pr.freecam_speed),
-                      pr.save_toggles ? "true" : "false",
                       pr.save_protection ? "true" : "false",
                       pr.godmode ? "true" : "false",
                       pr.never_wanted ? "true" : "false",
@@ -1625,9 +1639,6 @@ public:
             if (menu_settings_detail::find_json_number(tuning_obj, "freecam_speed", num)) {
                 (void)menu_settings_detail::try_double_to_float(num, parsed.prefs.freecam_speed);
             }
-            if (menu_settings_detail::find_json_bool(tuning_obj, "save_toggles", bval)) {
-                parsed.prefs.save_toggles = bval;
-            }
             if (menu_settings_detail::find_json_bool(tuning_obj, "save_protection", bval)) {
                 parsed.prefs.save_protection = bval;
             }
@@ -1774,9 +1785,30 @@ public:
             parsed.row_bindings = parse_row_key_bindings_json(rkb_obj);
         }
         std::string_view startup_arr;
-        if (menu_settings_detail::find_json_array(root, "startup_toggles", startup_arr)) {
+        if (menu_settings_detail::find_json_array(root, "start_states", startup_arr)) {
             recognized = true;
             parsed.startup_toggles = parse_startup_toggles_json(startup_arr);
+        } else {
+            // v1.2.2 and older.
+            if (menu_settings_detail::find_json_array(root, "startup_toggles", startup_arr)) {
+                recognized = true;
+                parsed.startup_toggles = parse_startup_toggles_json(startup_arr, true);
+            }
+            std::string_view tuning;
+            bool persisted = true;
+            if (menu_settings_detail::find_json_object(root, "tuning", tuning)) {
+                (void)menu_settings_detail::find_json_bool(tuning, "save_toggles", persisted);
+            }
+            if (!persisted) {
+                // Saving the core toggles was turned off. It never covered Super Jump.
+                for (const RememberedRow& r : kRememberedRows) {
+                    if (r.row_id != "self/super_jump") {
+                        parsed.startup_toggles.push_back(
+                            {std::string(r.row_id), std::string(r.label), StartState::Off});
+                    }
+                }
+                parsed.startup_toggles = sanitize_startup_toggles(std::move(parsed.startup_toggles));
+            }
         }
 
         if (!recognized) {

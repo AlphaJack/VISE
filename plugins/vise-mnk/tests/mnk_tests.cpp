@@ -1184,6 +1184,13 @@ void test_modern_native_runners_and_standby_hooks() {
     EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
     EXPECT(reason_is(reason, "bogdy"));
 
+    for (const char* name : {"suspect.exe", "suspect-native.exe", "suspect_native.dll"}) {
+        mod_probe.module_names = name;
+        EXPECT(should_auto_standby_for_native_runner(false, mod_probe, &reason));
+        EXPECT(reason_is(reason, "suspect"));
+        EXPECT(!should_auto_standby_for_native_runner(true, mod_probe, &reason));
+        EXPECT(reason_is(reason, "suspect"));
+    }
     mod_probe.module_names = "tequila.dll";
     EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
     EXPECT(reason_is(reason, "tequila"));
@@ -1394,11 +1401,11 @@ void test_modern_native_runners_and_standby_hooks() {
     gate_in.enabled = true;
     const auto opted_gate = vise_mnk::decide_focus_gate(gate_in);
     const auto opted_hooks = vise_mnk::decide_mouse_hook_policy(
-        true, false, opted_gate.raw_mouse_capture, opted_gate.clip_cursor, false);
+        true, true, opted_gate.raw_mouse_capture, opted_gate.clip_cursor, false);
     EXPECT(opted_gate.clip_cursor);
     EXPECT(opted_gate.raw_mouse_capture);
-    EXPECT(opted_hooks.register_raw_mouse);
-    EXPECT(opted_hooks.clip_cursor);
+    EXPECT(!opted_hooks.register_raw_mouse);
+    EXPECT(!opted_hooks.clip_cursor);
     EXPECT(!opted_hooks.show_cursor);
     EXPECT(!opted_hooks.touch_f6_cursor_lock);
 }
@@ -1793,7 +1800,7 @@ void test_menu_ext_calls_survive_a_throwing_table() {
     EXPECT(!vise_mnk::menu_ext_reports_open(&table));
 }
 
-void test_focus_loss_preserves_mouse_look_and_gates_raw_capture() {
+void test_focus_loss_clears_mouse_look_and_gates_raw_capture() {
     using vise_mnk::decide_focus_gate;
     using vise_mnk::FocusGateInput;
     using vise_mnk::kRawMouseInputSink;
@@ -1812,24 +1819,25 @@ void test_focus_loss_preserves_mouse_look_and_gates_raw_capture() {
     EXPECT(locked.raw_mouse_capture);
     EXPECT(locked.raw_mouse_flags == kRawMouseInputSink);
 
-    // Alt-Tab: sticky look stays latched, but look, clip, and raw capture drop.
+    // Alt-Tab: sticky look clears, but look, clip, and raw capture drop.
     in.focused = false;
     const auto unfocused = decide_focus_gate(in);
-    EXPECT(!unfocused.clear_mouse_look_desired);
+    EXPECT(unfocused.clear_mouse_look_desired);
     EXPECT(!unfocused.mouse_look_active);
     EXPECT(!unfocused.clip_cursor);
     EXPECT(!unfocused.raw_mouse_capture);
     EXPECT(unfocused.raw_mouse_flags == 0u);
 
-    // Refocus resumes the same sticky look and registers raw capture again.
+    in.mouse_look_desired = false; // Apply the blur decision before refocus.
     in.focused = true;
     const auto refocused = decide_focus_gate(in);
     EXPECT(!refocused.clear_mouse_look_desired);
-    EXPECT(refocused.mouse_look_active);
-    EXPECT(refocused.clip_cursor);
+    EXPECT(!refocused.mouse_look_active);
+    EXPECT(!refocused.clip_cursor);
     EXPECT(refocused.raw_mouse_capture);
     EXPECT(refocused.raw_mouse_flags == kRawMouseInputSink);
 
+    in.mouse_look_desired = true; // F2
     // Menu open while focused keeps the latch and raw capture, but not the clip.
     in.menu_open = true;
     const auto menu = decide_focus_gate(in);
@@ -1877,7 +1885,7 @@ int main() {
     test_2d_radial_deadzone_compensation_and_zero_drift();
     test_low_fps_smooth_decay_reversal_and_nan_safety();
     test_menu_open_unfocused_and_disabled_suppression();
-    test_focus_loss_preserves_mouse_look_and_gates_raw_capture();
+    test_focus_loss_clears_mouse_look_and_gates_raw_capture();
     test_mouse_wheel_pulses();
     test_ini_config_parsing_serialization_and_file_roundtrip();
     test_sdl3_button_mapping_all_14_buttons();

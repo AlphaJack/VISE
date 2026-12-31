@@ -1,4 +1,5 @@
 #include <vise/core_config.hpp>
+#include <vise/core_language.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -298,6 +299,7 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
 
     CoreConfig parsed{};
     Section active_section = Section::vise;
+    bool header_seen = false;
     std::size_t offset = 0u;
     std::size_t line_number = 0u;
     // A bad `key = value` line is skipped, not fatal: one typo must not reset the rest.
@@ -345,6 +347,7 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 active_section = Section::tracer;
             else
                 return make_error(line_number, "unsupported section '[" + std::string(section) + "]'");
+            header_seen = true;
             continue;
         }
 
@@ -569,6 +572,23 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.pause_plugins_submenu = enabled;
+        } else if (key == "language") {
+            const std::string_view raw_lang = trim_ascii(unquote_ascii(value));
+            const std::string lower_lang = to_ascii_lower(raw_lang);
+            if (lower_lang == "auto" || lower_lang == "automatic" ||
+                lower_lang == "system" || lower_lang == "default") {
+                parsed.language = "auto";
+            } else {
+                const std::string_view normalized = normalize_core_language(raw_lang);
+                if (normalized.empty()) {
+                    note(line_number,
+                         "language must be auto or a supported locale "
+                         "(en, zh-CN, zh-TW, ko-KR, de, es, fr, pt-BR, ru, tr, vi, ar)");
+                    parsed.language = "auto";
+                    continue;
+                }
+                parsed.language.assign(normalized.data(), normalized.size());
+            }
         } else if (key == "text_label_max_overrides") {
             if (!parse_clamped_u32(value, text_label_min_overrides, text_label_max_overrides_upper,
                                    parsed.text_label_max_overrides))
@@ -595,9 +615,16 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 continue;
             }
             parsed.scripts_dir.assign(value.data(), value.size());
-        } else if (key == "max_scripts" || key == "max_source_bytes" || key == "max_storage_bytes" ||
+        } else if (key == "menu_window" || key == "max_scripts" ||
+                   key == "max_source_bytes" || key == "max_storage_bytes" ||
                    key == "max_memory_bytes") {
-            // Luau plugin limits, validated by that plugin's own parser.
+            // The menu and Luau plugins validate these settings.
+            continue;
+        } else if (key == "menu_window" || key == "lock_game_input") {
+            // VISE Menu keys, validated by that plugin's own parser. It reads lock_game_input
+            // through the Win32 profile API, which has no implicit section.
+            if (key == "lock_game_input" && !header_seen)
+                note(line_number, "lock_game_input has no effect without a [vise] header above it");
             continue;
         } else {
             note(line_number, "unknown key '" + std::string(raw_key) + "'");

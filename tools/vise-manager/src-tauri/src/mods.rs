@@ -2254,32 +2254,24 @@ pub fn is_blocked_executable_name(filename: &str) -> bool {
     !ext.is_empty() && BLOCKED_EXECUTABLE_EXTENSIONS.iter().any(|&e| e == ext)
 }
 
-/// Companion helper `.exe` tools (e.g. mesh/asset converters invoked by a native plugin)
+/// Without explicit archive approval, companion helper `.exe` tools (e.g. mesh/asset converters invoked by a native plugin)
 /// are permitted only when nested inside a mod subfolder under `plugins/<mod>/...` or
 /// `packages/<id>/...`, never at archive root and never as setup/installer executables.
 pub fn is_allowed_companion_exe_parts(parts: &[String]) -> bool {
-    if parts.len() < 3 {
-        return false;
-    }
-    let leaf = match parts.last() {
-        Some(l) => l.to_ascii_lowercase(),
-        None => return false,
-    };
-    if !leaf.ends_with(".exe") {
-        return false;
-    }
-    let stem = &leaf[..leaf.len() - 4];
-    if stem.is_empty() {
-        return false;
-    }
-    for tok in stem.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if matches!(tok, "setup" | "installer" | "install" | "uninst" | "uninstall") {
-            return false;
-        }
-    }
-    parts[..parts.len() - 2]
-        .iter()
-        .any(|seg| seg.eq_ignore_ascii_case("plugins") || seg.eq_ignore_ascii_case("packages"))
+    parts.len() >= 3
+        && is_safe_helper(&parts[parts.len() - 1])
+        && parts[..parts.len() - 2]
+            .iter()
+            .any(|seg| seg.eq_ignore_ascii_case("plugins") || seg.eq_ignore_ascii_case("packages"))
+}
+
+pub(crate) fn is_safe_helper(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    let Some(stem) = low.strip_suffix(".exe") else { return false };
+    !stem.is_empty() && !stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| {
+        ["setup", "installer", "install", "uninst", "uninstall"].iter()
+            .any(|prefix| token.starts_with(prefix))
+    })
 }
 
 fn is_doc_filename(filename: &str) -> bool {
@@ -2417,6 +2409,10 @@ pub fn route_single_mod_name(filename: &str) -> ViseResult<Option<String>> {
 
 /// Validate a canonical runner-relative destination path.
 pub fn validate_routed_dest(dest: &str, allow_disabled: bool) -> ViseResult<PathBuf> {
+    validate_destination(dest, allow_disabled, false)
+}
+
+fn validate_destination(dest: &str, allow_disabled: bool, allow_exe: bool) -> ViseResult<PathBuf> {
     let parts = validate_archive_parts(dest)?;
     let leaf = parts.last().unwrap();
     if is_protected_runtime_name(leaf) {
@@ -2425,7 +2421,8 @@ pub fn validate_routed_dest(dest: &str, allow_disabled: bool) -> ViseResult<Path
             dest
         )));
     }
-    if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts) {
+    if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts)
+        && !(allow_exe && is_safe_helper(leaf)) {
         return Err(ViseError::mod_err(format!(
             "Blocked executable file is not allowed: {}",
             dest
@@ -2471,6 +2468,112 @@ pub fn validate_routed_dest(dest: &str, allow_disabled: bool) -> ViseResult<Path
             "Unsupported mod destination: {}",
             dest
         ))),
+    }
+}
+
+
+#[derive(serde::Deserialize, Debug, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+enum Layout {
+    #[default]
+    Auto,
+    PluginsRoot,
+    PluginsSubdir,
+    ScriptsRoot,
+    Package,
+    Custom,
+}
+
+#[derive(serde::Deserialize, Debug)]
+pub struct InstallRule {
+    #[serde(rename = "match")]
+    pattern: String,
+    target: String,
+}
+
+#[derive(serde::Deserialize, Debug)]
+pub struct InstallConfig {
+    schema: String,
+    #[serde(default)]
+    layout: Layout,
+    #[serde(default)]
+    subdir: Option<String>,
+    #[serde(default)]
+    pub allow_exe: bool,
+    #[serde(default = "strip_by_default")]
+    strip_top_dir: bool,
+    #[serde(default)]
+    rules: Vec<InstallRule>,
+    #[serde(default, rename = "notes")]
+    _notes: Option<String>,
+}
+
+fn strip_by_default() -> bool { true }
+
+impl InstallConfig {
+    pub(crate) fn validate(&self) -> ViseResult<()> {
+        if self.schema != "vise.install_config.v1" {
+            return Err(ViseError::mod_err("Unsupported install_config schema."));
+        }
+        if let Some(dir) = &self.subdir {
+            if !is_valid_package_id(dir) || is_protected_runtime_name(dir) {
+                return Err(ViseError::mod_err("Invalid install_config subdir."));
+            }
+        } else if matches!(self.layout, Layout::PluginsSubdir | Layout::Package) {
+            return Err(ViseError::mod_err("This layout requires a subdir."));
+        }
+        for rule in &self.rules {
+            let target = validate_archive_parts(&rule.target)?;
+            if !rule.target.starts_with(&format!("{}/", target[0]))
+                || !matches!(target[0].as_str(), "plugins" | "scripts" | "mods" | "packages")
+                || rule.target.contains("..") || rule.target.contains("//") || rule.target.contains("/./")
+                || target.iter().any(|p| is_protected_runtime_name(p) || p.eq_ignore_ascii_case(DISABLED_DIR_NAME))
+            {
+                return Err(ViseError::mod_err("Unsafe install_config target."));
+            }
+            let pattern = &rule.pattern;
+            if pattern == "*" { continue; }
+            if let Some(ext) = pattern.strip_prefix("*.") {
+                if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+                    continue;
+                }
+                return Err(ViseError::mod_err("Invalid extension pattern."));
+            }
+            validate_archive_parts(pattern)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn automatic(&self) -> bool { self.layout == Layout::Auto }
+
+    pub(crate) fn destination(&self, parts: &[String]) -> ViseResult<String> {
+        let path = parts.join("/");
+        let leaf = parts.last().unwrap();
+        let dir = self.subdir.as_deref().unwrap_or_default();
+        match self.layout {
+            Layout::PluginsRoot => return Ok(format!("plugins/{path}")),
+            Layout::PluginsSubdir => return Ok(format!("plugins/{dir}/{path}")),
+            Layout::ScriptsRoot => return Ok(format!("scripts/{path}")),
+            Layout::Package => return Ok(format!("packages/{dir}/{path}")),
+            Layout::Custom => {
+                let lower = path.to_ascii_lowercase();
+                for rule in &self.rules {
+                    let pattern = rule.pattern.to_ascii_lowercase();
+                    let suffix = if pattern.ends_with('/') && lower.starts_with(&pattern) {
+                        &path[pattern.len()..]
+                    } else if pattern == "*" || pattern == lower || leaf.eq_ignore_ascii_case(&pattern)
+                        || pattern.strip_prefix("*.").is_some_and(|ext| lower.ends_with(&format!(".{ext}")))
+                    {
+                        leaf.as_str()
+                    } else {
+                        continue;
+                    };
+                    return Ok(format!("{}/{suffix}", rule.target.trim_end_matches('/')));
+                }
+            }
+            Layout::Auto => {}
+        }
+        Err(ViseError::mod_err(format!("No install rule for {path}")))
     }
 }
 
@@ -2539,12 +2642,24 @@ struct KeptEntry {
 
 /// Inspect a mod ZIP archive and build a validated runner-relative install plan.
 pub fn plan_mod_archive<R: Read + io::Seek>(
+    archive: &mut ZipArchive<R>, archive_name: &str, preferred_slug: Option<&str>,
+    max_entries: usize, max_bytes: u64,
+) -> ViseResult<ModArchivePlan> {
+    plan_with_config(archive, archive_name, preferred_slug, max_entries, max_bytes, None)
+}
+
+pub(crate) fn plan_with_config<R: Read + io::Seek>(
     archive: &mut ZipArchive<R>,
     archive_name: &str,
     preferred_slug: Option<&str>,
     max_entries: usize,
     max_bytes: u64,
+    config: Option<&InstallConfig>,
 ) -> ViseResult<ModArchivePlan> {
+    if let Some(cfg) = config {
+        cfg.validate()?;
+    }
+    let allow_exe = config.is_some_and(|cfg| cfg.allow_exe);
     let entry_count = archive.len();
     if entry_count > max_entries {
         return Err(ViseError::mod_err("Archive exceeds installation limits."));
@@ -2596,7 +2711,8 @@ pub fn plan_mod_archive<R: Read + io::Seek>(
         }
 
         let leaf = parts.last().unwrap();
-        if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts) {
+        if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts)
+            && !(allow_exe && is_safe_helper(leaf)) {
             return Err(ViseError::mod_err(format!(
                 "Blocked executable file is not allowed in mod archive: {}",
                 orig
@@ -2624,7 +2740,18 @@ pub fn plan_mod_archive<R: Read + io::Seek>(
     let mut logical = kept;
     let mut wrapper_name: Option<String> = None;
 
-    while !logical.is_empty() {
+    // Explicit layouts strip a single shared wrapper. Legacy auto detection
+    // below handles its own launcher wrappers and loose documentation.
+    if config.is_some_and(|cfg| cfg.strip_top_dir && !cfg.automatic())
+        && logical.first().is_some_and(|first| logical.iter().all(|i| i.parts.len() > 1 && i.parts[0] == first.parts[0])
+            && !KNOWN_ROOTS.contains(&first.parts[0].to_ascii_lowercase().as_str()))
+    {
+        for item in &mut logical {
+            item.parts.remove(0);
+        }
+    }
+
+    while !logical.is_empty() && config.is_none_or(|cfg| cfg.strip_top_dir && cfg.automatic()) {
         let mut next_logical = Vec::with_capacity(logical.len());
         let mut dropped_txt = false;
         for item in logical {
@@ -2753,7 +2880,7 @@ pub fn plan_mod_archive<R: Read + io::Seek>(
                          content: Option<Vec<u8>>,
                          is_metadata_only: bool|
      -> ViseResult<()> {
-        validate_routed_dest(&dest, false)?;
+        validate_destination(&dest, false, allow_exe)?;
         planned.push(PlannedModEntry {
             dest,
             zip_index,
@@ -2764,7 +2891,11 @@ pub fn plan_mod_archive<R: Read + io::Seek>(
     };
 
     // Step 3: Layout detection and routing.
-    if top_files.contains("vise.mod.json") || top_files.contains("vise-package.json") {
+    if let Some(cfg) = config.filter(|cfg| !cfg.automatic()) {
+        for item in &logical {
+            add_entry(cfg.destination(&item.parts)?, Some(item.zip_index), None, false)?;
+        }
+    } else if top_files.contains("vise.mod.json") || top_files.contains("vise-package.json") {
         // Layout 1: Unified VISE Package with manifest at logical root.
         let fallback_id = sanitize_package_id(
             wrapper_name.as_deref().unwrap_or(slug_source),
@@ -3419,10 +3550,17 @@ where
 ///
 /// Returns `(installed_relative_paths, skipped_entries)`.
 pub fn install_mod_file(
+    runner_dir: &Path, source_path: &Path, overwrite: bool, preferred_slug: Option<&str>,
+) -> ViseResult<(Vec<String>, Vec<String>)> {
+    install_with_config(runner_dir, source_path, overwrite, preferred_slug, None)
+}
+
+fn install_with_config(
     runner_dir: &Path,
     source_path: &Path,
     overwrite: bool,
     preferred_slug: Option<&str>,
+    config: Option<&InstallConfig>,
 ) -> ViseResult<(Vec<String>, Vec<String>)> {
     if !runner_dir.is_dir() {
         return Err(ViseError::mod_err(format!(
@@ -3449,12 +3587,13 @@ pub fn install_mod_file(
         let mut archive = ZipArchive::new(file).map_err(|e| {
             ViseError::mod_err(format!("Invalid mod archive '{}': {}", src_name, e))
         })?;
-        let plan = plan_mod_archive(
+        let plan = plan_with_config(
             &mut archive,
             src_name,
             preferred_slug,
             MAX_MOD_ARCHIVE_ENTRIES,
             MAX_MOD_ARCHIVE_BYTES,
+            config,
         )?;
 
         for entry in &plan.entries {
@@ -4277,6 +4416,86 @@ mod tests {
                 "mods/stream/lucia_outfit/addon/lucia_top.ztyp".to_string(),
             ])
         );
+    }
+
+    #[test]
+    fn configured_shop_companion_and_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("shop.zip");
+        write_zip(&zip, &[
+            ("ExtendedShops.asi", b"plugin"),
+            ("esconvert.exe", b"helper"),
+            ("ExtendedShops/data.json", b"{}"),
+        ]);
+        assert!(install_mod_file(tmp.path(), &zip, false, None).is_err());
+        let cfg: InstallConfig = serde_json::from_value(json!({
+            "schema":"vise.install_config.v1", "layout":"custom", "allow_exe":true,
+            "rules":[
+                {"match":"*.asi","target":"plugins/"},
+                {"match":"esconvert.exe","target":"plugins/ExtendedShops/"},
+                {"match":"ExtendedShops/","target":"plugins/ExtendedShops/"}
+            ]
+        })).unwrap();
+        let (files, _) = install_with_config(tmp.path(), &zip, false, None, Some(&cfg)).unwrap();
+        assert_eq!(files.len(), 3);
+        for file in ["plugins/ExtendedShops.asi", "plugins/ExtendedShops/esconvert.exe", "plugins/ExtendedShops/data.json"] {
+            assert!(tmp.path().join(file).is_file(), "{file}");
+        }
+    }
+
+    #[test]
+    fn auto_layout_needs_explicit_approval_for_root_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("shop.zip");
+        write_zip(&zip, &[("Shop.asi", b"plugin"), ("esconvert.exe", b"tool")]);
+        let mut cfg: InstallConfig = serde_json::from_value(json!({
+            "schema":"vise.install_config.v1", "layout":"auto"
+        })).unwrap();
+        assert!(install_with_config(tmp.path(), &zip, false, None, Some(&cfg)).is_err());
+        cfg.allow_exe = true;
+        install_with_config(tmp.path(), &zip, false, None, Some(&cfg)).unwrap();
+        assert!(tmp.path().join("plugins/esconvert.exe").is_file());
+    }
+
+    #[test]
+    fn configured_layouts_and_wrapper_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("mod.zip");
+        write_zip(&zip, &[("Wrapper/data.json", b"{}")]);
+        for (layout, prefix) in [("plugins_root","plugins"), ("plugins_subdir","plugins/Shop"),
+            ("scripts_root","scripts"), ("package","packages/Shop")] {
+            for strip in [true, false] {
+                let cfg = serde_json::from_value(json!({
+                    "schema":"vise.install_config.v1", "layout":layout, "subdir":"Shop", "strip_top_dir":strip
+                })).unwrap();
+                let (files, _) = install_with_config(tmp.path(), &zip, false, None, Some(&cfg)).unwrap();
+                let wrapper = if strip { "" } else { "Wrapper/" };
+                assert_eq!(files, [format!("{prefix}/{wrapper}data.json")]);
+            }
+        }
+    }
+
+    #[test]
+    fn configured_install_rejects_installers_and_unsafe_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("bad.zip");
+        let mut cfg: InstallConfig = serde_json::from_value(json!({
+            "schema":"vise.install_config.v1", "layout":"custom", "allow_exe":true,
+            "rules":[{"match":"*","target":"plugins/"}]
+        })).unwrap();
+        for name in ["setup.exe", "installer.exe", "Install.exe", "Uninst.exe", "uninstall.exe", "setup64.EXE", "tool.cmd"] {
+            write_zip(&zip, &[(name, b"x")]);
+            assert!(install_with_config(tmp.path(), &zip, false, None, Some(&cfg)).is_err(), "{name}");
+        }
+        for target in ["../", "bin/", "plugins/../", "plugins/xinput1_4.dll", "mods/VISE.ini", "scripts/C:/", "packages/CON/"] {
+            cfg.rules[0].target = target.into();
+            assert!(cfg.validate().is_err(), "{target}");
+        }
+        cfg.rules.clear();
+        for dir in ["../a", "CON", "a..b", ".hidden", "bad:name"] {
+            cfg.subdir = Some(dir.into());
+            assert!(cfg.validate().is_err(), "{dir}");
+        }
     }
 
     #[test]

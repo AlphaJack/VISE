@@ -120,6 +120,35 @@ SdlSample sdl_sample() noexcept
 }
 } // namespace
 
+void apply_sony_pause_input(Input& input) noexcept
+{
+    // An idle XInput or SDL device (including a virtual pad) can coexist with
+    // a DualSense that the runner exposes only through native HID.
+    if (input.pad != 0)
+        return;
+
+    SonyPadState sony{};
+    if (!read_sony_pad(sony))
+        return;
+
+    uint32_t sb = 0u;
+    if ((sony.buttons & XINPUT_GAMEPAD_DPAD_UP) || sony.left_y > 14000) sb |= Input::up;
+    if ((sony.buttons & XINPUT_GAMEPAD_DPAD_DOWN) || sony.left_y < -14000) sb |= Input::down;
+    if ((sony.buttons & XINPUT_GAMEPAD_DPAD_LEFT) || sony.left_x < -14000) sb |= Input::left;
+    if ((sony.buttons & XINPUT_GAMEPAD_DPAD_RIGHT) || sony.left_x > 14000) sb |= Input::right;
+    if (sony.buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) sb |= Input::lb;
+    if (sony.buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) sb |= Input::rb;
+    if (sony.buttons & XINPUT_GAMEPAD_A) sb |= Input::accept;
+    if (sony.buttons & XINPUT_GAMEPAD_B) sb |= Input::back;
+
+    // Keep the existing button prompts when both sources are idle.
+    if (sb != 0 || !input.pad_connected) {
+        input.pad_connected = true;
+        input.pad_kind = Input::GamepadKind::playstation;
+        input.pad = sb;
+    }
+}
+
 offline::Core::PauseInput sample_pause_input(const vise_draw_api_v1& draw,
                                              uint64_t image_base) noexcept
 {
@@ -179,42 +208,26 @@ offline::Core::PauseInput sample_pause_input(const vise_draw_api_v1& draw,
         input.pad = sdl.buttons;
         input.pad_kind = sdl.kind;
         input.pad_connected = true;
-    } else {
-        // Fallback for controllers hidden from both XInput and SDL3 (e.g. PS5 DualSense /
-        // DualShock 4 claimed directly by VODKA's native PlayStation HID path, or pads
-        // bridged only through the title's GameInput snapshot on VODKA/LMB 0.9.1).
-        SonyPadState sony{};
-        if (read_sony_pad(sony)) {
+    }
+
+    apply_sony_pause_input(input);
+    if (!input.pad_connected && image_base != 0u) {
+        GameInputPadState gi{};
+        if (read_game_input_pad(image_base, gi) && gi.connected) {
             input.pad_connected = true;
-            input.pad_kind = Input::GamepadKind::playstation;
-            uint32_t sb = 0u;
-            if ((sony.buttons & XINPUT_GAMEPAD_DPAD_UP) || sony.left_y > 14000) sb |= Input::up;
-            if ((sony.buttons & XINPUT_GAMEPAD_DPAD_DOWN) || sony.left_y < -14000) sb |= Input::down;
-            if ((sony.buttons & XINPUT_GAMEPAD_DPAD_LEFT) || sony.left_x < -14000) sb |= Input::left;
-            if ((sony.buttons & XINPUT_GAMEPAD_DPAD_RIGHT) || sony.left_x > 14000) sb |= Input::right;
-            if (sony.buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) sb |= Input::lb;
-            if (sony.buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) sb |= Input::rb;
-            if (sony.buttons & XINPUT_GAMEPAD_A) sb |= Input::accept;
-            if (sony.buttons & XINPUT_GAMEPAD_B) sb |= Input::back;
-            input.pad = sb;
-        } else if (image_base != 0u) {
-            GameInputPadState gi{};
-            if (read_game_input_pad(image_base, gi) && gi.connected) {
-                input.pad_connected = true;
-                input.pad_kind = Input::GamepadKind::xbox;
-                uint32_t gb = 0u;
-                const float lx = std::isfinite(gi.left_x) ? gi.left_x : 0.0f;
-                const float ly = std::isfinite(gi.left_y) ? gi.left_y : 0.0f;
-                if ((gi.buttons & 0x0040u) != 0u || ly > 0.45f) gb |= Input::up;
-                if ((gi.buttons & 0x0080u) != 0u || ly < -0.45f) gb |= Input::down;
-                if ((gi.buttons & 0x0100u) != 0u || lx < -0.45f) gb |= Input::left;
-                if ((gi.buttons & 0x0200u) != 0u || lx > 0.45f) gb |= Input::right;
-                if ((gi.buttons & 0x0400u) != 0u) gb |= Input::lb;
-                if ((gi.buttons & 0x0800u) != 0u) gb |= Input::rb;
-                if ((gi.buttons & 0x0004u) != 0u) gb |= Input::accept;
-                if ((gi.buttons & 0x0008u) != 0u) gb |= Input::back;
-                input.pad = gb;
-            }
+            input.pad_kind = Input::GamepadKind::xbox;
+            uint32_t gb = 0u;
+            const float lx = std::isfinite(gi.left_x) ? gi.left_x : 0.0f;
+            const float ly = std::isfinite(gi.left_y) ? gi.left_y : 0.0f;
+            if ((gi.buttons & 0x0040u) != 0u || ly > 0.45f) gb |= Input::up;
+            if ((gi.buttons & 0x0080u) != 0u || ly < -0.45f) gb |= Input::down;
+            if ((gi.buttons & 0x0100u) != 0u || lx < -0.45f) gb |= Input::left;
+            if ((gi.buttons & 0x0200u) != 0u || lx > 0.45f) gb |= Input::right;
+            if ((gi.buttons & 0x0400u) != 0u) gb |= Input::lb;
+            if ((gi.buttons & 0x0800u) != 0u) gb |= Input::rb;
+            if ((gi.buttons & 0x0004u) != 0u) gb |= Input::accept;
+            if ((gi.buttons & 0x0008u) != 0u) gb |= Input::back;
+            input.pad = gb;
         }
     }
     const auto down = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };

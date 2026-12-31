@@ -121,6 +121,11 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_BINARY_DIR}/runner-files-fixture"
             $<TARGET_FILE:vise_textures_fake_runner>)
         set_tests_properties(vise.offline.textures_runner_files PROPERTIES TIMEOUT 15)
+        add_custom_command(TARGET vise_textures_runner_files_tests POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:vise_textures_fake_runner>" "${CMAKE_CURRENT_BINARY_DIR}/bloody.dll")
+        add_test(NAME vise.offline.textures_runner_files_bloody COMMAND vise_textures_runner_files_tests
+            "${CMAKE_CURRENT_BINARY_DIR}/bloody-test" "${CMAKE_CURRENT_BINARY_DIR}/bloody.dll")
         add_test(NAME vise.offline.textures_runner_files_tequila COMMAND vise_textures_runner_files_tests
             "${CMAKE_CURRENT_BINARY_DIR}/runner-files-fixture"
             "${CMAKE_CURRENT_BINARY_DIR}/fake-tequila/tequila_native.dll")

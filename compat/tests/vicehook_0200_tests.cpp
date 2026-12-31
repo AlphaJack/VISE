@@ -215,7 +215,7 @@ void script_020()
     ok = ok && moneyAdd(VH_MONEY_STASH, 100) && moneyGet(VH_MONEY_STASH) == 600;
     ok = ok && !moneyAdd(VH_MONEY_STASH, -10);
     ok = ok && moneyAdd(VH_MONEY_CHECKING, 5000) && p.last_bank_credit == 5000 && moneyGet(VH_MONEY_CHECKING) == 7500;
-    ok = ok && !moneyAdd(VH_MONEY_CHECKING, 16777217) && !moneyAdd(VH_MONEY_CHECKING, -50);
+    ok = ok && !moneyAdd(VH_MONEY_CHECKING, 16777217) && !moneyAdd(VH_MONEY_CHECKING, -50) && p.last_bank_credit == 5000;
     ok = ok && !moneyAdd(VH_MONEY_SAVINGS, 100);
 
     // 5. Picture dictionary load + UI picture swap/restore
@@ -332,7 +332,7 @@ int main()
     const HMODULE module = GetModuleHandleW(L"ViceHook.dll");
     CHECK(module != nullptr);
 
-    // Verify all 196 upstream exports exist by name and are recognized by getHookFeature.
+    // Verify the base and 0.38.1 exports exist by name and are recognized by getHookFeature.
     int export_count = 0;
 #define VH_EXPORT(symbol, since)                                   \
     CHECK(GetProcAddress(module, #symbol) != nullptr);             \
@@ -340,7 +340,7 @@ int main()
     ++export_count;
 #include "../vicehook/exports0200.inc"
 #undef VH_EXPORT
-    CHECK(export_count == 196);
+    CHECK(export_count == 203);
 
     // Verify ordinals 158..201 resolve cleanly and match names.
     constexpr const char* kExports020[] = {
@@ -362,9 +362,9 @@ int main()
         CHECK(by_name != nullptr && by_name == by_ord);
     }
 
-    CHECK(getHookVersion() == 0x002200u);
+    CHECK(getHookVersion() == 0x002601u);
     char buf[512]{};
-    CHECK(getHookBuild(buf, sizeof(buf)) > 0 && std::string(buf).starts_with("0.34.0 dev "));
+    CHECK(getHookBuild(buf, sizeof(buf)) > 0 && std::string(buf).starts_with("0.38.1 dev "));
 
     // Feature probes before host attach
     CHECK(getHookFeature("drawImagePart") == 1);

@@ -3673,8 +3673,9 @@ bool runtime_diagnostics_and_telemetry()
             -- Read-only protection on global vise table fields.
             local ok_v = pcall(function() vise.version = nil end)
             local ok_p = pcall(function() vise.platform = nil end)
+            local ok_l = pcall(function() vise.language = nil end)
             local ok_s = pcall(function() vise.stats = nil end)
-            assert(not ok_v and not ok_p and not ok_s)
+            assert(not ok_v and not ok_p and not ok_l and not ok_s)
 
             -- vise.version()
             local ver = vise.version()
@@ -3683,6 +3684,12 @@ bool runtime_diagnostics_and_telemetry()
             assert(ver.abi_major == 1)
             assert(ver.abi_minor == 11)
             assert(ver.engine == "luau")
+
+            -- vise.language() available at script load before Tick 1 (offline defaults to "en").
+            assert(type(vise.language) == "function")
+            local lang = vise.language()
+            assert(type(lang) == "string" and #lang >= 2)
+            assert(lang == "en")
 
             -- vise.platform()
             local plat = vise.platform()
@@ -4622,7 +4629,7 @@ bool runtime_diagnostics_and_telemetry()
         // The skipped file is named once, with the limit and what to do about it.
         CHECK(host.logs.warns.size() == 1u);
         CHECK(host.logs.warns[0] ==
-              "Luau script not loaded: huge.luau is over the 262144-byte source limit "
+              "Luau script not loaded: huge.luau is over the 1048576-byte source limit "
               "(raise max_source_bytes in vise.ini or move code into require() modules)");
 
         // Hot-reloading good.luau still works while huge.luau remains oversized.
@@ -4658,7 +4665,7 @@ bool runtime_diagnostics_and_telemetry()
         CHECK(host.logs.last_info() == "huge_fixed");
         CHECK(host.logs.warns.size() == 2u);
         CHECK(host.logs.warns[1] ==
-              "Luau script not reloaded: huge.luau is over the 262144-byte source limit; "
+              "Luau script not reloaded: huge.luau is over the 1048576-byte source limit; "
               "its last working version keeps running "
               "(raise max_source_bytes in vise.ini or move code into require() modules)");
         CHECK(host.core.dispatch(0.25) == VISE_OK);
@@ -8523,7 +8530,7 @@ bool packages_tests()
         // A hot edit that grows the package past the shared caps is rejected:
         // the last good version keeps running and one warning explains why.
         const auto bulk = packages / "vise_fixture" / "bulk";
-        for (int i = 0; i < 300; ++i) {
+        for (std::size_t i = 0; i < vise::mod_package::max_package_files + 4u; ++i) {
             CHECK(write_text_file(bulk / ("f" + std::to_string(i) + ".bin"), "x"));
         }
         const auto fixture_ticks_before_cap = count_info("fixture tick");
@@ -8532,7 +8539,7 @@ bool packages_tests()
         CHECK(count_info("fixture loaded ") == 4u);
         CHECK(count_info("fixture tick") > fixture_ticks_before_cap);
         CHECK(!has_info("over cap"));
-        CHECK(has_warn("more than 256 files"));
+        CHECK(has_warn("more than " + std::to_string(vise::mod_package::max_package_files) + " files"));
         CHECK(has_warn("last working version keeps running"));
 
         // Back within the limits, the pending edit loads on the next snapshot.

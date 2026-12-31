@@ -73,7 +73,7 @@ In `vise-mnk.asi`, **`X` (and `Space`) maps strictly to Xbox `X` (`0x4000`)** fo
 
 - **Seamless Yield to Physical Controllers:** As soon as a physical **Xbox**, **PS4 (DualShock 4)**, **PS5 (DualSense)**, or other XInput/SDL3 controller is detected (XInput Slot 0 or any non-virtual SDL3 gamepad), `vise-mnk` immediately unlocks the cursor, clears its virtual pad state, and detaches both virtual bridges so your hardware controller takes full priority with zero double-input. Unplugging the controller hands control back to Mouse & Keyboard automatically.
 - **Automatic Suppression on `F4` Menu Open:** Opening VISE Menu (`F4` or `Insert`) activates VISE's input suppression mask; `vise-mnk` immediately unlocks the cursor and stops sending gameplay buttons while you navigate the trainer.
-- **Automatic Unlock on `Alt-Tab`:** Losing window focus immediately releases `ClipCursor` and zeroes all virtual axes/buttons so your cursor is never trapped on the desktop.
+- **Automatic Unlock on `Alt-Tab`:** Losing window focus immediately releases `ClipCursor` and zeroes all virtual axes/buttons so your cursor is never trapped on the desktop. Press F2 again after refocusing to lock mouse look. Native MnK runners such as Suspect retain mouse capture even with `enabled=1` for keyboard stick input.
 
 ---
 

@@ -1212,33 +1212,34 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         good_diags, _, _ = self._validate(good_src)
         self.assertEqual(good_diags, [])
 
-    def test_source_over_watcher_limit_enforces_262144_bytes(self) -> None:
-        exact_src = "-- " + ("a" * (262144 - 3))
-        self.assertEqual(len(exact_src.encode("utf-8")), 262144)
+    def test_source_over_watcher_limit_enforces_default_bytes(self) -> None:
+        limit = validator.MAX_WATCHER_SOURCE_BYTES
+        exact_src = "-- " + ("a" * (limit - 3))
+        self.assertEqual(len(exact_src.encode("utf-8")), limit)
         exact_diags, _, _ = self._validate(exact_src)
         self.assertEqual(exact_diags, [])
 
-        over_src = "-- " + ("a" * (262145 - 3))
-        self.assertEqual(len(over_src.encode("utf-8")), 262145)
+        over_src = "-- " + ("a" * (limit + 1 - 3))
+        self.assertEqual(len(over_src.encode("utf-8")), limit + 1)
         over_diags, _, _ = self._validate(over_src)
         self.assertEqual([d.rule for d in over_diags], ["source-over-watcher-limit"])
         self.assertEqual(over_diags[0].severity, "error")
-        self.assertIn("262145", over_diags[0].message)
+        self.assertIn(str(limit + 1), over_diags[0].message)
 
     def test_source_limit_follows_max_source_bytes(self) -> None:
         # A vise.ini may raise max_source_bytes; the validator checks against the same number.
-        src = "-- " + ("a" * (300 * 1024 - 3))
+        src = "-- " + ("a" * (1200 * 1024 - 3))
         default_diags, _, _ = validator.validate_source(src, "test.luau", self.catalog)
         self.assertEqual([d.rule for d in default_diags], ["source-over-watcher-limit"])
         raised_diags, _, _ = validator.validate_source(
-            src, "test.luau", self.catalog, max_source_bytes=524288
+            src, "test.luau", self.catalog, max_source_bytes=2 * 1024 * 1024
         )
         self.assertEqual(raised_diags, [])
 
     def test_cli_max_source_bytes_option(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             script = pathlib.Path(tmp) / "big.luau"
-            script.write_bytes(b"-- " + b"a" * (300 * 1024 - 3))
+            script.write_bytes(b"-- " + b"a" * (1200 * 1024 - 3))
 
             def run(*extra: str) -> tuple[int, dict]:
                 buf = io.StringIO()
@@ -1248,9 +1249,9 @@ class ValidateLuauScriptsTests(unittest.TestCase):
 
             rc, payload = run()
             self.assertEqual(rc, 1)
-            self.assertIn("262144-byte", json.dumps(payload))
+            self.assertIn("1048576-byte", json.dumps(payload))
 
-            rc, payload = run("--max-source-bytes", "524288")
+            rc, payload = run("--max-source-bytes", "2097152")
             self.assertEqual(rc, 0)
 
             # Out-of-range values are clamped the way the runtime clamps vise.ini.

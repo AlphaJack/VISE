@@ -102,6 +102,84 @@ void test_mode_routing_and_dx12_decisions()
                                                  false) == ExternalHudMode::external_active);
 }
 
+void test_present_watch_sequences()
+{
+    using namespace vise::core;
+
+    // #701: a hook that services every present keeps the HUD, however little it draws.
+    {
+        ExternalHudPresentWatch watch;
+        ExternalHudMode mode = ExternalHudMode::dx12_active;
+        for (std::uint64_t presents = 1u; presents <= 100u; ++presents) {
+            mode = watch.sample(mode, presents);
+            CHECK(mode == ExternalHudMode::dx12_active);
+        }
+        CHECK(!watch.promoted_because_idle);
+    }
+
+    // A game that stalls after presenting must not lose the HUD to the external window.
+    {
+        ExternalHudPresentWatch watch;
+        ExternalHudMode mode = ExternalHudMode::dx12_active;
+        for (int poll = 0; poll < 100; ++poll) {
+            mode = watch.sample(mode, 5u);
+            CHECK(mode == ExternalHudMode::dx12_active);
+        }
+        CHECK(!watch.promoted_because_idle);
+    }
+
+    // #574: a hook that never presents hands the HUD over, and takes it back on its first present.
+    {
+        ExternalHudPresentWatch watch;
+        ExternalHudMode mode = ExternalHudMode::dx12_active;
+        for (std::uint32_t poll = 1u; poll < kExternalHudIdlePolls; ++poll) {
+            mode = watch.sample(mode, 0u);
+            CHECK(mode == ExternalHudMode::dx12_active);
+            CHECK(!watch.promoted_because_idle);
+        }
+        mode = watch.sample(mode, 0u);
+        CHECK(mode == ExternalHudMode::external_active);
+        CHECK(watch.promoted_because_idle);
+        mode = watch.sample(mode, 0u);
+        CHECK(mode == ExternalHudMode::external_active);
+        CHECK(watch.promoted_because_idle);
+        mode = watch.sample(mode, 1u);
+        CHECK(mode == ExternalHudMode::dx12_active);
+        CHECK(!watch.promoted_because_idle);
+    }
+
+    // The hook's output window was destroyed after it had presented: the count reads 0 again,
+    // the HUD is handed over, and it comes back with the count once the hook has a window.
+    {
+        ExternalHudPresentWatch watch;
+        ExternalHudMode mode = watch.sample(ExternalHudMode::dx12_active, 5u);
+        for (std::uint32_t poll = 0u; poll < kExternalHudIdlePolls; ++poll) {
+            mode = watch.sample(mode, 0u);
+            CHECK(mode == ExternalHudMode::dx12_active);
+        }
+        mode = watch.sample(mode, 0u);
+        CHECK(mode == ExternalHudMode::external_active);
+        CHECK(watch.promoted_because_idle);
+        mode = watch.sample(mode, 5u);
+        CHECK(mode == ExternalHudMode::dx12_active);
+        CHECK(!watch.promoted_because_idle);
+    }
+
+    // Frame generation skipped the hook: no present count may take the HUD back.
+    {
+        ExternalHudPresentWatch watch;
+        ExternalHudMode mode = ExternalHudMode::external_active;
+        for (int poll = 0; poll < 50; ++poll)
+            mode = watch.sample(mode, 0u);
+        CHECK(mode == ExternalHudMode::external_active);
+        for (std::uint64_t presents = 1u; presents <= 50u; ++presents) {
+            mode = watch.sample(mode, presents);
+            CHECK(mode == ExternalHudMode::external_active);
+        }
+        CHECK(!watch.promoted_because_idle);
+    }
+}
+
 void test_primitives_and_sanitization()
 {
     using namespace vise::core;
@@ -428,6 +506,7 @@ int main()
 {
     test_image_transfer_and_capture();
     test_mode_routing_and_dx12_decisions();
+    test_present_watch_sequences();
     test_primitives_and_sanitization();
     test_zero_stale_frames_and_dx12_suppression();
     test_truncation_and_retry();

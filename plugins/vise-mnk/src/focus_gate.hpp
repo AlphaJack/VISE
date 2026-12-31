@@ -18,7 +18,7 @@ struct FocusGateInput {
 };
 
 struct FocusGateDecision {
-    // Disable and a physical pad drop the sticky flag. Alt-Tab does not.
+    // Disable and a physical pad drop the sticky flag. Alt-Tab also clears it.
     bool clear_mouse_look_desired = false;
     // True only while the sticky flag is still set and the game is in foreground gameplay.
     bool mouse_look_active = false;
@@ -31,11 +31,10 @@ struct FocusGateDecision {
     std::uint32_t raw_mouse_flags = 0u;
 };
 
-// Pure focus policy. Focus loss suppresses look and raw capture for that tick
-// and leaves mouse_look_desired set so the next focused tick resumes it.
+// Pure focus policy. Refocus requires a fresh F2 toggle.
 [[nodiscard]] constexpr FocusGateDecision decide_focus_gate(FocusGateInput in) noexcept {
     FocusGateDecision out{};
-    out.clear_mouse_look_desired = (!in.enabled || in.physical_pad) && in.mouse_look_desired;
+    out.clear_mouse_look_desired = (!in.enabled || !in.focused || in.physical_pad) && in.mouse_look_desired;
     const bool desired = out.clear_mouse_look_desired ? false : in.mouse_look_desired;
     out.mouse_look_active =
         in.enabled && !in.physical_pad && in.focused && !in.menu_open && desired;
@@ -59,17 +58,17 @@ struct MouseHookPolicy {
     bool touch_f6_cursor_lock = false;
 };
 
-// native_runner_standby: auto-standby on a runner that already has native MnK
+// native_runner: the runner owns the mouse even on explicit opt-in
 // (or the plugin is disabled). focus_wants_* come from decide_focus_gate.
 // we_own_clip is true only after this plugin's ClipCursor(rect) succeeded.
 [[nodiscard]] constexpr MouseHookPolicy decide_mouse_hook_policy(
     bool plugin_enabled,
-    bool native_runner_standby,
+    bool native_runner,
     bool focus_wants_raw,
     bool focus_wants_clip,
     bool we_own_clip) noexcept {
     MouseHookPolicy out{};
-    if (!plugin_enabled || native_runner_standby) {
+    if (!plugin_enabled || native_runner) {
         out.release_our_clip = we_own_clip;
         return out;
     }

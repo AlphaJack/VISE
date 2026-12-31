@@ -4,6 +4,7 @@
 
 #include "hid_gamepad.hpp"
 #include "input_nav.hpp"
+#include "filter_keyboard.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 #include "plugin_menu_registry.hpp"
@@ -27,6 +28,7 @@
 #include "preview_dx11.hpp"
 #include <imgui_impl_win32.h>
 #include <vise.hpp>
+#include <vise/vise_ini_path.hpp>
 
 #include "overlay_boot_wait.hpp"
 #include "overlay_glyph_ranges.hpp"
@@ -41,6 +43,7 @@
 #include <cstring>
 #include <cwchar>
 #include <exception>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -266,12 +269,14 @@ private:
 using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
 std::atomic<bool> g_iat_menu_open{false};
 std::atomic<bool> g_iat_filter_active{false};
+std::atomic<bool> g_iat_lock_game_input{false};
 std::atomic<GetAsyncKeyStateFn> g_orig_get_async_key_state{nullptr};
 
 SHORT WINAPI hooked_host_get_async_key_state(int vkey) {
     if (vkey >= 0 && g_iat_menu_open.load(std::memory_order_acquire)) {
         const bool filter = g_iat_filter_active.load(std::memory_order_acquire);
-        if (should_suppress_game_vk(static_cast<std::uint32_t>(vkey), true, filter)) {
+        if (should_suppress_game_vk(static_cast<std::uint32_t>(vkey), true, filter,
+                                    g_iat_lock_game_input.load(std::memory_order_acquire))) {
             return 0;
         }
     }
@@ -288,7 +293,8 @@ public:
         uninstall();
     }
 
-    void update(bool menu_open, bool filter_active) noexcept {
+    void update(bool menu_open, bool filter_active, bool lock_game_input = false) noexcept {
+        g_iat_lock_game_input.store(lock_game_input, std::memory_order_release);
         g_iat_menu_open.store(menu_open, std::memory_order_release);
         g_iat_filter_active.store(filter_active, std::memory_order_release);
     }
@@ -643,43 +649,6 @@ struct InputPoller {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
 
-    static std::string vk_to_filter_utf8(int vk, bool shift, bool altgr) {
-        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
-            return std::string(1u, static_cast<char>('0' + (vk - VK_NUMPAD0)));
-        }
-        BYTE key_state[256]{};
-        if (shift) {
-            key_state[VK_SHIFT] = 0x80u;
-            key_state[VK_LSHIFT] = 0x80u;
-        }
-        if (altgr) {
-            key_state[VK_CONTROL] = 0x80u;
-            key_state[VK_LCONTROL] = 0x80u;
-            key_state[VK_MENU] = 0x80u;
-            key_state[VK_RMENU] = 0x80u;
-        }
-        if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
-            key_state[VK_CAPITAL] = 0x01u;
-        }
-        wchar_t buf[8]{};
-        const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
-        const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 8, 0x04u);
-        if (n > 0) {
-            const int utf8_len = WideCharToMultiByte(CP_UTF8, 0, buf, n, nullptr, 0, nullptr, nullptr);
-            if (utf8_len > 0) {
-                std::string out(static_cast<std::size_t>(utf8_len), '\0');
-                if (WideCharToMultiByte(CP_UTF8, 0, buf, n, out.data(), utf8_len, nullptr, nullptr) == utf8_len) {
-                    return out;
-                }
-            }
-        }
-        if (n < 0) {
-            return {};
-        }
-        const char fallback = altgr ? '\0' : fallback_filter_char_us(vk, shift);
-        return fallback != '\0' ? std::string(1u, fallback) : std::string{};
-    }
-
     void tick(MenuUi* ui,
               XInputDynamic& xinput,
               std::int64_t now_ms) {
@@ -831,10 +800,10 @@ struct InputPoller {
             if (!ctrl_held || altgr_held) {
                 for (int vk : kPrintableFilterVks) {
                     if (filter_keys[static_cast<std::size_t>(vk)].poll(vk_down(vk), now_ms, true)) {
-                        const std::string utf8 = vk_to_filter_utf8(vk, shift_held, altgr_held);
-                        if (!utf8.empty()) {
+                        const auto utf8 = filter_key_text(vk, shift_held, altgr_held);
+                        if (utf8.size != 0) {
                             last_input_was_gamepad = false;
-                            run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_utf8(utf8); });
+                            run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_utf8(utf8.view()); });
                         }
                     }
                 }
@@ -1864,6 +1833,27 @@ struct D3D11State {
 
 } // namespace
 
+MenuWindowIni load_menu_window_ini() noexcept {
+    MenuWindowIni out{};
+    const std::filesystem::path ini_path = vise::core::find_vise_ini_path();
+    if (ini_path.empty()) {
+        return out;
+    }
+    const HANDLE hfile = CreateFileW(ini_path.c_str(), GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hfile == INVALID_HANDLE_VALUE) {
+        return out;
+    }
+    char buf[8192]{};
+    DWORD read_bytes = 0u;
+    if (ReadFile(hfile, buf, static_cast<DWORD>(sizeof(buf)), &read_bytes, nullptr) && read_bytes > 0u) {
+        out = parse_menu_window_ini(std::string_view(buf, read_bytes));
+    }
+    CloseHandle(hfile);
+    return out;
+}
+
 OverlayD3D11::OverlayD3D11() = default;
 
 OverlayD3D11::~OverlayD3D11() {
@@ -2016,32 +2006,7 @@ void OverlayD3D11::thread_main() {
     };
 
     const bool wine_runtime = is_running_under_wine();
-    MenuWindowIni menu_window_ini{};
-    {
-        wchar_t exe_buf[MAX_PATH]{};
-        const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-        if (exe_len > 0u && exe_len < MAX_PATH) {
-            std::wstring ini_path(exe_buf, exe_len);
-            const std::size_t slash = ini_path.find_last_of(L"\\/");
-            if (slash != std::wstring::npos) {
-                ini_path.resize(slash + 1u);
-                ini_path.append(L"vise.ini");
-                HANDLE hfile = CreateFileW(ini_path.c_str(), GENERIC_READ,
-                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (hfile != INVALID_HANDLE_VALUE) {
-                    char buf[8192]{};
-                    DWORD read_bytes = 0u;
-                    if (ReadFile(hfile, buf, static_cast<DWORD>(sizeof(buf)), &read_bytes, nullptr) &&
-                        read_bytes > 0u) {
-                        menu_window_ini = parse_menu_window_ini(std::string_view(buf, read_bytes));
-                    }
-                    CloseHandle(hfile);
-                }
-            }
-        }
-    }
-    const bool popup_suppressed = overlay_popup_suppressed(wine_runtime, menu_window_ini);
+    const bool popup_suppressed = overlay_popup_suppressed(wine_runtime, load_menu_window_ini());
     bool allow_composition = !wine_runtime;
     HRESULT composition_hr = S_OK;
     RenderMode logged_mode = RenderMode::None;
@@ -2333,7 +2298,8 @@ void OverlayD3D11::thread_main() {
             (void)ui_->apply_dev_actions(game_foreground);
         });
         const bool menu_open_now = ui_->is_open();
-        host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active());
+        host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active(),
+                              ui_->settings().lock_game_input);
         xinput.set_suppress_mask(gamepad_suppress_mask(menu_open_now, ui_->settings().lock_game_input));
         const bool hud_poll_due =
             (last_hud_poll == Clock::time_point{}) ||

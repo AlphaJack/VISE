@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **The texture list of a new model (`plugins/vise-vfs/`):** a `<file>.like` sidecar next to a new `addon/` `.zft`, `.zdr` or `.zdd` names a stock model of the same type (by name or 64-bit key). When `vise-vfs` registers the new model, it takes the donor's external texture list (archive TOC column `0x97C27D974803FFEC`), as a replacement keeps the stock entry's, so the textures it shares with the game load with it. A donor not registered yet is tried again at later syncs. Without a sidecar nothing changes.
+
+### Changed
+
+- **Start settings for toggles (`plugins/vise-menu/`, #667):** Secondary (`F7`, `X` / `Square`) on a toggle row now steps through **OFF** (always off at start), **ON** (always on) and **SAVE** (the way you left it). Toggles from scripts also have **LEAVE**, their default: the script decides. The description box shows the key and the current state, and a dot in the color of the state marks the row. **Settings -> At Start** lists every changed toggle. Noclip, Freecam and toggles from scripts show a warning that has to be confirmed first (`MenuUi::ask_confirm`, usable for other actions). This replaces "Persist Core Gameplay Toggles": those 18 toggles and Super Jump are SAVE by default. Settings from v1.2.2 are converted, and the choices are stored under `"start_states"` in `vise-menu-settings.json`.
+
+### Fixed
+
+- **Merged shared tables reach the game (`plugins/vise-vfs/`):** the merged `register` and `vehicles` tables were served as `0x<entry>.zmt`, and the game's `.zmt` streaming module has no slot for them by number (`[stream:sync_error] ... no stock asset of this type has this number`), so the merged rows never loaded. They are now served under their names (`lights_and_vehicleinfo.zmt`, `vehiclecontent.zmt`), which replace the stock entries when `vehicle_metadata.rpf` mounts. The merged `handling` table, which the game opens by path, is served through Layer 1 as `platform:/data/vehiclehandling.zmt` from `mods/.vise_cache/table-paths/`.
+
 ## [1.2.2] - 2026-12-30
 
 [Full release notes](docs/releases/v1.2.2.md)
