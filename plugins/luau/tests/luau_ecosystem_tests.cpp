@@ -8912,7 +8912,7 @@ bool packages_tests()
             CHECK(write_text_file(packages / "pkg_a" / "scripts" / "main.luau", "return 2\n"));
             CHECK(watch.poll(0.25, true) != nullptr);
             const auto extras = packages / "pkg_a" / "scripts" / "lib" / "extras";
-            for (int i = 0; i < 1024; ++i) {
+            for (std::size_t i = 0; i < vise::mod_package::max_package_scan_entries + 4u; ++i) {
                 CHECK(write_text_file(extras / ("f" + std::to_string(i) + ".luau"), "return {}\n"));
             }
             CHECK(watch.poll(0.25, true) != nullptr);
