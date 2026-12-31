@@ -667,6 +667,7 @@ struct WeaponAttachmentItemState {
 struct WeaponAttachmentJob {
     alignas(16) uint64_t weapon_guid[2]{};
     uint32_t weapon_key = 0u;
+    std::string display_name;
     bool reselect_when_done = false;
     uint16_t ticks_left = 90u;
     std::vector<WeaponAttachmentItemState> items;
@@ -686,6 +687,20 @@ struct WeaponAttachmentJob {
     }
 };
 
+std::string resolve_weapon_display_name(uint32_t key, std::string_view hint = {}) {
+    if (!hint.empty()) {
+        return std::string(hint);
+    }
+    for (const auto& entry : kWeaponCatalog) {
+        if (entry.key == key) {
+            return entry.display;
+        }
+    }
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(key));
+    return buf;
+}
+
 struct WeaponAttachmentRestorer {
     using ChildSubmitFn = bool (*)(vise::NativeHandle ped,
                                    const uint64_t parent_guid[2],
@@ -697,10 +712,28 @@ struct WeaponAttachmentRestorer {
     std::vector<WeaponAttachmentJob> pending;
     ChildSubmitFn submit_fn = &scarlett::submit_inventory_child_item;
 
+    void clear_pending() noexcept {
+        pending.clear();
+        ped = {};
+    }
+
+    void clear_reselect_flags() noexcept {
+        for (auto& job : pending) {
+            job.reselect_when_done = false;
+        }
+    }
+
+    void cancel_weapon(uint32_t weapon_key) noexcept {
+        std::erase_if(pending, [&](const WeaponAttachmentJob& job) noexcept {
+            return job.weapon_key == weapon_key;
+        });
+    }
+
     void request(vise::NativeHandle owner,
                  uint32_t weapon_key,
                  std::vector<WeaponAttachment> attachments,
-                 bool reselect_when_done = false) {
+                 bool reselect_when_done = false,
+                 std::string_view display_name = {}) {
         attachments = sanitize_weapon_attachments(weapon_key, std::move(attachments));
         if (!owner.valid() || weapon_key == 0u || attachments.empty()) {
             return;
@@ -711,8 +744,12 @@ struct WeaponAttachmentRestorer {
             submit_fn = keep_fn;
             ped = owner;
         }
+        if (reselect_when_done) {
+            clear_reselect_flags();
+        }
         WeaponAttachmentJob next{};
         next.weapon_key = weapon_key;
+        next.display_name = resolve_weapon_display_name(weapon_key, display_name);
         next.reselect_when_done = reselect_when_done;
         next.items.reserve(attachments.size());
         for (const WeaponAttachment& att : attachments) {
@@ -727,37 +764,44 @@ struct WeaponAttachmentRestorer {
         pending.push_back(std::move(next));
     }
 
-    void step(const natives::Invoker& inv, vise::NativeHandle current_ped, AmmoRefills& ammo) {
+    std::vector<std::string> step(const natives::Invoker& inv,
+                                  vise::NativeHandle current_ped,
+                                  AmmoRefills& ammo) {
+        std::vector<std::string> failed_weapons;
         if (pending.empty()) {
-            return;
+            return failed_weapons;
         }
         if (!current_ped.valid() || current_ped != ped) {
             pending.clear();
             ped = {};
-            return;
+            return failed_weapons;
         }
 
         const int32_t inv_id =
             inv.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
         if (inv_id == -1 || inv_id == 0) {
             for (auto& job : pending) {
-                if (job.ticks_left > 0u) {
-                    --job.ticks_left;
+                if (job.ticks_left > 0u && --job.ticks_left == 0u) {
+                    failed_weapons.push_back(
+                        resolve_weapon_display_name(job.weapon_key, job.display_name));
                 }
             }
             std::erase_if(pending, [](const WeaponAttachmentJob& job) { return job.ticks_left == 0u; });
-            return;
+            return failed_weapons;
         }
 
         const uint32_t current = current_weapon_key(inv, ped);
-        std::size_t grants_this_tick = 0u;
+        // Shared per-tick transaction budget covering both child equips
+        // (INVENTORY_EQUIP_ITEM_WITH_GUID -> EnqueueAddItem) and new child grants.
+        std::size_t tx_ops_this_tick = 0u;
 
         for (auto& job : pending) {
             if (!job.has_guid()) {
                 if (!scarlett::resolve_ped_weapon_guid(
                         inv, ped, inv_id, job.weapon_key, current == job.weapon_key, job.weapon_guid)) {
-                    if (job.ticks_left > 0u) {
-                        --job.ticks_left;
+                    if (job.ticks_left > 0u && --job.ticks_left == 0u) {
+                        failed_weapons.push_back(
+                            resolve_weapon_display_name(job.weapon_key, job.display_name));
                     }
                     continue;
                 }
@@ -771,11 +815,18 @@ struct WeaponAttachmentRestorer {
                 bool worn = false;
                 if (scarlett::find_inventory_child_guid(
                         inv, inv_id, job.weapon_guid, item.spec.item_hash, child_guid, &worn)) {
-                    if (!worn) {
-                        (void)scarlett::set_wardrobe_guid_equipped(
-                            inv, inv_id, child_guid, true, kWeaponAttachmentAddReason);
+                    if (worn) {
+                        item.done = true;
+                        continue;
                     }
-                    item.done = true;
+                    if (tx_ops_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
+                        continue;
+                    }
+                    ++tx_ops_this_tick;
+                    if (scarlett::set_wardrobe_guid_equipped(
+                            inv, inv_id, child_guid, true, kWeaponAttachmentAddReason) != 0) {
+                        item.done = true;
+                    }
                     continue;
                 }
                 if (item.submitted) {
@@ -786,14 +837,14 @@ struct WeaponAttachmentRestorer {
                     item.done = true;
                     continue;
                 }
-                if (grants_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
+                if (tx_ops_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
                     continue;
                 }
                 if (submit_fn != nullptr &&
                     submit_fn(ped, job.weapon_guid, item.spec.item_hash,
                               item.spec.slot_hash, kWeaponAttachmentAddReason)) {
                     item.submitted = true;
-                    ++grants_this_tick;
+                    ++tx_ops_this_tick;
                 }
             }
 
@@ -807,6 +858,8 @@ struct WeaponAttachmentRestorer {
                 ammo.request(ped, job.weapon_key);
                 job.ticks_left = 0u;
             } else if (job.ticks_left > 0u && --job.ticks_left == 0u) {
+                failed_weapons.push_back(
+                    resolve_weapon_display_name(job.weapon_key, job.display_name));
                 if (job.any_done()) {
                     ammo.request(ped, job.weapon_key);
                 }
@@ -814,6 +867,7 @@ struct WeaponAttachmentRestorer {
         }
 
         std::erase_if(pending, [](const WeaponAttachmentJob& job) { return job.ticks_left == 0u; });
+        return failed_weapons;
     }
 };
 
@@ -6237,7 +6291,17 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     }
 
     auto& ammo = ext.ammo;
-    ext.weapon_attachments.step(inv_, ped, ammo);
+    const auto failed_att = ext.weapon_attachments.step(inv_, ped, ammo);
+    if (!failed_att.empty()) {
+        std::string names;
+        for (std::size_t i = 0u; i < failed_att.size(); ++i) {
+            if (i > 0u) {
+                names += ", ";
+            }
+            names += failed_att[i];
+        }
+        notify("Could not restore attachments for " + names);
+    }
     if (!ammo.pending.empty()) {
         const auto current = current_weapon_key(inv_, ped);
         const auto inventory = inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
@@ -7398,6 +7462,10 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
     }
 
     attachments = sanitize_weapon_attachments(weapon_key, std::move(attachments));
+    runtime_ext_->weapon_attachments.clear_reselect_flags();
+    if (attachments.empty()) {
+        runtime_ext_->weapon_attachments.cancel_weapon(weapon_key);
+    }
 
     const bool owned = inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON,
                                        ped, weapon_key, static_cast<int32_t>(0), false);
@@ -7405,7 +7473,8 @@ void Trainer::begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
         inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
                         ped, weapon_key, true, static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
         if (!attachments.empty()) {
-            runtime_ext_->weapon_attachments.request(ped, weapon_key, std::move(attachments), true);
+            runtime_ext_->weapon_attachments.request(
+                ped, weapon_key, std::move(attachments), true, display_name);
         }
         runtime_ext_->ammo.request(ped, weapon_key);
         notify((weapon_key == kCoilShocker ? "Equip requested for " : "Equipped ") + display_name);
@@ -7602,7 +7671,8 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
                 ped,
                 pending_weapon_.weapon_key,
                 std::move(pending_weapon_.attachments),
-                pending_weapon_.reselect_after_attachments);
+                pending_weapon_.reselect_after_attachments,
+                pending_weapon_.display_name);
         }
         runtime_ext_->ammo.request(ped, pending_weapon_.weapon_key);
         const std::string name = pending_weapon_.display_name;
@@ -7638,6 +7708,7 @@ void Trainer::begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index) {
         notify("Player or natives unavailable");
         return;
     }
+    runtime_ext_->weapon_attachments.clear_pending();
     const auto& kit = kCuratedWeaponKits[kit_index];
     pending_weapon_kit_queue_.clear();
     pending_kit_name_ = kit.name;
@@ -7675,6 +7746,7 @@ void Trainer::begin_weapon_loadout_preset(vise::NativeHandle ped, std::size_t pr
         notify("Weapon request already pending");
         return;
     }
+    runtime_ext_->weapon_attachments.clear_pending();
     pending_weapon_kit_queue_.clear();
     pending_kit_name_ = preset.name;
     pending_kit_granted_ = 0;
@@ -7804,6 +7876,7 @@ void Trainer::apply_saved_weapon_loadout(vise::NativeHandle ped) {
         notify("Weapon request already pending");
         return;
     }
+    runtime_ext_->weapon_attachments.clear_pending();
     pending_weapon_kit_queue_.clear();
     pending_kit_name_ = "Saved Loadout";
     pending_kit_granted_ = 0;
@@ -7851,7 +7924,11 @@ void Trainer::advance_weapon_kit_queue(vise::NativeHandle ped) {
                             static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
             if (!item.attachments.empty()) {
                 runtime_ext_->weapon_attachments.request(
-                    ped, item.weapon_key, std::move(item.attachments), item.reselect_after_attachments);
+                    ped,
+                    item.weapon_key,
+                    std::move(item.attachments),
+                    item.reselect_after_attachments,
+                    item.display_name);
             }
             runtime_ext_->ammo.request(ped, item.weapon_key);
             ++pending_kit_granted_;
@@ -12455,16 +12532,22 @@ void Trainer::apply_loadout_preset(const LoadoutPreset& raw_preset) {
 
         // 1. Equip saved primary weapon if owned, or acquire it safely (preserving saved attachments).
         if (preset.primary_weapon_hash != 0u) {
+            runtime_ext_->weapon_attachments.clear_pending();
             if (inv_.call<bool>(natives::hash::HAS_PED_GOT_WEAPON, ped, preset.primary_weapon_hash,
                                 static_cast<int32_t>(0), false)) {
                 inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON, ped, preset.primary_weapon_hash,
                                 true, static_cast<int32_t>(0), false, false, static_cast<int32_t>(0));
                 if (!preset.primary_weapon_attachments.empty()) {
                     runtime_ext_->weapon_attachments.request(
-                        ped, preset.primary_weapon_hash, preset.primary_weapon_attachments, true);
+                        ped,
+                        preset.primary_weapon_hash,
+                        preset.primary_weapon_attachments,
+                        true,
+                        resolve_weapon_display_name(preset.primary_weapon_hash));
                 }
             } else {
-                begin_weapon_acquire(ped, preset.primary_weapon_hash, preset.name + " weapon", 250u,
+                begin_weapon_acquire(ped, preset.primary_weapon_hash,
+                                     resolve_weapon_display_name(preset.primary_weapon_hash), 250u,
                                      preset.primary_weapon_attachments);
             }
         }
@@ -17198,6 +17281,7 @@ MenuPage Trainer::build_weapon_page() {
             enqueue([this]() {
                 const auto ped = get_player_ped();
                 if (ped.valid()) {
+                    runtime_ext_->weapon_attachments.clear_pending();
                     for (int32_t carry_class = 1; carry_class <= 3; ++carry_class) {
                         inv_.call<void>(natives::hash::REMOVE_ALL_PED_WEAPONS_OF_CATEGORY, ped, carry_class);
                     }

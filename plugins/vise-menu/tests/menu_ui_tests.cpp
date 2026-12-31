@@ -19267,6 +19267,10 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
         std::vector<std::pair<int32_t, uint32_t>> equipped_children;
         std::vector<uint64_t> reselected_guid_lo;
         uint64_t next_child_guid_lo = 0x90000001u;
+        int refuse_equip_calls = 0;
+        vise::NativeHandle active_weapon_obj{};
+        std::vector<uint32_t> mounted_on_obj;
+        bool enable_obj_inspect = false;
 
         PedMockInv* find_ped(vise::NativeHandle h) {
             if (h == jason.ped) return &jason;
@@ -19445,13 +19449,26 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
                 const bool on = nc->arg_count >= 3u && nc->args[2] != 0u;
                 auto* p = st->find_inv(inv_id);
                 auto* rec = (p != nullptr && g != nullptr) ? find_rec(*p, g) : nullptr;
-                if (rec != nullptr) {
+                if (st->refuse_equip_calls > 0) {
+                    --st->refuse_equip_calls;
+                    ret_u64(0u);
+                } else if (rec != nullptr) {
                     rec->worn = on;
                     st->equipped_children.push_back({inv_id, rec->item_hash});
                     ret_u64(1u);
                 } else {
                     ret_u64(0u);
                 }
+            } else if (hash == natives::hash::GET_WEAPON_OBJECT_FROM_PED) {
+                ret_handle(st->enable_obj_inspect ? st->active_weapon_obj : vise::NativeHandle{});
+            } else if (hash == natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT) {
+                if (!st->enable_obj_inspect) {
+                    return VISE_ERR_NOT_FOUND;
+                }
+                const uint32_t mod = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 0u;
+                const bool mounted = std::find(st->mounted_on_obj.begin(), st->mounted_on_obj.end(), mod) !=
+                                     st->mounted_on_obj.end();
+                ret_u64(mounted ? 1u : 0u);
             } else if (hash == natives::hash::CAN_WEAPON_GUID_ACCEPT_COMPONENT) {
                 const uint32_t comp = nc->arg_count >= 3u ? static_cast<uint32_t>(nc->args[2]) : 0u;
                 ret_u64(comp != kRejectedComp ? 1u : 0u);
@@ -19546,7 +19563,7 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     TrainerTestAccess::set_loadout_clear_existing(trainer, false);
     TrainerTestAccess::apply_saved_weapon_loadout(trainer, mock.lucia.ped);
 
-    // Tick 1: rate cap enforces <= 4 attachment child submissions per tick; kRejectedComp skipped.
+    // Tick 1: shared budget caps child grants+equips at <= 4/tick; kRejectedComp skipped.
     TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
     CHECK(mock.submitted.size() == kMaxWeaponAttachmentGrantsPerTick);
     for (const auto& sub : mock.submitted) {
@@ -19558,18 +19575,53 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
         CHECK(sub.parent_guid[0] == 0x2101u || sub.parent_guid[0] == 0x2201u);
     }
 
-    // Tick 2 + Tick 3: remaining compatible attachments submitted and equipped on Lucia.
+    // Tick 2: shared budget counts the 4 equips of Tick 1's children, so no additional grants exceed 4 ops/tick!
+    mock.equipped_children.clear();
+    const std::size_t subs_before_tick2 = mock.submitted.size();
     TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
+    CHECK(mock.equipped_children.size() + (mock.submitted.size() - subs_before_tick2) <=
+          kMaxWeaponAttachmentGrantsPerTick);
+    CHECK(mock.equipped_children.size() == kMaxWeaponAttachmentGrantsPerTick);
+    CHECK(mock.submitted.size() == subs_before_tick2);
+
+    // Tick 3: remaining 3 compatible rifle attachments are submitted (<= 4 ops/tick).
+    // Tick 4: refuse first equip call to verify refused equips stay pending and retry cleanly on Tick 5!
     TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
     CHECK(mock.submitted.size() == 7u); // 2 pistol + 5 compatible rifle (kRejectedComp skipped)
-    CHECK(mock.lucia.weapons[0].children.size() == 2u);
-    CHECK(mock.lucia.weapons[1].children.size() == 5u);
-    for (const auto& c : mock.lucia.weapons[0].children) {
-        CHECK(c.worn);
-    }
-    for (const auto& c : mock.lucia.weapons[1].children) {
-        CHECK(c.worn);
-    }
+    mock.refuse_equip_calls = 1;
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
+    // One child's equip was refused, so Duke 556 must NOT have completed/reselected yet.
+    CHECK(std::find(mock.reselected_guid_lo.begin(), mock.reselected_guid_lo.end(), 0x2201u) ==
+          mock.reselected_guid_lo.end());
+    // Tick 5: refused equip retries and succeeds, completing restoration and reselecting Duke 556.
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped);
+
+    auto check_weapon_children = [](const InvItemRec& weap,
+                                    const std::vector<WeaponAttachment>& expected) {
+        CHECK(weap.children.size() == expected.size());
+        for (const WeaponAttachment& exp : expected) {
+            const auto it = std::find_if(weap.children.begin(), weap.children.end(),
+                                         [&](const InvItemRec& c) {
+                                             return c.item_hash == exp.item_hash &&
+                                                    c.slot_hash == effective_attachment_slot(exp.slot_hash) &&
+                                                    c.worn &&
+                                                    c.parent_guid[0] == weap.guid[0] &&
+                                                    c.parent_guid[1] == weap.guid[1];
+                                         });
+            CHECK(it != weap.children.end());
+        }
+    };
+    check_weapon_children(mock.lucia.weapons[0], {
+        {kPistolSupp, kSlotMuzzle},
+        {kPistolMag, kSlotMag},
+    });
+    check_weapon_children(mock.lucia.weapons[1], {
+        {kRifleOptic, kSlotOptic},
+        {kRifleSupp, kSlotMuzzle},
+        {kRifleGrip, kSlotGrip},
+        {kRifleMag, kSlotMag},
+        {kRifleLaser, kSlotTac},
+    });
     // Active weapon (Duke 556, Lucia GUID 0x2201) re-selected after attachments finished.
     CHECK(std::find(mock.reselected_guid_lo.begin(), mock.reselected_guid_lo.end(), 0x2201u) !=
           mock.reselected_guid_lo.end());
@@ -19585,14 +19637,69 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
         {kPistolMag, kSlotMag},
     };
     TrainerTestAccess::apply_loadout_preset(trainer, preset);
-    trainer.on_script_tick(0.016); // executes enqueued apply_loadout_preset + first weapon tick
+    trainer.on_script_tick(0.016); // executes enqueued apply_loadout_preset + submits children
     trainer.on_script_tick(0.016); // confirms & equips submitted children on NPC ped
     CHECK(mock.submitted.size() == 2u);
-    CHECK(mock.npc.weapons[0].children.size() == 2u);
-    for (const auto& c : mock.npc.weapons[0].children) {
-        CHECK(c.worn);
-        CHECK(c.parent_guid[0] == 0x3101u);
+    CHECK(mock.submitted[0].item_hash == kPistolSupp && mock.submitted[0].slot_hash == kSlotMuzzle);
+    CHECK(mock.submitted[1].item_hash == kPistolMag && mock.submitted[1].slot_hash == kSlotMag);
+    check_weapon_children(mock.npc.weapons[0], {
+        {kPistolSupp, kSlotMuzzle},
+        {kPistolMag, kSlotMag},
+    });
+
+    // 4. Superseded preset cancellation: preset A starts restoring Duke 556, then bare preset B
+    //    selects Klose K17 before A finishes -> A is cancelled and never reselects Duke 556.
+    mock.current_player_ped = mock.lucia.ped;
+    mock.lucia.weapons[0].children.clear();
+    mock.lucia.weapons[1].children.clear();
+    mock.submitted.clear();
+    mock.reselected_guid_lo.clear();
+    LoadoutPreset preset_a{};
+    preset_a.name = "Preset A Rifle";
+    preset_a.primary_weapon_hash = kDuke556;
+    preset_a.primary_weapon_attachments = {{kRifleOptic, kSlotOptic}};
+    TrainerTestAccess::apply_loadout_preset(trainer, preset_a);
+    trainer.on_script_tick(0.016); // submits optic for Duke 556 (not equipped yet)
+    LoadoutPreset preset_b{};
+    preset_b.name = "Preset B Bare Pistol";
+    preset_b.primary_weapon_hash = kKlose; // empty attachments
+    TrainerTestAccess::apply_loadout_preset(trainer, preset_b);
+    trainer.on_script_tick(0.016);
+    trainer.on_script_tick(0.016);
+    CHECK(mock.lucia.active_weapon == kKlose);
+    CHECK(std::find(mock.reselected_guid_lo.begin(), mock.reselected_guid_lo.end(), 0x2201u) ==
+          mock.reselected_guid_lo.end());
+
+    // 5. Confirmed-empty CWeaponObject inspection excludes unworn shop purchases on capture.
+    mock.npc.weapons[0].children.clear();
+    mock.npc.weapons[0].children.push_back({{0x3111u, 0xC3u}, kPistolUnusedComp, {0x3101u, 0xC3u}, kSlotMuzzle, false, {}});
+    mock.npc.active_weapon = kKlose;
+    mock.enable_obj_inspect = true;
+    mock.active_weapon_obj = {0x9901u, 0x09u};
+    mock.mounted_on_obj.clear(); // confirmed empty on CWeaponObject
+    TrainerTestAccess::save_current_weapon_loadout(trainer, mock.npc.ped);
+    const auto bare_saved = trainer.saved_weapon_loadout_entries_snapshot();
+    CHECK(bare_saved.size() == 1u);
+    CHECK(bare_saved[0].weapon_key == kKlose);
+    CHECK(bare_saved[0].attachments.empty());
+    mock.enable_obj_inspect = false;
+
+    // 6. Expired restoration job reports a user-visible failure toast naming the weapon.
+    auto always_fail_submit = [](vise::NativeHandle, const uint64_t[2], uint32_t, uint32_t, uint32_t) noexcept -> bool {
+        return false;
+    };
+    TrainerTestAccess::set_inventory_child_submit_fn(trainer, always_fail_submit);
+    mock.current_player_ped = mock.npc.ped;
+    mock.npc.weapons[0].children.clear();
+    toasts.clear();
+    TrainerTestAccess::apply_loadout_preset(trainer, preset);
+    for (int t = 0; t < 95; ++t) {
+        trainer.on_script_tick(0.016);
     }
+    const bool reported_failure = std::any_of(toasts.begin(), toasts.end(), [](const std::string& msg) {
+        return msg.find("Could not restore attachments for Klose K17") != std::string::npos;
+    });
+    CHECK(reported_failure);
 
     s_active_mock = nullptr;
     trainer.shutdown_restore();

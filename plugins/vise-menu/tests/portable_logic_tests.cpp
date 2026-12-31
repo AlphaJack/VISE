@@ -1275,17 +1275,21 @@ void test_weapon_loadout_attachments() {
         CHECK(selected[2] == (WeaponAttachment{kOptic, 0u})); // object-only mod preserved
     }
 
-    // 3. select_captured_attachments: holstered weapon with no worn bits and no live object falls back to non-ammo children.
+    // 3. select_captured_attachments: holstered weapon with no worn bits and no inspectable object falls back to non-ammo children;
+    //    when object_inspected is true with an empty mounted list, unworn shop purchases are excluded.
     {
         const std::vector<ObservedInventoryChild> holstered = {
             {kAmmo9mm, 0u, false, true},
             {kSupp, kSlotMuzzle, false, false},
             {kOptic, kSlotOptic, false, false},
         };
-        const auto selected = select_captured_attachments(kKlose, holstered, {});
-        CHECK(selected.size() == 2u);
-        CHECK(selected[0] == (WeaponAttachment{kSupp, kSlotMuzzle}));
-        CHECK(selected[1] == (WeaponAttachment{kOptic, kSlotOptic}));
+        const auto fallback_selected = select_captured_attachments(kKlose, holstered, {}, false);
+        CHECK(fallback_selected.size() == 2u);
+        CHECK(fallback_selected[0] == (WeaponAttachment{kSupp, kSlotMuzzle}));
+        CHECK(fallback_selected[1] == (WeaponAttachment{kOptic, kSlotOptic}));
+
+        const auto confirmed_empty = select_captured_attachments(kKlose, holstered, {}, true);
+        CHECK(confirmed_empty.empty());
     }
 
     // 4. LoadoutPresetStore JSON round-trip with primary_weapon_attachments + backward compatibility.

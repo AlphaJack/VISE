@@ -5580,6 +5580,7 @@ std::vector<WeaponAttachment> capture_ped_weapon_attachments(const natives::Invo
         }
 
         std::vector<uint32_t> object_mounted_mods;
+        bool object_inspected = false;
         if (weapon_obj.valid()) {
             std::vector<uint32_t> candidates;
             for (const auto& child : inv_children) {
@@ -5599,13 +5600,20 @@ std::vector<WeaponAttachment> capture_ped_weapon_attachments(const natives::Invo
                 }
             }
             for (uint32_t mod_hash : candidates) {
-                if (inv.call<bool>(natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT, weapon_obj, mod_hash)) {
-                    object_mounted_mods.push_back(mod_hash);
+                vise::NativeCall nc{};
+                nc.push_handle(weapon_obj);
+                nc.push_u32(mod_hash);
+                if (inv.call_raw(natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT, nc)) {
+                    object_inspected = true;
+                    if (nc.return_bool()) {
+                        object_mounted_mods.push_back(mod_hash);
+                    }
                 }
             }
         }
 
-        return select_captured_attachments(weapon_key, inv_children, object_mounted_mods);
+        return select_captured_attachments(
+            weapon_key, inv_children, object_mounted_mods, object_inspected);
     } catch (...) {
         return {};
     }

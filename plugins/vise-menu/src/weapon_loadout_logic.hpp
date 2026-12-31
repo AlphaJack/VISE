@@ -82,15 +82,17 @@ struct SavedWeaponEntry {
 // Combines CInventory child records under a weapon GUID with optional CWeaponObject
 // mounted-mod hashes so that:
 //  1. Ammo children are always excluded.
-//  2. If any child is marked worn OR object_mounted_mods is non-empty, only mounted/worn
-//     attachments are kept (preventing unequipped shop purchases from being applied),
+//  2. If any child is marked worn, OR object_inspected is true (we confirmed the live
+//     CWeaponObject's mounted mods, even if empty), OR object_mounted_mods is non-empty,
+//     only mounted/worn attachments are kept (excluding unworn shop purchases),
 //     preserving exact CInventory slot_hash metadata where available.
 //  3. Otherwise (e.g. a holstered weapon whose children do not set the worn byte and has
-//     no active CWeaponObject), all non-ammo children are retained.
+//     no inspectable CWeaponObject), all non-ammo children are retained.
 [[nodiscard]] inline std::vector<WeaponAttachment> select_captured_attachments(
     uint32_t weapon_key,
     const std::vector<ObservedInventoryChild>& inv_children,
-    const std::vector<uint32_t>& object_mounted_mods) {
+    const std::vector<uint32_t>& object_mounted_mods,
+    bool object_inspected = false) {
     auto in_object_mods = [&](uint32_t hash) noexcept -> bool {
         return std::find(object_mounted_mods.begin(), object_mounted_mods.end(), hash) !=
                object_mounted_mods.end();
@@ -104,7 +106,8 @@ struct SavedWeaponEntry {
         }
     }
 
-    const bool filter_to_active = any_worn_non_ammo || !object_mounted_mods.empty();
+    const bool filter_to_active =
+        any_worn_non_ammo || object_inspected || !object_mounted_mods.empty();
     std::vector<WeaponAttachment> selected;
     selected.reserve(std::min<std::size_t>(
         inv_children.size() + object_mounted_mods.size(), kMaxWeaponAttachments));
