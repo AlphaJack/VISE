@@ -46,6 +46,9 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 namespace vise::core {
 
 void vise_picture_note_overlay_device(void* device, void* queue) noexcept;
+bool picture_gpu_execute_lists(void* queue, unsigned int count, void* const* lists) noexcept;
+bool picture_gpu_submit_lock() noexcept;
+void picture_gpu_submit_unlock() noexcept;
 
 Dx12ImGuiOverlay* g_active_overlay = nullptr;
 
@@ -211,6 +214,23 @@ std::atomic<SwapChainPresent1Fn> g_orig_present1{nullptr};
 std::atomic<SwapChainResizeBuffersFn> g_orig_resize_buffers{nullptr};
 std::atomic<SwapChainResizeBuffers1Fn> g_orig_resize_buffers1{nullptr};
 std::atomic<QueueExecuteCommandListsFn> g_orig_execute_lists{nullptr};
+
+// Game submissions and the picture upload share one command queue; run both
+// through the same gate so ExecuteCommandLists is never called concurrently.
+void picture_submit_call(QueueExecuteCommandListsFn original,
+                         ID3D12CommandQueue* queue,
+                         UINT count,
+                         ID3D12CommandList* const* lists) noexcept
+{
+    if (original == nullptr)
+        return;
+    if (picture_gpu_submit_lock()) {
+        original(queue, count, lists);
+        picture_gpu_submit_unlock();
+    } else {
+        original(queue, count, lists);
+    }
+}
 std::atomic<bool> g_execute_lists_latched{false};
 std::atomic<uint32_t> g_overlay_active_detours{0u};
 std::atomic<DWORD> g_overlay_detour_tid{0u};
@@ -6243,8 +6263,7 @@ void WINAPI Dx12ImGuiOverlay::detour_execute_command_lists(
     if (g_execute_lists_latched.load(std::memory_order_acquire)) {
         const ExecuteCommandListsFn original =
             g_orig_execute_lists.load(std::memory_order_relaxed);
-        if (original != nullptr)
-            original(queue, num_command_lists, command_lists);
+        picture_submit_call(original, queue, num_command_lists, command_lists);
         return;
     }
 
@@ -6276,8 +6295,7 @@ void WINAPI Dx12ImGuiOverlay::detour_execute_command_lists(
         leave_overlay_detour();
     }
 
-    if (original != nullptr)
-        original(queue, num_command_lists, command_lists);
+    picture_submit_call(original, queue, num_command_lists, command_lists);
 }
 
 HRESULT WINAPI Dx12ImGuiOverlay::detour_present(IDXGISwapChain* swap_chain,
@@ -6518,6 +6536,23 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers(IDXGISwapChain* swap_chai
     if (lost_overlay != nullptr)
         lost_overlay->handle_device_lost(hr);
     return hr;
+}
+
+bool picture_gpu_execute_lists(void* queue, unsigned int count, void* const* lists) noexcept
+{
+    if (queue == nullptr || count == 0u || lists == nullptr)
+        return false;
+    auto* const command_queue = static_cast<ID3D12CommandQueue*>(queue);
+    auto* const command_lists = reinterpret_cast<ID3D12CommandList* const*>(lists);
+    const QueueExecuteCommandListsFn original =
+        g_orig_execute_lists.load(std::memory_order_acquire);
+    if (original != nullptr) {
+        original(command_queue, count, command_lists);
+        return true;
+    }
+    // The overlay detour is not installed on this queue; call the queue itself.
+    command_queue->ExecuteCommandLists(count, command_lists);
+    return true;
 }
 
 } // namespace vise::core
