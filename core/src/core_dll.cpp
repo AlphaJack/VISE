@@ -268,20 +268,32 @@ std::mutex g_handler_hashes_mutex;
 std::vector<std::shared_ptr<const HandlerHashes>> g_handler_hashes_owned;
 std::atomic<const HandlerHashes*> g_handler_hashes_raw{nullptr};
 
-void publish_handler_hashes(std::shared_ptr<const HandlerHashes> hashes) noexcept
+bool publish_handler_hashes(std::shared_ptr<const HandlerHashes> hashes) noexcept
 {
+    if (!hashes) {
+        g_handler_hashes_raw.store(nullptr, std::memory_order_release);
+        return true;
+    }
     const HandlerHashes* raw = nullptr;
-    if (hashes) {
-        try {
+    try {
+        std::lock_guard<std::mutex> lock(g_handler_hashes_mutex);
+        for (auto it = g_handler_hashes_owned.rbegin(); it != g_handler_hashes_owned.rend(); ++it) {
+            if (*it && **it == *hashes) {
+                raw = it->get();
+                break;
+            }
+        }
+        if (!raw) {
             const HandlerHashes* candidate = hashes.get();
-            std::lock_guard<std::mutex> lock(g_handler_hashes_mutex);
             g_handler_hashes_owned.push_back(std::move(hashes));
             raw = candidate;
-        } catch (...) {
-            raw = nullptr;
         }
+    } catch (...) {
+        g_handler_hashes_raw.store(nullptr, std::memory_order_release);
+        return false;
     }
     g_handler_hashes_raw.store(raw, std::memory_order_release);
+    return true;
 }
 
 uint64_t traced_hash(void* handler) noexcept
@@ -8212,7 +8224,7 @@ struct TraceSession {
 #if VISE_NEAR_HOOK_WIN64
         (void)g_script_trace.toggle(false);
 #endif
-        publish_handler_hashes(nullptr);
+        (void)publish_handler_hashes(nullptr);
         if (config.dump) {
             const auto format = config.file.ends_with(".jsonl")
                 ? VISE_NATIVE_TRACE_JSONL : VISE_NATIVE_TRACE_LOG;
@@ -9542,12 +9554,17 @@ private:
                     control = [](bool on) noexcept { return g_script_trace.toggle(on); };
             }
 #endif
-            publish_handler_hashes(std::move(hashes));
-            g_tracer.configure(std::move(known_native_names),
-                               root_path / utf8_to_path(trace_config.file), control);
-            g_tracer.set_enabled(trace_config.enabled);
-            if (trace_config.enabled && !g_tracer.stats().game_hook_active)
-                log(VISE_LOG_WARN, "native tracer: game dispatch hook unavailable");
+            if (publish_handler_hashes(std::move(hashes))) {
+                g_tracer.configure(std::move(known_native_names),
+                                   root_path / utf8_to_path(trace_config.file), control);
+                g_tracer.set_enabled(trace_config.enabled);
+                if (trace_config.enabled && !g_tracer.stats().game_hook_active)
+                    log(VISE_LOG_WARN, "native tracer: game dispatch hook unavailable");
+            } else {
+                g_tracer.configure({}, root_path / utf8_to_path(trace_config.file), nullptr);
+                g_tracer.set_enabled(false);
+                log(VISE_LOG_WARN, "native tracer: failed to publish handler map; tracing disabled");
+            }
 
             // Profile entries given as code patterns (`locate`, see
             // vise/code_locator.hpp) are found here, before any hook changes the
