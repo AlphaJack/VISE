@@ -1009,12 +1009,9 @@ void log_game_ui_message(void*, const char* text) noexcept
 void log_sprite_budget(uint32_t current, int over) noexcept
 {
     char line[160]{};
-    if (over)
-        std::snprintf(line, sizeof(line),
-                      "game ui: script sprites %u/400, over the game cap", current);
-    else
-        std::snprintf(line, sizeof(line),
-                      "game ui: script sprites %u/400 (warn 360)", current);
+    std::snprintf(line, sizeof(line), "game ui: script sprites %u/400 %s (script_hash=0x%08X)",
+                  current, over ? "at or over the game cap" : "(warn 360)",
+                  vise::core::sprite_budget_last_script());
     log_game_ui_message(nullptr, line);
 }
 
@@ -6367,7 +6364,7 @@ void script_tick_detour(void* script_thread)
                         probe.script_thread = script_thread;
                         probe.img_base = g_script_bridge.image_base;
                         probe.img_size = g_script_bridge.image_size;
-                        probe.want_script_hash = !g_script_bridge.logged_rich_program.load(std::memory_order_relaxed);
+                        probe.want_script_hash = true; // Attribute shared sprite budget crossings.
                         const auto probe_report = vise::core::invoke_guarded(probe_script_thread_thunk, &probe);
                         if (probe_report.faulted) {
                             clear_spawn_regions();
@@ -6425,9 +6422,10 @@ void script_tick_detour(void* script_thread)
                             in_vise_tick = true;
                             {
                                 struct ActiveTickGuard {
-                                    explicit ActiveTickGuard(uintptr_t thread) noexcept
+                                    ActiveTickGuard(uintptr_t thread, uint32_t script_id) noexcept
                                     {
                                         g_active_script_thread = thread;
+                                        vise::core::sprite_budget_script_id = script_id;
                                         auto& mem = spawn_memory();
                                         mem.tick_thread = 0u;
                                         mem.tick_collector_owner = 0u;
@@ -6438,8 +6436,9 @@ void script_tick_detour(void* script_thread)
                                         mem.tick_thread = 0u;
                                         mem.tick_collector_owner = 0u;
                                         g_active_script_thread = 0u;
+                                        vise::core::sprite_budget_script_id = 0u;
                                     }
-                                } active_tick_guard(reinterpret_cast<uintptr_t>(script_thread));
+                                } active_tick_guard(reinterpret_cast<uintptr_t>(script_thread), probe.script_hash);
                                 if (g_script_bridge.vh_reload.pending()) {
                                     g_script_bridge.vh_reload.dispatch([](auto& work) {
                                         if (!g_script_bridge.active.load(std::memory_order_acquire) ||
