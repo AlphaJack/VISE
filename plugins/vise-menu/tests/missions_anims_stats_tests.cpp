@@ -123,6 +123,9 @@ void test_story_flow_layout() {
         CHECK(worker.contains(vise::story::flow_active_node_hash));
         CHECK(worker.contains(vise::story::flow_refresh_hash));
         CHECK(worker.contains(vise::story::flow_pass_node_hash));
+        CHECK(worker.contains(vise::story::flow_controller_info_hash));
+        CHECK(worker.contains(vise::story::flow_finished_count_hash));
+        CHECK(worker.contains(vise::story::flow_finished_node_hash));
         {
             vise::core::NativeCallContext empty_ctx{};
             CHECK(worker.invoke(vise::story::flow_is_running_hash, empty_ctx) == VISE_ERR_UNAVAILABLE);
