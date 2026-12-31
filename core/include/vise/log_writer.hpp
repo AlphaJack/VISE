@@ -57,6 +57,9 @@ public:
     // queued lines plus one crash line to the file before the exception goes
     // on to the game's own handler.
     static void install_crash_flush() noexcept;
+    // Removes the first-chance handler installed by install_crash_flush() so
+    // unloading the DLL never leaves a dangling VEH callback in the process.
+    static void uninstall_crash_flush() noexcept;
 
     // The core worker step in progress. The crash line names it, so a crash
     // before the step logged anything still says where the core was.
@@ -89,9 +92,11 @@ private:
     std::ofstream stream_; // only the writer thread touches it while running_
     std::thread thread_;
     std::atomic<bool> writing_{false}; // the writer thread is in the file
+#if defined(_WIN32)
     // Second handle on the same file (append only), for the crash handler,
     // which cannot use the writer thread's stream.
     void* crash_handle_ = nullptr;
+#endif
 };
 
 } // namespace vise::core

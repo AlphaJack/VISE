@@ -46,7 +46,9 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 namespace vise::core {
 
 void vise_picture_note_overlay_device(void* device, void* queue) noexcept;
-bool picture_gpu_execute_lists(void* queue, unsigned int count, void* const* lists) noexcept;
+using PictureGpuExecuteListsFn =
+    bool (*)(void* queue, unsigned int count, void* const* lists) noexcept;
+void picture_gpu_set_execute_lists_fn(PictureGpuExecuteListsFn fn) noexcept;
 bool picture_gpu_submit_lock() noexcept;
 void picture_gpu_submit_unlock() noexcept;
 
@@ -214,6 +216,23 @@ std::atomic<SwapChainPresent1Fn> g_orig_present1{nullptr};
 std::atomic<SwapChainResizeBuffersFn> g_orig_resize_buffers{nullptr};
 std::atomic<SwapChainResizeBuffers1Fn> g_orig_resize_buffers1{nullptr};
 std::atomic<QueueExecuteCommandListsFn> g_orig_execute_lists{nullptr};
+
+bool overlay_picture_gpu_execute_lists(void* queue, unsigned int count,
+                                       void* const* lists) noexcept
+{
+    if (queue == nullptr || count == 0u || lists == nullptr)
+        return false;
+    auto* const command_queue = static_cast<ID3D12CommandQueue*>(queue);
+    auto* const command_lists = reinterpret_cast<ID3D12CommandList* const*>(lists);
+    const QueueExecuteCommandListsFn original =
+        g_orig_execute_lists.load(std::memory_order_acquire);
+    if (original != nullptr) {
+        original(command_queue, count, command_lists);
+        return true;
+    }
+    command_queue->ExecuteCommandLists(count, command_lists);
+    return true;
+}
 
 // Game submissions and the picture upload share one command queue; run both
 // through the same gate so ExecuteCommandLists is never called concurrently.
@@ -1764,6 +1783,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     }
 
     g_orig_execute_lists.store(nullptr, std::memory_order_release);
+    picture_gpu_set_execute_lists_fn(nullptr);
     if (patch_execute) {
         void* orig_exec = nullptr;
         if (!execute_lists_hook_.install(queue_to_hook,
@@ -1774,6 +1794,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
             orig_exec == reinterpret_cast<void*>(&detour_execute_command_lists)) {
             execute_lists_hook_.uninstall();
             g_orig_execute_lists.store(nullptr, std::memory_order_release);
+            picture_gpu_set_execute_lists_fn(nullptr);
             g_orig_present.store(nullptr, std::memory_order_release);
             g_orig_present1.store(nullptr, std::memory_order_release);
             g_orig_resize_buffers.store(nullptr, std::memory_order_release);
@@ -1788,6 +1809,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
         }
         g_orig_execute_lists.store(reinterpret_cast<ExecuteCommandListsFn>(orig_exec),
                                    std::memory_order_release);
+        picture_gpu_set_execute_lists_fn(&overlay_picture_gpu_execute_lists);
         if (remember_shared &&
             publish_frame_gen_shared_slot(frame_gen_slot_execute, &queue_vtable[execute_lists_vtable_slot],
                                           orig_exec))
@@ -1869,6 +1891,7 @@ void Dx12ImGuiOverlay::uninstall() noexcept
         resize_buffers_hook_.uninstall();
         resize_buffers1_hook_.uninstall();
         execute_lists_hook_.uninstall();
+        picture_gpu_set_execute_lists_fn(nullptr);
 
         if (g_active_overlay == this)
             g_active_overlay = nullptr;
@@ -6591,23 +6614,6 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers(IDXGISwapChain* swap_chai
         leave_overlay_detour();
     }
     return hr;
-}
-
-bool picture_gpu_execute_lists(void* queue, unsigned int count, void* const* lists) noexcept
-{
-    if (queue == nullptr || count == 0u || lists == nullptr)
-        return false;
-    auto* const command_queue = static_cast<ID3D12CommandQueue*>(queue);
-    auto* const command_lists = reinterpret_cast<ID3D12CommandList* const*>(lists);
-    const QueueExecuteCommandListsFn original =
-        g_orig_execute_lists.load(std::memory_order_acquire);
-    if (original != nullptr) {
-        original(command_queue, count, command_lists);
-        return true;
-    }
-    // The overlay detour is not installed on this queue; call the queue itself.
-    command_queue->ExecuteCommandLists(count, command_lists);
-    return true;
 }
 
 } // namespace vise::core

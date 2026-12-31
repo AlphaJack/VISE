@@ -20,6 +20,10 @@ namespace {
 std::atomic<LogWriter*> g_crash_writer{nullptr};
 // The core worker step in progress (a static string, set by worker_main).
 std::atomic<const char*> g_crash_stage{nullptr};
+#if defined(_WIN32)
+// Handle returned by AddVectoredExceptionHandler; removed on shutdown/unload.
+std::atomic<void*> g_crash_veh{nullptr};
+#endif
 } // namespace
 
 LogWriter::~LogWriter()
@@ -381,10 +385,22 @@ LONG CALLBACK crash_vectored_handler(EXCEPTION_POINTERS* info) noexcept
 void LogWriter::install_crash_flush() noexcept
 {
 #if defined(_WIN32)
-    static std::atomic<bool> installed{false};
-    bool expected = false;
-    if (installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
-        (void)AddVectoredExceptionHandler(1, &crash_vectored_handler);
+    if (g_crash_veh.load(std::memory_order_acquire) != nullptr)
+        return;
+    void* const handle = AddVectoredExceptionHandler(1, &crash_vectored_handler);
+    if (handle == nullptr)
+        return;
+    void* expected = nullptr;
+    if (!g_crash_veh.compare_exchange_strong(expected, handle, std::memory_order_acq_rel))
+        (void)RemoveVectoredExceptionHandler(handle);
+#endif
+}
+
+void LogWriter::uninstall_crash_flush() noexcept
+{
+#if defined(_WIN32)
+    if (void* const handle = g_crash_veh.exchange(nullptr, std::memory_order_acq_rel))
+        (void)RemoveVectoredExceptionHandler(handle);
 #endif
 }
 

@@ -50,8 +50,11 @@
 
 namespace vise::core {
 
-// Implemented in dx12_imgui_overlay.cpp (holds the original ExecuteCommandLists
-// pointer) and in this file (shares the submit gate with the overlay detour).
+// Registered by dx12_imgui_overlay.cpp when its ExecuteCommandLists detour is active
+// so picture uploads bypass the detour while holding the shared submit gate.
+using PictureGpuExecuteListsFn =
+    bool (*)(void* queue, unsigned int count, void* const* lists) noexcept;
+void picture_gpu_set_execute_lists_fn(PictureGpuExecuteListsFn fn) noexcept;
 bool picture_gpu_execute_lists(void* queue, unsigned int count, void* const* lists) noexcept;
 bool picture_gpu_submit_lock() noexcept;
 void picture_gpu_submit_unlock() noexcept;
@@ -3357,9 +3360,10 @@ void** picture_texture_slot(const GameUiRuntime::PictureEntry& entry) noexcept
 
 #ifndef _WIN32
 namespace {
-void gpu_note_texture(void*, uint32_t, uint32_t) noexcept {}
-void gpu_forget_texture(void*) noexcept {}
-void gpu_shutdown() noexcept {}
+[[maybe_unused]] void gpu_note_texture(void*, uint32_t, uint32_t) noexcept {}
+[[maybe_unused]] void gpu_forget_texture(void*) noexcept {}
+[[maybe_unused]] void gpu_shutdown() noexcept {}
+[[maybe_unused]] bool picture_gpu_try_update(void**, PictureInsert&) noexcept { return false; }
 } // namespace
 #endif
 
@@ -29344,6 +29348,31 @@ void vise_picture_note_overlay_device(void* device, void* queue) noexcept
 #else
     (void)device;
     (void)queue;
+#endif
+}
+
+namespace {
+std::atomic<PictureGpuExecuteListsFn> g_picture_gpu_execute_lists{nullptr};
+}
+
+void picture_gpu_set_execute_lists_fn(PictureGpuExecuteListsFn fn) noexcept
+{
+    g_picture_gpu_execute_lists.store(fn, std::memory_order_release);
+}
+
+bool picture_gpu_execute_lists(void* queue, unsigned int count, void* const* lists) noexcept
+{
+    if (queue == nullptr || count == 0u || lists == nullptr)
+        return false;
+    if (const auto fn = g_picture_gpu_execute_lists.load(std::memory_order_acquire))
+        return fn(queue, count, lists);
+#ifdef _WIN32
+    auto* const command_queue = static_cast<ID3D12CommandQueue*>(queue);
+    auto* const command_lists = reinterpret_cast<ID3D12CommandList* const*>(lists);
+    command_queue->ExecuteCommandLists(count, command_lists);
+    return true;
+#else
+    return false;
 #endif
 }
 

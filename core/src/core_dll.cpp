@@ -8817,6 +8817,7 @@ public:
 
         log(VISE_LOG_INFO, "vise_core shutdown complete");
         close_log();
+        vise::core::LogWriter::uninstall_crash_flush();
     }
 
     void log_error(std::string_view message) noexcept
@@ -13797,10 +13798,11 @@ extern "C" {
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
 {
-    (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         g_core_module = hinst;
         DisableThreadLibraryCalls(hinst);
+    } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+        vise::core::LogWriter::uninstall_crash_flush();
     }
     return TRUE;
 }
