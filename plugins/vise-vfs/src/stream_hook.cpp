@@ -972,12 +972,13 @@ void give_donor_texture_list(StreamIndex& index, const DeferredDonor& d, StreamL
     }
 }
 
-void give_donor_texture_list(StreamIndex& index, const StreamEntry& entry, uint32_t new_str_index,
+// `cancels`: StreamIndex::texture_donor_cancels() read before the model was registered.
+void give_donor_texture_list(StreamIndex& index, const StreamEntry& entry, uint32_t new_str_index, uint64_t cancels,
                              StreamLogFn log_fn, void* log_user) noexcept {
     try {
         give_donor_texture_list(index,
                                 DeferredDonor{entry.local_utf8_path, entry.file_type_id, entry.raw_entry_idx,
-                                              new_str_index, 0u, index.texture_donor_cancels(entry.local_utf8_path)},
+                                              new_str_index, 0u, cancels},
                                 log_fn, log_user);
     } catch (...) {
     }
@@ -1572,6 +1573,8 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
                     return true;
                 }
                 const uintptr_t game_base = g_stream_hook.game_base;
+                // Before registering: a cancel from a mount intercept meanwhile reaches the request.
+                const uint64_t donor_cancels = index->texture_donor_cancels(entry.local_utf8_path);
                 uint32_t new_str_index = kInvalidStrIndex;
                 const char* reason = nullptr;
                 const auto result = register_numbered_addon(
@@ -1615,11 +1618,13 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
                               entry.is_resource ? 1u : 0u);
                 emit_stream_log(active_log_fn, active_log_user, StreamEventKind::RegisteredAddon,
                                 entry.local_utf8_path.c_str(), detail);
-                give_donor_texture_list(*index, entry, new_str_index, active_log_fn, active_log_user);
+                give_donor_texture_list(*index, entry, new_str_index, donor_cancels, active_log_fn, active_log_user);
                 return false;
             }
 
             if (plan.action == StreamSyncAction::RegisterAddon) {
+                // Before registering: a cancel from a mount intercept meanwhile reaches the request.
+                const uint64_t donor_cancels = index->texture_donor_cancels(entry.local_utf8_path);
                 uint32_t new_str_index = kInvalidStrIndex;
                 if (seh_register_addon(original,
                                        static_cast<uint32_t>(entry.raw_entry_idx),
@@ -1639,7 +1644,7 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
                     emit_stream_log(active_log_fn, active_log_user,
                                     StreamEventKind::RegisteredAddon,
                                     entry.local_utf8_path.c_str(), detail);
-                    give_donor_texture_list(*index, entry, new_str_index, active_log_fn, active_log_user);
+                    give_donor_texture_list(*index, entry, new_str_index, donor_cancels, active_log_fn, active_log_user);
                 } else {
                     index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                     ++summary.failures;

@@ -623,6 +623,8 @@ public:
     std::map<std::pair<uint32_t, uint64_t>, ExistingSlotSpec> existing_slots_64{};
     // Runs once, at the next find_existing_slot: something another thread does meanwhile.
     std::function<void()> before_find_existing_slot{};
+    // Runs once, right after the next registration returns.
+    std::function<void()> after_register_streaming_file{};
 
     std::vector<uint32_t> registered_handles{};
     std::vector<uint32_t> map_types_requests{};
@@ -677,6 +679,13 @@ public:
 
     bool call_register_streaming_file(uint32_t handle,
                                       uint32_t& out_str_index) override {
+        if (after_register_streaming_file) {
+            const auto once = std::move(after_register_streaming_file);
+            after_register_streaming_file = nullptr;
+            const bool ok = call_register_streaming_file(handle, out_str_index);
+            once();
+            return ok;
+        }
         registered_handles.push_back(handle);
         if (fail_next_register) {
             fail_next_register = false;
@@ -1183,6 +1192,32 @@ void test_like_donor_texture_list() {
                   donor_there ? "a retry in flight does not commit the donor's list after a mount intercept"
                               : "a retry in flight is not queued again after a mount intercept");
         }
+    }
+    {
+        // The stock entry mounts while the add-on is being registered, before its donor
+        // request is made: the request still counts as made before the cancel.
+        StreamIndex index;
+        MockStreamBackend backend;
+        setup(index, backend, true);
+        StreamRouter router(&index, &backend);
+        constexpr uint32_t stock = 0x00050031u;
+        int stock_token = 0;
+        backend.rpf_assets[stock] = StreamAssetMeta{kFragmentType, 0x31u, 0x32ULL, true, 0x2Fu};
+        backend.texture_lists[stock] = &stock_token;
+        bool intercepted = false;
+        backend.after_register_streaming_file = [&] {
+            uint32_t slot = kInvalidStrIndex;
+            intercepted = router.on_register_streaming_file(stock, slot);
+        };
+        check(router.sync_pending().addons_registered == 1u && intercepted && !index.has_deferred_donors(),
+              "a donor request made during a mount intercept is not queued");
+        backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, like_joaat("blista"))] = {true, 9u, 700u,
+                                                                                                  false};
+        backend.handles_by_slot[700u] = donor_handle;
+        (void)router.sync_pending();
+        check(backend.preserved_texture_lists.size() == 1u &&
+                  backend.preserved_texture_lists[0].stock_handle == stock,
+              "and the replacement keeps its stock list");
     }
     {
         // A cancel does not reach a request made after it (the add-on registered again).

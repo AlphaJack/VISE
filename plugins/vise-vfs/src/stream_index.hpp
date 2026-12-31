@@ -2110,6 +2110,8 @@ public:
                              kNoStockNumberReason);
                     return true;
                 }
+                // Before registering: a cancel from a mount intercept meanwhile reaches the request.
+                const uint64_t donor_cancels = index_->texture_donor_cancels(entry.local_utf8_path);
                 uint32_t new_str_index = kInvalidStrIndex;
                 const char* reason = nullptr;
                 const auto result = register_numbered_addon(
@@ -2137,11 +2139,13 @@ public:
                 ++summary.addons_registered;
                 emit_log(StreamEventKind::RegisteredAddon, entry.local_utf8_path.c_str(),
                          "registered brand-new add-on streaming asset under its number");
-                give_donor_texture_list(entry, new_str_index);
+                give_donor_texture_list(entry, new_str_index, donor_cancels);
                 return false;
             }
 
             if (plan.action == StreamSyncAction::RegisterAddon) {
+                // Before registering: a cancel from a mount intercept meanwhile reaches the request.
+                const uint64_t donor_cancels = index_->texture_donor_cancels(entry.local_utf8_path);
                 uint32_t new_str_index = kInvalidStrIndex;
                 if (backend_->call_register_streaming_file(
                         static_cast<uint32_t>(entry.raw_entry_idx), new_str_index) &&
@@ -2153,7 +2157,7 @@ public:
                     emit_log(StreamEventKind::RegisteredAddon,
                              entry.local_utf8_path.c_str(),
                              "registered brand-new add-on streaming asset");
-                    give_donor_texture_list(entry, new_str_index);
+                    give_donor_texture_list(entry, new_str_index, donor_cancels);
                 } else {
                     index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                     ++summary.failures;
@@ -2267,10 +2271,10 @@ private:
         return DonorOutcome::Taken;
     }
 
-    void give_donor_texture_list(const StreamEntry& entry, uint32_t new_str_index) {
+    // `cancels`: texture_donor_cancels() read before the model was registered.
+    void give_donor_texture_list(const StreamEntry& entry, uint32_t new_str_index, uint64_t cancels) {
         (void)give_donor_texture_list(DeferredDonor{entry.local_utf8_path, entry.file_type_id, entry.raw_entry_idx,
-                                                    new_str_index, 0u,
-                                                    index_->texture_donor_cancels(entry.local_utf8_path)});
+                                                    new_str_index, 0u, cancels});
     }
 
     void emit_log(StreamEventKind kind, const char* path, const char* detail) const noexcept {
