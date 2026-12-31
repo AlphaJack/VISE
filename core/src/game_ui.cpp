@@ -3267,8 +3267,6 @@ struct PictureInsert {
     const GameUiRuntime::PictureEntry* replacing = nullptr;
     bool store_ok = false;
     bool created = false;
-    bool in_place = false; // the existing texture was re-uploaded, not replaced
-    bool old_consumed = false; // the game freed the replaced texture during a failed in-place upload
     bool collision = false;
     bool registered = false;
     // What the game refused, for the log ("the game <refused> for ...").
@@ -3390,31 +3388,9 @@ void picture_insert_thunk(void* user)
     source.size = static_cast<uint64_t>(insert.pixels.size());
 
     std::array<uint8_t, 0x30> extra{};
-    const auto create_texture = [&](void* existing) -> void* {
-        return game.create_texture(0u, &desc, 0u, 2u, &source, 8u, 0u, extra.data(), 0u, existing);
-    };
     const auto create_started = std::chrono::steady_clock::now();
-    bool in_place = false;
-    // Only a same-size replacement is re-uploaded in place; a size change
-    // still needs a fresh texture (and retires the old one).
-    if (texture_slot && insert.replacing->width == insert.width &&
-        insert.replacing->height == insert.height) {
-        // Replacing a picture: the game's create_texture takes the existing
-        // texture as its last argument (0x14034BEB0). When it is not null the
-        // game skips allocation and re-uploads the pixels into that same
-        // texture: the dictionary's hold is kept and the pointer does not
-        // change. This is the in-place path; it saves the per-frame texture
-        // creation (~2 ms) and leaves the retirement queue empty. If the
-        // re-upload fails the game frees the old texture before returning
-        // null (0x14034c0c0), so it is neither retired nor released again;
-        // a fresh texture takes its place below.
-        insert.texture = create_texture(insert.replacing->texture);
-        in_place = insert.texture == insert.replacing->texture;
-        insert.old_consumed = !in_place; // null (or unexpected): do not touch the old texture again
-    }
-    if (!in_place && !insert.texture) {
-        insert.texture = create_texture(nullptr);
-    }
+    insert.texture = game.create_texture(0u, &desc, 0u, 2u, &source, 8u, 0u, extra.data(),
+                                         0u, nullptr);
     insert.create_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - create_started).count());
     if (!insert.texture) {
@@ -3423,7 +3399,6 @@ void picture_insert_thunk(void* user)
         return;
     }
     insert.created = true;
-    insert.in_place = in_place;
 
     // GameDevice rotates four dictionaries. A newly allocated texture
     // can reuse an earlier frame's guest address. Tell Tequila after
@@ -3447,7 +3422,7 @@ void picture_insert_thunk(void* user)
                 insert.frame_status = insert.handset_frame(memory);
             }
         }
-        if (insert.frame_status < 0 && texture_slot && !in_place) {
+        if (insert.frame_status < 0 && texture_slot) {
             // Screen::put can repeat the last complete frame this tick.
             // Keep the dictionary and its old texture reference intact.
             game.release_texture(insert.texture);
@@ -3458,15 +3433,12 @@ void picture_insert_thunk(void* user)
     }
 
     if (texture_slot) {
-        if (!in_place) {
-            *texture_slot = insert.texture;
-            if (!insert.old_consumed)
-                insert.retired->push_back({insert.replacing->texture, nullptr,
-                                           GameUiRuntime::picture_retirement_frames});
-        }
+        *texture_slot = insert.texture;
         insert.dictionary = insert.replacing->dictionary;
         insert.slot = insert.replacing->slot;
         insert.registered = true;
+        insert.retired->push_back({insert.replacing->texture, nullptr,
+                                   GameUiRuntime::picture_retirement_frames});
         return;
     }
 
@@ -3595,6 +3567,74 @@ void disable_pictures(GameUiRuntime& runtime, const char* what) noexcept
     report(runtime, what);
 }
 
+// One-time diagnostic for a D3D12 upload path: the game's texture object keeps
+// the backing memory at +0x18 and the ID3D12Resource at +0x20
+// (docs/re-deep/phone-3d-apps-1.0.2.1.md). Read the resource description under
+// a fault boundary before anything is allowed to touch it.
+struct PictureD3D12Desc {
+    uint32_t dimension;
+    uint64_t alignment;
+    uint64_t width;
+    uint32_t height;
+    uint16_t depth_or_array_size;
+    uint16_t mip_levels;
+    uint32_t format;
+    uint32_t sample_count;
+    uint32_t sample_quality;
+    uint32_t layout;
+    uint32_t flags;
+};
+
+struct PictureD3D12Probe {
+    const void* texture = nullptr;
+    uintptr_t memory = 0u;
+    uintptr_t resource = 0u;
+    bool read_desc = false;
+    PictureD3D12Desc desc{};
+};
+
+void picture_d3d12_probe_thunk(void* user) noexcept
+{
+    auto* probe = static_cast<PictureD3D12Probe*>(user);
+    const auto* bytes = static_cast<const uint8_t*>(probe->texture);
+    std::memcpy(&probe->memory, bytes + 0x18u, sizeof(probe->memory));
+    std::memcpy(&probe->resource, bytes + 0x20u, sizeof(probe->resource));
+    if (probe->resource == 0u)
+        return;
+    void* const resource = reinterpret_cast<void*>(probe->resource);
+    void** const vtable = *reinterpret_cast<void***>(resource);
+    if (!vtable || !vtable[10])
+        return;
+    using GetDescFn = void (*)(void*, PictureD3D12Desc*);
+    const auto get_desc = reinterpret_cast<GetDescFn>(vtable[10]);
+    get_desc(resource, &probe->desc);
+    probe->read_desc = true;
+}
+
+void note_picture_d3d12_probe(GameUiRuntime& runtime, void* texture, const char* name,
+                              uint32_t width, uint32_t height) noexcept
+{
+    static std::atomic<int> probes{0};
+    if (!texture || width < 512u)
+        return;
+    if (probes.fetch_add(1, std::memory_order_acq_rel) >= 4)
+        return;
+    PictureD3D12Probe probe{};
+    probe.texture = texture;
+    const FaultReport fault = invoke_guarded(picture_d3d12_probe_thunk, &probe);
+    std::array<char, 360> line{};
+    std::snprintf(line.data(), line.size(),
+                  "game ui picture: d3d12 probe '%.64s' %ux%u memory=0x%llX resource=0x%llX "
+                  "faulted=%d desc=%d dim=%u w=%llu h=%u mip=%u fmt=%u layout=%u flags=0x%X",
+                  name ? name : "", width, height,
+                  static_cast<unsigned long long>(probe.memory),
+                  static_cast<unsigned long long>(probe.resource), fault.faulted ? 1 : 0,
+                  probe.read_desc ? 1 : 0, probe.desc.dimension,
+                  static_cast<unsigned long long>(probe.desc.width), probe.desc.height,
+                  probe.desc.mip_levels, probe.desc.format, probe.desc.layout, probe.desc.flags);
+    report(runtime, line.data());
+}
+
 vise_status_t insert_txd_pixels(
     GameUiRuntime& runtime,
     uint64_t key,
@@ -3673,9 +3713,7 @@ vise_status_t insert_txd_pixels(
             report(runtime, status > 0 ? "game ui phone: GameDevice texture refresh confirmed"
                             : status < 0 ? "game ui phone: GameDevice texture upload delayed"
                                          : "game ui phone: GameDevice texture refresh unavailable");
-        // An in-place upload already changed the texture, so a delayed
-        // handset refresh is reported as "retry later" without rolling back.
-        if (status < 0 && (!out_insert.created || out_insert.in_place))
+        if (status < 0 && !out_insert.created)
             return VISE_ERR_UNAVAILABLE;
     }
     if (!out_insert.created || !out_insert.registered) {
@@ -3686,6 +3724,7 @@ vise_status_t insert_txd_pixels(
         report(runtime, line.data());
         return VISE_ERR_INTERNAL;
     }
+    note_picture_d3d12_probe(runtime, out_insert.texture, name.c_str(), width, height);
     return VISE_OK;
 }
 

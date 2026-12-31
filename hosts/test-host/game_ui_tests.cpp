@@ -105,8 +105,6 @@ struct Fake {
     int create_calls = 0;
     std::array<uint8_t, 16> texture_desc{}; // the description of the last texture asked for
     bool refuse_texture = false; // the game makes no texture (no memory for one)
-    bool refuse_in_place = false; // the game's re-upload into an existing texture fails
-    int in_place_calls = 0;       // create_texture calls that named an existing texture
     int refuse_on_create_call = 0;
     int fault_on_create_call = 0;
     int register_calls = 0;
@@ -264,27 +262,9 @@ void* fake_create_texture(
     uint8_t,
     void*,
     uint64_t,
-    void* existing)
+    void*)
 {
     ++g_fake.create_calls;
-    if (existing != nullptr) {
-        // The game re-uploads into the same texture object (0x14034BEB0 with
-        // a non-null last argument): no allocation, the pointer stays.
-        ++g_fake.in_place_calls;
-        if (g_fake.refuse_in_place)
-            return nullptr;
-        auto* const texture = static_cast<uint8_t*>(existing);
-        std::memcpy(texture + 0x18u, &g_fake.frame_memory, sizeof(g_fake.frame_memory));
-        std::memcpy(texture + 0x20u, &g_fake.frame_resource, sizeof(g_fake.frame_resource));
-        if (g_fake.replace_pictures) {
-            const uint8_t* pixels = nullptr;
-            std::memcpy(&pixels, source, sizeof(pixels));
-            std::memcpy(&g_fake.uploaded_size, static_cast<const uint8_t*>(source) + 8u, 8u);
-            std::memcpy(g_fake.uploaded_pixels.data(), pixels,
-                        std::min<uint64_t>(g_fake.uploaded_pixels.size(), g_fake.uploaded_size));
-        }
-        return existing;
-    }
     // The game reads the description's first 14 bytes; keep 16 to see its padding.
     std::memcpy(g_fake.texture_desc.data(), desc, g_fake.texture_desc.size());
     if (g_fake.fault_on_create_call != 0 && g_fake.create_calls == g_fake.fault_on_create_call) {
@@ -1490,11 +1470,10 @@ bool test_handset_frames()
             pixels[0] = 0;
             CHECK(upload() == VISE_ERR_UNAVAILABLE);
             CHECK(g_fake.dictionary_texture == previous && g_fake.lock_depth == 0);
-            CHECK(g_fake.texture_release_calls == released);
+            CHECK(g_fake.texture_release_calls == released + 1);
             g_fake.frame_result = 1;
             pixels[0] = 1;
-            // The in-place upload keeps the same texture object.
-            CHECK(upload() == VISE_OK && g_fake.dictionary_texture == previous);
+            CHECK(upload() == VISE_OK && g_fake.dictionary_texture != previous);
             CHECK(g_fake.frame_notifications == 10);
             runtime.handset_frame.store(nullptr);
             CHECK(upload() == VISE_OK && g_fake.frame_notifications == 10);
@@ -1549,50 +1528,37 @@ bool test_picture_rgba()
     CHECK(g_fake.lock_depth == 0);
     CHECK(rgba("CHART", 1, 2, 8) == VISE_ERR_INVALID_ARG);
 
-    // Both the in-place re-upload and the fresh texture it falls back to are
-    // refused: the previous picture stays usable and nothing is released.
-    g_fake.refuse_in_place = true;
     g_fake.refuse_texture = true;
     auto* const old_texture = g_fake.dictionary_texture;
     CHECK(rgba("chart", 1, 1, 4) == VISE_ERR_INTERNAL && key == 0u);
     CHECK(g_fake.dictionary_texture == old_texture && runtime.pictures[0].height == 2u);
     CHECK(g_fake.texture_release_calls == 0);
-    g_fake.refuse_in_place = false;
     g_fake.refuse_texture = false;
 
-    // A size change cannot be re-uploaded in place: it makes a fresh texture
-    // and retires the old one for the 30-frame grace period.
-    void* const first_texture = runtime.pictures[0].texture;
-    const int in_place_before = g_fake.in_place_calls;
-    CHECK(rgba("chart", 1, 1, 4) == VISE_OK && key == chart);
-    void* const second_texture = runtime.pictures[0].texture;
-    CHECK(second_texture != first_texture && g_fake.dictionary_texture == second_texture);
-    CHECK(g_fake.in_place_calls == in_place_before);
-    CHECK(runtime.retired_pictures.size() == 1u);
-    CHECK(runtime.retired_pictures[0].texture == first_texture);
-    // Same-size replaces re-upload into the same texture object: no new
-    // texture, no retirement, the dictionary slot keeps its pointer.
+    // A replace queues the old texture for 30 frames. It is not released now.
+    void* retired_texture = runtime.pictures[0].texture;
     for (std::size_t frame = 0u; frame < 60u; ++frame) {
         CHECK(rgba("chart", 1, 1, 4) == VISE_OK && key == chart);
         CHECK(g_fake.register_calls == 1 && g_fake.remove_calls == 0);
         CHECK(g_fake.texture_release_calls == 0);
-        CHECK(runtime.retired_pictures.size() == 1u);
-        CHECK(runtime.pictures[0].height == 1u && runtime.pictures[0].texture == second_texture);
-        CHECK(g_fake.dictionary_texture == second_texture);
+        CHECK(runtime.retired_pictures.size() == frame + 1u);
+        const auto& retired = runtime.retired_pictures[frame];
+        CHECK(retired.texture == retired_texture && retired.dictionary == nullptr);
+        CHECK(retired.frames_remaining == GameUiRuntime::picture_retirement_frames);
+        CHECK(runtime.pictures[0].height == 1u && runtime.pictures[0].texture == g_fake.dictionary_texture);
+        retired_texture = runtime.pictures[0].texture;
     }
-    CHECK(g_fake.in_place_calls == in_place_before + 60);
-    // A refused in-place upload falls back to a fresh texture; the old one
-    // was freed by the game and is not retired a second time.
-    g_fake.refuse_in_place = true;
-    CHECK(rgba("chart", 1, 1, 4) == VISE_OK && key == chart);
-    g_fake.refuse_in_place = false;
-    void* const replacement_texture = runtime.pictures[0].texture;
-    CHECK(replacement_texture != second_texture);
-    CHECK(g_fake.dictionary_texture == replacement_texture);
-    CHECK(runtime.retired_pictures.size() == 1u);
-    CHECK(g_fake.texture_release_calls == 0);
-    CHECK(rgba("chart", 1, 1, 4) == VISE_OK && key == chart);
-    CHECK(runtime.pictures[0].texture == replacement_texture);
+    for (uint32_t i = 1u; i < GameUiRuntime::picture_retirement_frames; ++i) {
+        sprite_budget_roll(i);
+        game_ui_game_thread_tick(runtime);
+        game_ui_game_thread_tick(runtime); // a second visit in the frame does not age twice
+        CHECK(g_fake.texture_release_calls == 0);
+        CHECK(runtime.retired_pictures.size() == 60u);
+    }
+    sprite_budget_roll(GameUiRuntime::picture_retirement_frames);
+    game_ui_game_thread_tick(runtime);
+    CHECK(g_fake.texture_release_calls == 60 && runtime.retired_pictures.empty());
+    sprite_budget_reset_for_tests();
     g_fake.slot_holders_return = 2;
     CHECK(api->picture_release(api->ctx, chart) == VISE_ERR_UNAVAILABLE);
     g_fake.slot_holders_return = 1;
@@ -13608,7 +13574,6 @@ bool test_nested_map_strip()
     } first, reloaded;
 
     uint64_t blips[6][0x150 / 8]{};
-    constexpr std::size_t kBlipCount = std::size(blips); // MSVC C2326 if used inside the lambda below
     uint32_t flags[std::size(blips)]{};
     for (uint32_t i = 0u; i < std::size(blips); ++i) {
         flags[i] = 7u << 24;
@@ -13668,7 +13633,7 @@ bool test_nested_map_strip()
     const auto open = [&](Program& program, bool stock_group, bool test_retry = false) {
         uint64_t source[8]{program.type(0)}, strip[4]{program.type(2)};
         uint64_t items[0x150 / 8]{program.type(3)}, bound[3]{program.type(5)};
-        uint64_t descriptors[kBlipCount * kMapItemRowBytes / 8]{};
+        uint64_t descriptors[std::size(blips) * kMapItemRowBytes / 8]{};
         uint64_t group[9]{program.type(4), 1u};
         uint64_t storage[6]{program.type(6), 1u, kMapVmArrayRefTag, 0u, program.type(6),
                             reinterpret_cast<uint64_t>(group)};
