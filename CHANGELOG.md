@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Supercar Speedometer example (`scripts/examples/supercar_speedo.luau`):** an arc speedometer with slanted digits and a D / R / N plate, in km/h or mph.
+
 ## [1.2.5] - 2026-12-31
 
 [Full release notes](docs/releases/v1.2.5.md)
