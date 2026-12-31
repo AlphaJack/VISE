@@ -5,7 +5,7 @@ use crate::models::{
 use crate::settings::{self, ManagerSettings};
 use crate::shortcuts::{self, ShortcutPlace};
 use crate::{library, saves, models::{ViseError, ViseResult}};
-use crate::{bundle, hub, ini_edit, log_tail, mods, presets, protocol, runners, self_update, updater};
+use crate::{bundle, hub, i18n, ini_edit, log_tail, mods, presets, protocol, runners, self_update, updater};
 use base64::Engine;
 use chrono::Local;
 use once_cell::sync::Lazy;
@@ -310,6 +310,10 @@ struct BridgeState {
     manager_dismissed: bool,
     busy_count: usize,
     busy_label: String,
+    busy_key: String,
+    busy_vars: Value,
+    i18n_catalog: i18n::LocaleCatalog,
+    system_locales: Vec<String>,
     activity: Vec<Value>,
     startup_slug: Option<String>,
     ui_ready: bool,
@@ -335,6 +339,8 @@ impl ManagerBridge {
         let work_dir = settings::updates_work_dir(env.as_ref());
         let hub_override = env_value(env.as_ref(), "VISE_HUB_URL");
         let loaded = settings::load_settings(resolved_settings_path.as_deref(), env.as_ref());
+        let system_locales = i18n::detect_system_locales(env.as_ref());
+        let i18n_catalog = i18n::load_locale_catalog(env.as_ref(), None);
 
         let bridge = Self {
             library_lock: Arc::new(Mutex::new(())),
@@ -351,6 +357,10 @@ impl ManagerBridge {
                 manager_dismissed: false,
                 busy_count: 0,
                 busy_label: String::new(),
+                busy_key: String::new(),
+                busy_vars: Value::Null,
+                i18n_catalog,
+                system_locales,
                 activity: Vec::new(),
                 startup_slug,
                 ui_ready: false,
@@ -499,18 +509,24 @@ impl ManagerBridge {
         st.installs.first().cloned()
     }
 
-    fn run_bg<F>(&self, label: impl Into<String>, f: F)
+    fn run_bg<F>(&self, label: impl Into<String>, key: &str, vars: Value, f: F)
     where
         F: FnOnce(ManagerBridge) + Send + 'static,
     {
         let label_s = label.into();
+        let key_s = key.to_string();
         {
             if let Ok(mut st) = self.inner.lock() {
                 st.busy_count += 1;
                 st.busy_label = label_s.clone();
+                st.busy_key = key_s.clone();
+                st.busy_vars = vars.clone();
             }
         }
-        self.emit("busy", json!({ "busy": true, "label": label_s }));
+        self.emit(
+            "busy",
+            json!({ "busy": true, "label": label_s, "key": key_s, "vars": vars }),
+        );
         let me = self.clone();
         std::thread::spawn(move || {
             f(me.clone());
@@ -519,13 +535,28 @@ impl ManagerBridge {
                     st.busy_count = st.busy_count.saturating_sub(1);
                     if st.busy_count == 0 {
                         st.busy_label.clear();
+                        st.busy_key.clear();
+                        st.busy_vars = Value::Null;
                     }
-                    (st.busy_count > 0, st.busy_label.clone())
+                    (
+                        st.busy_count > 0,
+                        st.busy_label.clone(),
+                        st.busy_key.clone(),
+                        st.busy_vars.clone(),
+                    )
                 } else {
-                    (false, String::new())
+                    (false, String::new(), String::new(), Value::Null)
                 }
             };
-            me.emit("busy", json!({ "busy": still_busy.0, "label": still_busy.1 }));
+            me.emit(
+                "busy",
+                json!({
+                    "busy": still_busy.0,
+                    "label": still_busy.1,
+                    "key": still_busy.2,
+                    "vars": still_busy.3,
+                }),
+            );
             let state = me.get_state();
             me.emit("state", state);
         });
@@ -677,7 +708,7 @@ impl ManagerBridge {
     }
 
     pub fn get_state(&self) -> Value {
-        let (installs, active_id, release, mrel, dismissed, busy, busy_label, activity, settings_val, env) = {
+        let (installs, active_id, release, mrel, dismissed, busy, busy_label, busy_key, busy_vars, i18n_summary, activity, settings_val, env) = {
             let st = self.inner.lock().unwrap();
             let mut s_val = serde_json::to_value(&st.settings).unwrap_or_else(|_| json!({}));
             let hurl = hub::normalize_hub_url(
@@ -687,6 +718,9 @@ impl ManagerBridge {
             if let Some(obj) = s_val.as_object_mut() {
                 obj.insert("hub_url".into(), Value::String(hurl));
             }
+            let i18n_summary = st
+                .i18n_catalog
+                .serialize_summary(&st.settings.language, &st.system_locales);
             (
                 st.installs.clone(),
                 st.active_id.clone(),
@@ -695,6 +729,9 @@ impl ManagerBridge {
                 st.manager_dismissed,
                 st.busy_count > 0,
                 st.busy_label.clone(),
+                st.busy_key.clone(),
+                st.busy_vars.clone(),
+                i18n_summary,
                 st.activity.clone(),
                 s_val,
                 st.env.clone(),
@@ -747,6 +784,9 @@ impl ManagerBridge {
             "manager_release": Self::serialize_manager_release(mrel.as_ref(), dismissed),
             "busy": busy,
             "busy_label": busy_label,
+            "busy_key": busy_key,
+            "busy_vars": busy_vars,
+            "i18n": i18n_summary,
             "activity": activity,
         })
     }
@@ -825,9 +865,24 @@ impl ManagerBridge {
         }
     }
 
+    fn t_text(&self, key: &str) -> String {
+        let Ok(st) = self.inner.lock() else {
+            return key.to_string();
+        };
+        let active = i18n::resolve_active_locale(
+            &st.settings.language,
+            &st.i18n_catalog,
+            &st.system_locales,
+        );
+        st.i18n_catalog.text(&active, key)
+    }
+
     fn show_antivirus_help(&self, err: &ViseError, targets: Vec<(&str, PathBuf)>, retry: Value) {
-        let mut items = vec![json!({ "kind": "Folder", "path": self.work_dir() })];
-        items.extend(targets.iter().map(|(kind, path)| json!({ "kind": kind, "path": path })));
+        let mut items = vec![json!({ "kind": "folder", "path": self.work_dir() })];
+        items.extend(targets.iter().map(|(kind, path)| {
+            let norm = kind.to_ascii_lowercase();
+            json!({ "kind": norm, "path": path })
+        }));
         self.emit(
             "antivirus_blocked",
             json!({ "message": err.message, "items": items, "retry": retry }),
@@ -948,7 +1003,7 @@ impl ManagerBridge {
 
     pub fn add_custom_runner_dialog(&self) -> Value {
         let Some(folder) = rfd::FileDialog::new()
-            .set_title("Select GTA VI Runner Folder")
+            .set_title(&self.t_text("dlg.select_runner"))
             .pick_folder()
         else {
             return json!({ "ok": false, "cancelled": true });
@@ -1013,7 +1068,7 @@ impl ManagerBridge {
 
     pub fn set_game_dir(&self, path: Option<&str>) -> Value {
         let folder = path.map(PathBuf::from).or_else(|| rfd::FileDialog::new()
-            .set_title("Select GTA VI 1.0.2.1 Game Folder").pick_folder());
+            .set_title(&self.t_text("dlg.select_game")).pick_folder());
         let Some(folder) = folder else { return json!({"ok":false,"cancelled":true}) };
         let Some(valid) = runners::valid_game_dir(&folder) else {
             return json!({"ok":false,"error":"Choose the GTA VI folder containing game_scarlett_master.exe."});
@@ -1062,7 +1117,7 @@ impl ManagerBridge {
     // -----------------------------------------------------------------------
 
     pub fn check_updates(&self) -> Value {
-        self.run_bg("Checking for updates", |me| {
+        self.run_bg("Checking for updates", "busy.checking_updates", json!({}), |me| {
             let hub_url = me.hub_url();
             me.log("Checking GitHub for latest VISE release...", "info");
             match updater::fetch_latest_release(Some(&hub_url)) {
@@ -1078,7 +1133,12 @@ impl ManagerBridge {
                     me.log(format!("Release check failed: {}", msg), "error");
                     me.emit(
                         "toast",
-                        json!({ "tone": "error", "message": format!("Update check failed: {}", msg) }),
+                        json!({
+                            "tone": "error",
+                            "message": format!("Update check failed: {}", msg),
+                            "key": "toast.update_check_failed",
+                            "vars": { "error": msg }
+                        }),
                     );
                 }
             }
@@ -1118,7 +1178,7 @@ impl ManagerBridge {
             return json!({ "ok": false, "error": msg });
         }
         let (title, _) = clean_runner_title(&install.label);
-        self.run_bg(format!("Updating {}", title), move |me| {
+        self.run_bg(format!("Updating {}", title), "busy.updating_runner", json!({ "name": title }), move |me| {
             let hub_url = me.hub_url();
             let mut release = me.inner.lock().ok().and_then(|s| s.release.clone());
             if release.is_none() {
@@ -1144,7 +1204,15 @@ impl ManagerBridge {
             if !plan.needs_update && !force {
                 let msg = format!("{} is already on VISE {}.", title, rel.version);
                 me.log(&msg, "info");
-                me.emit("toast", json!({ "tone": "info", "message": msg }));
+                me.emit(
+                    "toast",
+                    json!({
+                        "tone": "info",
+                        "message": msg,
+                        "key": "toast.already_on_version",
+                        "vars": { "name": title, "version": rel.version }
+                    }),
+                );
                 return;
             }
             let work_dir = me.work_dir();
@@ -1190,7 +1258,39 @@ impl ManagerBridge {
                         format!("{} VISE {} in {}{}.", action, to_ver, title, suffix)
                     };
                     me.log(&msg, "success");
-                    me.emit("toast", json!({ "tone": "success", "message": msg }));
+                    let action_key = if force {
+                        "toast.action_reinstalled"
+                    } else if plan.current_version.is_none() {
+                        "toast.action_installed"
+                    } else {
+                        "toast.action_updated"
+                    };
+                    if let Some(host) = hook_host {
+                        let key = if host == "Coroq" {
+                            "toast.runner_hook_coroq"
+                        } else {
+                            "toast.runner_hook_kelvaroq"
+                        };
+                        me.emit(
+                            "toast",
+                            json!({
+                                "tone": "success",
+                                "message": msg,
+                                "key": key,
+                                "vars": { "action": me.t_text(action_key), "version": to_ver, "host": host }
+                            }),
+                        );
+                    } else {
+                        me.emit(
+                            "toast",
+                            json!({
+                                "tone": "success",
+                                "message": msg,
+                                "key": "toast.runner_action_done",
+                                "vars": { "action": me.t_text(action_key), "version": to_ver, "name": title }
+                            }),
+                        );
+                    }
                     if hook_host == Some("Coroq") && plan.current_version.is_none() {
                         let has_ui = me
                             .inner
@@ -1236,7 +1336,7 @@ impl ManagerBridge {
         if installs.is_empty() {
             return json!({ "ok": false, "error": "No runner installations detected." });
         }
-        self.run_bg("Updating all installations", move |me| {
+        self.run_bg("Updating all installations", "busy.updating_all", json!({}), move |me| {
             let hub_url = me.hub_url();
             let mut release = me.inner.lock().ok().and_then(|s| s.release.clone());
             if release.is_none() {
@@ -1298,15 +1398,39 @@ impl ManagerBridge {
             if updated > 0 && failed == 0 {
                 let msg = format!("Updated {} installation(s) to VISE {}.", updated, rel.version);
                 me.log(&msg, "success");
-                me.emit("toast", json!({ "tone": "success", "message": msg }));
+                me.emit(
+                    "toast",
+                    json!({
+                        "tone": "success",
+                        "message": msg,
+                        "key": "toast.update_all_done",
+                        "vars": { "count": updated, "version": rel.version }
+                    }),
+                );
             } else if failed > 0 {
                 let msg = format!("Updated {}, {} failed. Check Activity for details.", updated, failed);
                 me.log(&msg, "warn");
-                me.emit("toast", json!({ "tone": "warn", "message": msg }));
+                me.emit(
+                    "toast",
+                    json!({
+                        "tone": "warn",
+                        "message": msg,
+                        "key": "toast.update_all_partial",
+                        "vars": { "updated": updated, "failed": failed }
+                    }),
+                );
             } else {
                 let msg = format!("All installations are already on VISE {}.", rel.version);
                 me.log(&msg, "info");
-                me.emit("toast", json!({ "tone": "info", "message": msg }));
+                me.emit(
+                    "toast",
+                    json!({
+                        "tone": "info",
+                        "message": msg,
+                        "key": "toast.update_all_current",
+                        "vars": { "version": rel.version }
+                    }),
+                );
             }
             if let Some(e) = blocked {
                 me.show_antivirus_help(&e, blocked_dirs, json!(["update_all_runners"]));
@@ -1334,13 +1458,21 @@ impl ManagerBridge {
             return json!({ "ok": false, "error": msg });
         }
         let (title, _) = clean_runner_title(&install.label);
-        self.run_bg("Uninstalling VISE", move |me| {
+        self.run_bg("Uninstalling VISE", "busy.uninstalling", json!({}), move |me| {
             let work_dir = me.work_dir();
             match updater::uninstall_vise(&install.runner_dir, &work_dir) {
                 Ok(_) => {
                     let msg = format!("Uninstalled VISE from {} (mods & config preserved).", title);
                     me.log(&msg, "success");
-                    me.emit("toast", json!({ "tone": "success", "message": msg }));
+                    me.emit(
+                        "toast",
+                        json!({
+                            "tone": "success",
+                            "message": msg,
+                            "key": "toast.uninstalled",
+                            "vars": { "name": title }
+                        }),
+                    );
                 }
                 Err(e) => {
                     let err = e.to_string();
@@ -1366,7 +1498,7 @@ impl ManagerBridge {
             return json!({ "ok": false, "error": "No Manager update available." });
         };
         let ver = mrel.version.clone();
-        self.run_bg(format!("Updating VISE Manager to v{}", ver), move |me| {
+        self.run_bg(format!("Updating VISE Manager to v{}", ver), "busy.updating_manager", json!({ "version": ver }), move |me| {
             let work_dir = me.work_dir();
             match self_update::stage_manager_update(&mrel, &work_dir) {
                 Ok(staged) => {
@@ -1760,15 +1892,15 @@ impl ManagerBridge {
 
     pub fn browse_and_install_mod(&self, runner_id: Option<&str>) -> Value {
         let Some(files) = rfd::FileDialog::new()
-            .set_title("Install VISE Mods")
+            .set_title(&self.t_text("dlg.install_mods"))
             .add_filter(
-                "VISE Mods",
+                &self.t_text("dlg.filter_vise_mods"),
                 &[
                     "asi", "luau", "dgtex", "json", "zip", "vmod", "zft", "zdr", "ztd", "zcd",
                     "zdd", "zbn", "zmap", "ztyp", "zmt",
                 ],
             )
-            .add_filter("All Files", &["*"])
+            .add_filter(&self.t_text("dlg.filter_all"), &["*"])
             .pick_files()
         else {
             return json!({ "ok": false, "cancelled": true });
@@ -2028,7 +2160,7 @@ impl ManagerBridge {
             }
         }
         let slug_ret = slug.clone();
-        self.run_bg(format!("Installing {}", slug), move |me| {
+        self.run_bg(format!("Installing {}", slug), "busy.installing_mod", json!({ "name": slug }), move |me| {
             let base = me.hub_url();
             let res = Self::install_hub_item(&install, &base, &slug, &download_url, &expected_sha256, &file_name);
 
@@ -2044,7 +2176,15 @@ impl ManagerBridge {
                     };
                     let msg = format!("Installed {} ({})", record.title, detail);
                     me.log(&msg, "success");
-                    me.emit("toast", json!({ "tone": "success", "message": msg }));
+                    me.emit(
+                        "toast",
+                        json!({
+                            "tone": "success",
+                            "message": msg,
+                            "key": "toast.hub_installed",
+                            "vars": { "name": record.title, "count": fc, "skipped": sc }
+                        }),
+                    );
                     let rec_val = serde_json::to_value(&record).unwrap_or_else(|_| json!({ "slug": slug }));
                     me.emit("hub_installed", rec_val);
                 }
@@ -2247,14 +2387,69 @@ impl ManagerBridge {
         json!({ "ok": true, "config": self.get_config(Some(&install.id)) })
     }
 
+    pub fn get_i18n(&self) -> Value {
+        let st = self.inner.lock().unwrap();
+        let mut payload = st
+            .i18n_catalog
+            .serialize_bundle(&st.settings.language, &st.system_locales);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("ok".into(), Value::Bool(true));
+        }
+        payload
+    }
+
+    pub fn reload_locales(&self) -> Value {
+        let (env, system_locales) = {
+            let st = self.inner.lock().unwrap();
+            (st.env.clone(), i18n::detect_system_locales(st.env.as_ref()))
+        };
+        let catalog = i18n::load_locale_catalog(env.as_ref(), None);
+        let mut i18n_payload = {
+            let mut st = self.inner.lock().unwrap();
+            st.i18n_catalog = catalog;
+            st.system_locales = system_locales;
+            st.i18n_catalog
+                .serialize_bundle(&st.settings.language, &st.system_locales)
+        };
+        if let Some(obj) = i18n_payload.as_object_mut() {
+            obj.insert("ok".into(), Value::Bool(true));
+        }
+        self.emit("i18n", i18n_payload.clone());
+        let state = self.get_state();
+        self.emit("state", state.clone());
+        if let Some(obj) = i18n_payload.as_object_mut() {
+            obj.insert("state".into(), state);
+        }
+        i18n_payload
+    }
+
+    pub fn open_locales_folder(&self) -> Value {
+        let dir = {
+            let st = self.inner.lock().unwrap();
+            i18n::manager_locales_dir(st.env.as_ref())
+        };
+        if let Err(e) = fs::create_dir_all(&dir) {
+            return json!({ "ok": false, "error": e.to_string() });
+        }
+        self.open_path(Some(&dir.to_string_lossy()))
+    }
+
     pub fn update_preferences(&self, prefs: &Value) -> Value {
         let Some(map) = prefs.as_object() else {
             return json!({ "ok": false, "error": "Invalid preferences." });
         };
+        let mut language_changed = false;
         {
             let mut st = self.inner.lock().unwrap();
             if let Some(theme) = map.get("theme").and_then(Value::as_str) {
                 st.settings.theme = settings::normalize_theme(theme);
+            }
+            if let Some(lang) = map.get("language").and_then(Value::as_str) {
+                let next = settings::normalize_language(lang);
+                if next != st.settings.language {
+                    st.settings.language = next;
+                    language_changed = true;
+                }
             }
             if let Some(auto) = map.get("auto_check_updates").and_then(Value::as_bool) {
                 st.settings.auto_check_updates = auto;
@@ -2267,9 +2462,20 @@ impl ManagerBridge {
             }
         }
         self.save_settings();
+        let i18n_bundle = if language_changed {
+            let bundle = self.get_i18n();
+            self.emit("i18n", bundle.clone());
+            Some(bundle)
+        } else {
+            None
+        };
         let state = self.get_state();
         self.emit("state", state.clone());
-        json!({ "ok": true, "state": state })
+        let mut resp = json!({ "ok": true, "state": state });
+        if let Some(bundle) = i18n_bundle {
+            resp["i18n"] = bundle;
+        }
+        resp
     }
 
     pub fn open_settings_folder(&self) -> Value {
@@ -2334,9 +2540,9 @@ impl ManagerBridge {
             None => {
                 let default_name = bundle::default_report_name(&install.runner_dir);
                 let mut dlg = rfd::FileDialog::new()
-                    .set_title("Export Sanitized Support Bundle")
+                    .set_title(&self.t_text("dlg.export_bundle"))
                     .set_file_name(&default_name)
-                    .add_filter("ZIP Archives", &["zip"]);
+                    .add_filter(&self.t_text("dlg.filter_zip"), &["zip"]);
                 if let Ok(st) = self.inner.lock() {
                     if !st.settings.export_dir.is_empty() {
                         let d = PathBuf::from(&st.settings.export_dir);
@@ -2490,14 +2696,14 @@ impl ManagerBridge {
         }
     }
 
-    fn library_dialog(kind: &str, save: bool) -> Value {
+    fn library_dialog(&self, kind: &str, save: bool) -> Value {
         let dialog = rfd::FileDialog::new();
         let dialog = match kind {
-            "saves" => dialog.add_filter("Save archive", &["zip"]).set_file_name("saves.zip"),
-            "collection" => dialog.add_filter("Hub collection", &["json"]),
-            "linked" => dialog.add_filter("Profile with saves", &["zip"]).set_file_name("profile.zip"),
-            "profile" if save => dialog.add_filter("Mod profile", &["json"]).set_file_name("profile.json"),
-            "profile" => dialog.add_filter("Mod profile", &["json","zip"]),
+            "saves" => dialog.add_filter(&self.t_text("dlg.filter_saves"), &["zip"]).set_file_name("saves.zip"),
+            "collection" => dialog.add_filter(&self.t_text("dlg.filter_collection"), &["json"]),
+            "linked" => dialog.add_filter(&self.t_text("dlg.filter_linked"), &["zip"]).set_file_name("profile.zip"),
+            "profile" if save => dialog.add_filter(&self.t_text("dlg.filter_profile"), &["json"]).set_file_name("profile.json"),
+            "profile" => dialog.add_filter(&self.t_text("dlg.filter_profile"), &["json", "zip"]),
             _ => return json!({"ok":false,"error":"Unknown file type."}),
         };
         match if save { dialog.save_file() } else { dialog.pick_file() } {
@@ -2538,7 +2744,7 @@ impl ManagerBridge {
             "reveal_file" => self.reveal_file(str_arg(0).unwrap_or("")),
             "set_game_dir" => self.set_game_dir(str_arg(0)),
             "launch_runner" => self.launch_runner(str_arg(0)),
-            "library_dialog" => Self::library_dialog(str_arg(0).unwrap_or(""), bool_arg(1, false)),
+            "library_dialog" => self.library_dialog(str_arg(0).unwrap_or(""), bool_arg(1, false)),
             "get_profiles" | "get_saves" | "get_all_saves" | "backup_saves_named" | "rename_snapshot"
             | "copy_saves_between" | "delete_live_save_slot" | "delete_live_saves" | "import_saves_zip_to_vault"
                 => self.library_call(method, args, 0),
@@ -2630,6 +2836,9 @@ impl ManagerBridge {
                 str_arg(1),
             ),
             "save_config_raw" => self.save_config_raw(str_arg(0).unwrap_or(""), str_arg(1)),
+            "get_i18n" => self.get_i18n(),
+            "reload_locales" => self.reload_locales(),
+            "open_locales_folder" => self.open_locales_folder(),
             "update_preferences" => self.update_preferences(args.first().unwrap_or(&Value::Null)),
             "open_settings_folder" => self.open_settings_folder(),
             "get_logs" => self.get_logs(str_arg(0), u32_arg(1, 2000) as usize),
@@ -3360,5 +3569,45 @@ mod library_tests {
         assert!(settings::load_settings(None, env.as_ref())
             .launch_mode
             .is_empty());
+    }
+
+    #[test]
+    fn i18n_follows_system_persists_choice_and_reloads_external_packs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = EnvMap::new();
+        env.insert(
+            "LOCALAPPDATA".into(),
+            tmp.path().join("local").to_string_lossy().into_owned(),
+        );
+        env.insert("LC_ALL".into(), "zh_CN.UTF-8".into());
+        let b = ManagerBridge::new(Some(env.clone()), None, None);
+        let initial = ok(&b, "get_i18n", json!([]));
+        assert_eq!(initial["setting"], "auto");
+        assert_eq!(initial["active"], "zh-CN");
+        assert_eq!(initial["messages"]["nav.play"], "开始游戏");
+
+        let switched = ok(&b, "update_preferences", json!([{ "language": "en" }]));
+        assert_eq!(switched["state"]["i18n"]["active"], "en");
+        assert_eq!(switched["i18n"]["messages"]["nav.play"], "Play");
+        assert_eq!(settings::load_settings(None, Some(&env)).language, "en");
+
+        // Drop a new locale file at runtime without rebuilding.
+        let ext = i18n::manager_locales_dir(Some(&env));
+        fs::create_dir_all(&ext).unwrap();
+        put(
+            &ext.join("fr.json"),
+            r#"{"_meta":{"name":"Français","englishName":"French"},"messages":{"nav.play":"Jouer"}}"#,
+        );
+        let reloaded = ok(&b, "reload_locales", json!([]));
+        assert!(reloaded["locales"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["code"] == "fr" && l["source"] == "external"));
+        let fr = ok(&b, "update_preferences", json!([{ "language": "fr" }]));
+        assert_eq!(fr["i18n"]["active"], "fr");
+        assert_eq!(fr["i18n"]["messages"]["nav.play"], "Jouer");
+        // Missing key falls back to English bundle.
+        assert!(fr["i18n"]["fallback_messages"]["nav.mods"].is_string());
     }
 }

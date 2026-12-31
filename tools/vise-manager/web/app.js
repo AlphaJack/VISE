@@ -3,30 +3,106 @@
   "use strict";
 
   const PAGES = ["play", "mods", "profiles", "config", "logs"];
+  const i18n = window.VISE_I18N;
+  const t = (key, vars) => (i18n ? i18n.t(key, vars) : key);
 
-  const ONBOARDING_STEPS = [
-    {
-      kicker: "STEP 1 OF 3",
-      title: "Connect your GTA VI runner",
-      desc: "Select your VIctory/Bogdy, VODKA, Darner, ReVictory, or custom GTA VI runner folder. Existing mods, scripts, and vise.ini stay intact.",
-      cta: "Select Runner Folder",
-      action: "add",
-    },
-    {
-      kicker: "STEP 2 OF 3",
-      title: "One-click verified VISE updates",
-      desc: "VISE Manager checks GitHub releases, verifies SHA-256 checksums, backs up existing files, and updates core DLLs safely without touching your mods.",
-      cta: "Check Latest Release",
-      action: "check",
-    },
-    {
-      kicker: "STEP 3 OF 3",
-      title: "Drop mods anywhere & play",
-      desc: "Drag any .asi plugin, .luau script, .dgtex texture, XML preset, or .zip archive right onto this window to install it into your active runner.",
-      cta: "Select Runner Folder",
-      action: "add",
-    },
-  ];
+  function getOnboardingSteps() {
+    return [
+      {
+        kicker: t("ob.step1.kicker"),
+        title: t("ob.step1.title"),
+        desc: t("ob.step1.desc"),
+        cta: t("ob.step1.cta"),
+        action: "add",
+      },
+      {
+        kicker: t("ob.step2.kicker"),
+        title: t("ob.step2.title"),
+        desc: t("ob.step2.desc"),
+        cta: t("ob.step2.cta"),
+        action: "check",
+      },
+      {
+        kicker: t("ob.step3.kicker"),
+        title: t("ob.step3.title"),
+        desc: t("ob.step3.desc"),
+        cta: t("ob.step3.cta"),
+        action: "add",
+      },
+    ];
+  }
+
+  function applyLocaleUI() {
+    if (i18n) i18n.applyStaticDom(document);
+    renderGlobal();
+    if (state.page === "mods") {
+      if (isHub()) {
+        renderHubCatalog();
+      } else {
+        renderMods();
+        if (state.modsFilter === "patches") renderPresets();
+      }
+    } else if (state.page === "profiles") {
+      renderLibrary();
+    } else if (state.page === "config") {
+      renderConfig();
+    } else if (state.page === "logs") {
+      renderLogs();
+    }
+    requestAnimationFrame(updateNavUnderline);
+  }
+
+  function formatBusyLabel(label, key, vars) {
+    if (key && i18n && i18n.has(key)) return t(key, vars || {});
+    return label || t("busy.working");
+  }
+
+  function detectAutoLocaleLabel() {
+    if (!i18n) return t("pref.language_auto", { name: "English" });
+    const matched = i18n.getAutoMatched() || i18n.getLocale();
+    return t("pref.language_auto", { name: i18n.localeDisplayName(matched) });
+  }
+
+  function formatRich(key, vars = {}, codeVars = {}) {
+    const template = i18n ? i18n.getTemplate(key, vars.count) : key;
+    return template.replace(/(\{[A-Za-z0-9_]+\})|([^{}]+|\{|\})/g, (_, token, lit) => {
+      if (token) {
+        const name = token.slice(1, -1);
+        if (Object.prototype.hasOwnProperty.call(codeVars, name)) {
+          return `<code>${esc(codeVars[name])}</code>`;
+        }
+        if (Object.prototype.hasOwnProperty.call(vars, name)) {
+          return esc(vars[name]);
+        }
+        return esc(token);
+      }
+      return esc(lit);
+    });
+  }
+
+  function installSummaryText(total, skipped) {
+    const fileLabel = t("common.file_count", { count: total });
+    return skipped > 0
+      ? t("common.files_with_skipped", {
+          files: fileLabel,
+          skipped: t("common.skipped_count", { count: skipped }),
+        })
+      : fileLabel;
+  }
+
+  function resolveToastPayload(payload) {
+    const vars = payload && payload.vars && typeof payload.vars === "object" ? payload.vars : {};
+    if (payload && payload.key === "toast.hub_installed" && i18n && i18n.has("toast.hub_installed")) {
+      return t("toast.hub_installed", {
+        name: vars.name || "",
+        detail: installSummaryText(Number(vars.count || 0), Number(vars.skipped || 0)),
+      });
+    }
+    if (payload && payload.key && i18n && i18n.has(payload.key)) {
+      return t(payload.key, vars);
+    }
+    return payload ? payload.message : "";
+  }
 
   const state = {
     data: null,
@@ -128,7 +204,7 @@
     }
     const bridge = api();
     if (!bridge || typeof bridge[method] !== "function") {
-      return { ok: false, error: "Desktop bridge unavailable" };
+      return { ok: false, error: t("common.bridge_unavailable") };
     }
     try {
       return await bridge[method](...args);
@@ -257,7 +333,7 @@
     if (title.toLowerCase() === (install.launcher || "").toLowerCase()) {
       return { line1: title, line2: `GTA VI ${install.target_build || "1.0.2.1"}` };
     }
-    return { line1: title, line2: `${install.launcher} Runner` };
+    return { line1: title, line2: t("play.runner_subtitle", { launcher: install.launcher }) };
   }
 
   function dotTone(status) {
@@ -293,8 +369,10 @@
     const mrel = data.manager_release;
     $("#self-update-banner").hidden = !mrel;
     if (mrel) {
-      $("#self-update-text").textContent = `VISE Manager ${mrel.version} is available`;
-      $("#btn-apply-self-update").textContent = mrel.is_frozen ? "Update & Restart" : "View Release";
+      $("#self-update-text").textContent = t("self_update.available", { version: mrel.version });
+      $("#btn-apply-self-update").textContent = mrel.is_frozen
+        ? t("self_update.update_restart")
+        : t("self_update.view_release");
     }
 
     // Topbar badges
@@ -315,13 +393,14 @@
     // Activity & HUD status
     $("#activity-pulse").hidden = !data.busy;
     $("#status-spinner").hidden = !data.busy;
-    $("#drawer-status").textContent = data.busy ? data.busy_label || "Working..." : "Idle";
+    const busyText = formatBusyLabel(data.busy_label, data.busy_key, data.busy_vars);
+    $("#drawer-status").textContent = data.busy ? busyText : t("busy.idle");
     if (data.busy) {
-      $("#status-text").textContent = data.busy_label || "Working...";
+      $("#status-text").textContent = busyText;
     } else if (data.release) {
-      $("#status-text").textContent = `Latest VISE ${data.release.version}`;
+      $("#status-text").textContent = t("hud.latest_vise", { version: data.release.version });
     } else {
-      $("#status-text").textContent = `${data.installs.length} installation${data.installs.length === 1 ? "" : "s"}`;
+      $("#status-text").textContent = t("hud.installations_count", { count: data.installs.length });
     }
 
     // HUD context prompts & auto-switched keyboard / Xbox / PlayStation glyphs
@@ -364,36 +443,36 @@
 
     if (modalOpen) {
       primaryHint.hidden = false;
-      $("#hud-primary-label").textContent = "Select";
+      $("#hud-primary-label").textContent = t("hud.select");
       secondaryHint.hidden = true;
       return;
     }
 
     if (state.page === "play" && active) {
       primaryHint.hidden = false;
-      $("#hud-primary-label").textContent = mode === "keyboard" ? "Play" : "Select";
+      $("#hud-primary-label").textContent = mode === "keyboard" ? t("hud.play") : t("hud.select");
       const needsUpdate = !active.installed || active.needs_update;
       secondaryHint.hidden = mode === "keyboard";
-      $("#hud-secondary-label").textContent = needsUpdate ? "Update" : "Release Notes";
+      $("#hud-secondary-label").textContent = needsUpdate ? t("hud.update") : t("hud.release_notes");
     } else if (state.page === "mods" && state.modsView === "installed") {
       primaryHint.hidden = mode === "keyboard";
-      $("#hud-primary-label").textContent = "Toggle";
+      $("#hud-primary-label").textContent = t("hud.toggle");
       secondaryHint.hidden = mode === "keyboard";
-      $("#hud-secondary-label").textContent = "Filter";
+      $("#hud-secondary-label").textContent = t("hud.filter");
     } else if (isHub() || state.page === "profiles") {
       primaryHint.hidden = mode === "keyboard";
-      $("#hud-primary-label").textContent = isHub() ? "Details" : "Select";
+      $("#hud-primary-label").textContent = isHub() ? t("hud.details") : t("hud.select");
       secondaryHint.hidden = true;
     } else if (state.page === "config") {
       primaryHint.hidden = !state.configDirty && mode === "keyboard";
-      $("#hud-primary-label").textContent = state.configDirty ? "Save" : "Toggle";
+      $("#hud-primary-label").textContent = state.configDirty ? t("hud.save") : t("hud.toggle");
       secondaryHint.hidden = mode === "keyboard";
-      $("#hud-secondary-label").textContent = state.configSubtab === "guided" ? "Raw INI" : "Guided";
+      $("#hud-secondary-label").textContent = state.configSubtab === "guided" ? t("hud.raw_ini") : t("hud.guided");
     } else if (state.page === "logs") {
       primaryHint.hidden = mode === "keyboard";
-      $("#hud-primary-label").textContent = "Export";
+      $("#hud-primary-label").textContent = t("hud.export");
       secondaryHint.hidden = mode === "keyboard";
-      $("#hud-secondary-label").textContent = "Level";
+      $("#hud-secondary-label").textContent = t("hud.level");
     } else {
       primaryHint.hidden = true;
       secondaryHint.hidden = true;
@@ -841,7 +920,8 @@
   // ---------------------------------------------------------------------------
 
   function renderOnboarding() {
-    const step = ONBOARDING_STEPS[state.onboardingStep] || ONBOARDING_STEPS[0];
+    const steps = getOnboardingSteps();
+    const step = steps[state.onboardingStep] || steps[0];
     $("#ob-kicker").textContent = step.kicker;
     $("#ob-title").textContent = step.title;
     $("#ob-desc").textContent = step.desc;
@@ -849,8 +929,11 @@
     btn.textContent = step.cta;
     btn.onclick = () => (step.action === "check" ? callApi("check_updates") : addCustomRunner());
     $("#ob-prev").disabled = state.onboardingStep === 0;
-    $("#ob-next").textContent = state.onboardingStep === ONBOARDING_STEPS.length - 1 ? "Select Folder" : "Next";
-    $$("#ob-dots .ob-dot").forEach((d, idx) => d.classList.toggle("active", idx === state.onboardingStep));
+    $("#ob-next").textContent = state.onboardingStep === steps.length - 1 ? t("ob.select_folder") : t("common.next");
+    $$("#ob-dots .ob-dot").forEach((d, idx) => {
+      d.classList.toggle("active", idx === state.onboardingStep);
+      d.setAttribute("aria-label", t("ob.step_aria", { step: idx + 1 }));
+    });
   }
 
   function renderPlay() {
@@ -869,25 +952,25 @@
 
     const { line1, line2 } = splitHeroTitle(active);
     const launcherClean = String(active.launcher || "").replace(/\s+native$/i, "");
-    const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, `${launcherClean} Launcher`];
-    if (active.is_native_mode) kickerParts.push("Native Build");
-    if (active.is_default) kickerParts.push("Default");
-    if (active.is_custom && launcherClean !== "Custom") kickerParts.push("Added manually");
+    const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, t("play.launcher_tag", { launcher: launcherClean })];
+    if (active.is_native_mode) kickerParts.push(t("play.native_build"));
+    if (active.is_default) kickerParts.push(t("common.default"));
+    if (active.is_custom && launcherClean !== "Custom") kickerParts.push(t("play.added_manually"));
 
     const needsUpdate = !active.installed || active.needs_update;
     const isRepair = Boolean(active.installed && active.needs_update && rel && active.version === rel.version);
 
     let statusHtml = "";
     if (!active.installed) {
-      statusHtml = `<span class="status-dot dim"></span><span>VISE not installed</span>${
-        rel ? `<button type="button" class="ver-action-link" id="hero-rel-link">v${esc(rel.version)} available</button>` : ""
+      statusHtml = `<span class="status-dot dim"></span><span>${esc(t("play.not_installed"))}</span>${
+        rel ? `<button type="button" class="ver-action-link" id="hero-rel-link">${esc(t("play.version_available", { version: rel.version }))}</button>` : ""
       }`;
     } else if (isRepair && rel) {
-      statusHtml = `<span class="status-dot warn"></span><span>VISE ${esc(active.version)}</span><button type="button" class="ver-action-link" id="hero-rel-link">Reinstall ${esc(rel.version)} recommended</button>`;
+      statusHtml = `<span class="status-dot warn"></span><span>${esc(t("play.version_installed", { version: active.version }))}</span><button type="button" class="ver-action-link" id="hero-rel-link">${esc(t("play.reinstall_recommended", { version: rel.version }))}</button>`;
     } else if (active.needs_update && rel) {
-      statusHtml = `<span class="status-dot warn"></span><span>VISE ${esc(active.version)} installed</span><button type="button" class="ver-action-link" id="hero-rel-link">→ ${esc(rel.version)} available</button>`;
+      statusHtml = `<span class="status-dot warn"></span><span>${esc(t("play.version_installed_full", { version: active.version }))}</span><button type="button" class="ver-action-link" id="hero-rel-link">${esc(t("play.arrow_available", { version: rel.version }))}</button>`;
     } else {
-      statusHtml = `<span class="status-dot ok"></span><span>VISE ${esc(active.version || "installed")} · Up to date</span>`;
+      statusHtml = `<span class="status-dot ok"></span><span>${esc(t("play.up_to_date", { version: active.version || t("play.installed_fallback") }))}</span>`;
     }
 
     const ctaButtons = needsUpdate
@@ -896,23 +979,31 @@
            ${esc(
              !active.installed
                ? rel
-                 ? `Install VISE ${rel.version}`
-                 : "Install VISE"
+                 ? t("play.install_vise_ver", { version: rel.version })
+                 : t("play.install_vise")
                : isRepair && rel
-               ? `Repair VISE ${rel.version}`
+               ? t("play.repair_vise_ver", { version: rel.version })
                : rel
-               ? `Update to ${rel.version}`
-               : "Update VISE"
+               ? t("play.update_to_ver", { version: rel.version })
+               : t("play.update_vise")
            )}
          </button>
          <button type="button" class="cta-secondary" id="hero-play-cta" ${!active.has_exe ? "disabled" : ""}>
            <svg class="ic ic-15" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg>
-           Play
+           ${esc(t("hud.play"))}
          </button>`
       : `<button type="button" class="cta-primary" id="hero-play-cta" ${!active.has_exe ? "disabled" : ""}>
            <svg class="ic ic-16" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg>
-           Play
+           ${esc(t("hud.play"))}
          </button>`;
+
+    const hookNoteHtml = active.is_script_hook
+      ? active.installed
+        ? active.launcher === "Kelvaroq"
+          ? esc(t("play.hook_mode_kelvaroq_installed"))
+          : formatRich("play.hook_mode_other_installed", { launcher: active.launcher }, { dll: "vise_kelvaroq_hook.dll" })
+        : formatRich("play.hook_mode_uninstalled", {}, { dir: "VISE-Hook", dll: "xinput1_4.dll" })
+      : "";
 
     $("#play-hero").innerHTML = `
       <div class="hero-kicker">${esc(kickerParts.join("  ·  "))}</div>
@@ -924,37 +1015,37 @@
       <div class="hero-status-line">${statusHtml}</div>
 
       <div class="hero-path-row">
-        <button type="button" class="path-copy-btn" id="hero-copy-path" title="Copy installation path">
+        <button type="button" class="path-copy-btn" id="hero-copy-path" title="${esc(t("play.copy_path_title"))}">
           <svg class="ic ic-13" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="1"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
           <span>${esc(active.runner_dir)}</span>
         </button>
-        <button type="button" class="icon-btn" id="hero-open-folder" title="Open runner folder">
+        <button type="button" class="icon-btn" id="hero-open-folder" title="${esc(t("play.open_folder_title"))}">
           <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
         </button>
       </div>
 
       ${active.layout_warning ? `<div class="hero-warning">${esc(active.layout_warning)}</div>` : ""}
       ${active.manifest_error && active.installed ? `<div class="hero-warning">${esc(active.manifest_error)}</div>` : ""}
-      ${!active.installed && active.existing_mod_count > 0 ? `<div class="hero-note">${esc(active.existing_mod_count)} existing mod / model asset${active.existing_mod_count === 1 ? "" : "s"} detected — preserved${active.legacy_mods_asi_count > 0 ? " & migrated cleanly" : ""} when VISE installs.</div>` : ""}
-      ${active.is_script_hook ? `<div class="hero-note">Script hook mode — ${active.installed ? active.launcher === "Kelvaroq" ? "VISE registers the hook in Kelvaroq settings during install and update." : `add <code>vise_kelvaroq_hook.dll</code> in ${esc(active.launcher)}'s Mods tab.` : `installs VISE-Kelvaroq cleanly into its own <code>VISE-Hook</code> folder (never drops <code>xinput1_4.dll</code>).`}</div>` : ""}
+      ${!active.installed && active.existing_mod_count > 0 ? `<div class="hero-note">${esc(t("play.existing_assets_note", { count: active.existing_mod_count, migrated: active.legacy_mods_asi_count > 0 ? t("play.existing_migrated_suffix") : "" }))}</div>` : ""}
+      ${active.is_script_hook ? `<div class="hero-note">${hookNoteHtml}</div>` : ""}
 
-      ${!active.is_script_hook && !data.game_dir_valid ? `<div class="hero-warning">GTA VI 1.0.2.1 folder not found yet — set it before launching runners that need it.</div>` : ""}
+      ${!active.is_script_hook && !data.game_dir_valid ? `<div class="hero-warning">${esc(t("play.game_dir_missing"))}</div>` : ""}
 
       <div class="hero-cta-row">${ctaButtons}</div>
-      <div class="sub-tabs view-switch" id="launch-mode" role="group" aria-label="Launch mode" hidden></div>
+      <div class="sub-tabs view-switch" id="launch-mode" role="group" aria-label="${esc(t("play.launch_mode_aria"))}" hidden></div>
 
       <div class="hero-utils">
-        ${active.is_script_hook ? `<button type="button" class="hero-util-link" id="hero-reveal-hook-btn" ${!active.hook_dll_path ? "disabled" : ""}>Reveal Hook DLL</button>` : `<label class="proxy-strip" title="Toggle xinput1_4.dll proxy">
-          <span>VISE Proxy</span>
+        ${active.is_script_hook ? `<button type="button" class="hero-util-link" id="hero-reveal-hook-btn" ${!active.hook_dll_path ? "disabled" : ""}>${esc(t("play.reveal_hook_dll"))}</button>` : `<label class="proxy-strip" title="${esc(t("play.proxy_title"))}">
+          <span>${esc(t("play.vise_proxy"))}</span>
           <span class="geo-switch">
             <input type="checkbox" id="hero-proxy-toggle" ${active.proxy_enabled ? "checked" : ""} ${!active.has_proxy_files ? "disabled" : ""}>
             <span class="geo-track"></span>
           </span>
         </label>`}
-        ${!active.is_script_hook ? `<button type="button" class="hero-util-link" id="hero-game" title="${esc(data.game_dir_valid ? "GTA VI folder: " + data.game_dir : "Select your GTA VI 1.0.2.1 folder")}">${data.game_dir_valid ? "Game Folder" : "Set Game Folder"}</button>` : ""}
-        <button type="button" class="hero-util-link" id="hero-notes-btn" ${!rel ? "disabled" : ""}>Release Notes</button>
-        <button type="button" class="hero-util-link" id="hero-reinstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Reinstall</button>
-        <button type="button" class="hero-util-link danger" id="hero-uninstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Uninstall</button>
+        ${!active.is_script_hook ? `<button type="button" class="hero-util-link" id="hero-game" title="${esc(data.game_dir_valid ? t("play.game_folder_title_set", { path: data.game_dir }) : t("play.game_folder_title_unset"))}">${esc(data.game_dir_valid ? t("play.game_folder") : t("play.set_game_folder"))}</button>` : ""}
+        <button type="button" class="hero-util-link" id="hero-notes-btn" ${!rel ? "disabled" : ""}>${esc(t("play.release_notes"))}</button>
+        <button type="button" class="hero-util-link" id="hero-reinstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>${esc(t("play.reinstall"))}</button>
+        <button type="button" class="hero-util-link danger" id="hero-uninstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>${esc(t("play.uninstall"))}</button>
       </div>
     `;
 
@@ -962,7 +1053,11 @@
     if (modes.length > 1) {
       const bar = $("#launch-mode");
       bar.hidden = false;
-      const labels = { native: "Native", classic: modes.includes("launcher") ? "START.cmd" : "Classic", launcher: "Launcher" };
+      const labels = {
+        native: t("play.launch_mode_native"),
+        classic: modes.includes("launcher") ? "START.cmd" : t("play.launch_mode_classic"),
+        launcher: t("play.launch_mode_launcher"),
+      };
       const saved = data.settings.launch_mode?.[active.id];
       const selected = modes.includes(saved) ? saved : modes.includes("launcher") ? "classic" : modes[0];
       bar.innerHTML = modes.map(mode => `<button type="button" class="sub-tab" data-view="${esc(mode)}">${esc(labels[mode])}</button>`).join("");
@@ -993,11 +1088,11 @@
         const res = await callApi("set_proxy_enabled", e.target.checked, active.id);
         if (!res.ok) {
           e.target.checked = !e.target.checked;
-          showToast(res.error || "Could not toggle proxy", "error");
+          showToast(res.error || t("play.proxy_toggle_failed"), "error");
         } else {
           state.data = res.state;
           renderGlobal();
-          showToast(`VISE proxy ${res.enabled ? "enabled" : "disabled"}`, "success");
+          showToast(t(res.enabled ? "play.proxy_enabled" : "play.proxy_disabled"), "success");
         }
       };
     }
@@ -1014,11 +1109,11 @@
     $("#install-menu").innerHTML = data.installs
       .map((inst) => {
         const isSel = inst.id === data.active_id;
-        let verLabel = inst.version ? `v${inst.version}` : "Not installed";
+        let verLabel = inst.version ? `v${inst.version}` : t("play.status_not_installed");
         let verCls = "";
         if (inst.needs_update && rel) {
-          if (!inst.version) verLabel = `Install ${rel.version}`;
-          else if (inst.version === rel.version) verLabel = `Repair ${rel.version}`;
+          if (!inst.version) verLabel = t("play.inst_install_ver", { version: rel.version });
+          else if (inst.version === rel.version) verLabel = t("play.inst_repair_ver", { version: rel.version });
           else verLabel = `${inst.version} → ${rel.version}`;
           verCls = "warn";
         }
@@ -1026,7 +1121,7 @@
           <div style="display:flex;align-items:center"><button type="button" style="flex:1;min-width:0" class="install-item ${isSel ? "selected" : ""}" data-select-runner="${esc(inst.id)}" role="option" aria-selected="${isSel}">
             <div class="inst-left">
               <div class="inst-name">${esc(inst.title)}</div>
-              <div class="inst-launcher">${esc(inst.launcher)}${inst.is_default ? " · Default" : ""}</div>
+              <div class="inst-launcher">${esc(inst.launcher)}${inst.is_default ? ` · ${esc(t("common.default"))}` : ""}</div>
             </div>
             <div class="inst-right">
               <span class="inst-ver ${verCls}">${esc(verLabel)}</span>
@@ -1034,27 +1129,27 @@
             </div>
           </button>
           <button type="button" class="hero-util-link danger" data-hide="${esc(inst.id)}"
-            title="${inst.is_custom ? "Remove" : "Hide"} ${esc(inst.title)} from Manager" ${data.busy ? "disabled" : ""}>${inst.is_custom ? "Remove" : "Hide"}</button></div>`;
+            title="${esc(t(inst.is_custom ? "play.remove_runner_title" : "play.hide_runner_title", { title: inst.title }))}" ${data.busy ? "disabled" : ""}>${esc(t(inst.is_custom ? "common.remove" : "common.hide"))}</button></div>`;
       })
       .join("");
 
     const updAll = $("#btn-update-all");
     updAll.hidden = data.update_count < 2;
     updAll.disabled = data.busy;
-    $("#btn-update-all-label").textContent = `Update All Installations (${data.update_count})`;
+    $("#btn-update-all-label").textContent = t("play.update_all_count", { count: data.update_count });
 
     const userMods = (active.user_plugin_count || 0) + (active.script_count || 0) + (active.package_count || 0);
     const assets = active.loose_asset_count != null ? active.loose_asset_count : (active.asset_count || 0);
     const conflicts = data.conflict_count || 0;
     $("#quick-stats").innerHTML = `
       <button type="button" class="qstat" data-jump="mods" data-mod-filter="all">
-        <strong>${userMods}</strong><span>Mods &amp; Scripts</span>
+        <strong>${userMods}</strong><span>${esc(t("play.stat_mods"))}</span>
       </button>
       <button type="button" class="qstat" data-jump="mods" data-mod-filter="assets">
-        <strong>${assets}</strong><span>Models &amp; Assets</span>
+        <strong>${assets}</strong><span>${esc(t("play.stat_assets"))}</span>
       </button>
       <button type="button" class="qstat" data-jump="mods" data-mod-filter="patches">
-        <strong class="${conflicts > 0 ? "warn" : ""}">${conflicts}</strong><span>Conflicts</span>
+        <strong class="${conflicts > 0 ? "warn" : ""}">${conflicts}</strong><span>${esc(t("play.stat_conflicts"))}</span>
       </button>
     `;
   }
@@ -1089,6 +1184,12 @@
     plugin: "ASI",
     asset: "ASSET",
   };
+
+  function assetCatLabel(cat) {
+    const key = `mods.cat_${String(cat || "asset").toLowerCase()}`;
+    if (i18n && i18n.has(key)) return t(key);
+    return ASSET_CAT_LABELS[cat] || String(cat || "ASSET").toUpperCase();
+  }
 
   const DOMINANT_CAT_PRIORITY = { model: 5, texture: 4, anim: 3, override: 2, stream: 1 };
 
@@ -1243,23 +1344,23 @@
 
   function formatPackageSummary(contents) {
     const c = (contents && contents.counts) || {};
-    const specs = [
-      ["scripts", "script", "scripts"],
-      ["plugins", "plugin", "plugins"],
-      ["models", "model", "models"],
-      ["textures", "texture", "textures"],
-      ["anims", "anim", "anims"],
-      ["stream", "stream", "stream"],
-      ["patches", "patch", "patches"],
-      ["overrides", "override", "overrides"],
-      ["assets", "asset", "assets"],
+    const keys = [
+      "scripts",
+      "plugins",
+      "models",
+      "textures",
+      "anims",
+      "stream",
+      "patches",
+      "overrides",
+      "assets",
     ];
     const parts = [];
-    for (const [key, singular, plural] of specs) {
+    for (const key of keys) {
       const n = Number(c[key] || 0);
-      if (n > 0) parts.push(`${n} ${n === 1 ? singular : plural}`);
+      if (n > 0) parts.push(t(`mods.pkg_part_${key}`, { count: n }));
     }
-    return parts.length ? parts.join(" · ") : "Empty package";
+    return parts.length ? parts.join(" · ") : t("mods.pkg_empty");
   }
 
   function childDisplayPath(child) {
@@ -1306,7 +1407,8 @@
       String(item.name || "").toLowerCase().includes(query) ||
       String(item.relative || "").toLowerCase().includes(query) ||
       versionTag.toLowerCase().includes(query) ||
-      "package".includes(query);
+      "package".includes(query) ||
+      assetCatLabel("package").toLowerCase().includes(query);
 
     const matchingChildren = query
       ? children.filter(
@@ -1315,7 +1417,8 @@
             String(ch.relative || "").toLowerCase().includes(query) ||
             childDisplayPath(ch).toLowerCase().includes(query) ||
             String(ch.badge || "").toLowerCase().includes(query) ||
-            String(ch.sub_category || "").toLowerCase().includes(query)
+            String(ch.sub_category || "").toLowerCase().includes(query) ||
+            assetCatLabel(ch.category || ch.sub_category).toLowerCase().includes(query)
         )
       : [];
 
@@ -1332,8 +1435,9 @@
             visibleChildren.length
               ? visibleChildren
                   .map((ch) => {
-                    const badge = String(ch.badge || ASSET_CAT_LABELS[ch.category] || "ASSET").toUpperCase();
-                    const badgeCls = badge.toLowerCase();
+                    const badgeRaw = String(ch.badge || ASSET_CAT_LABELS[ch.category] || "ASSET").toUpperCase();
+                    const badgeCls = badgeRaw.toLowerCase();
+                    const badgeLabel = assetCatLabel(ch.category || badgeCls);
                     const dispPath = childDisplayPath(ch);
                     const sz = ch.size_label || formatSize(ch.size || 0);
                     const isHit = Boolean(query) && hitSet.has(ch);
@@ -1342,17 +1446,17 @@
                            <input type="checkbox" data-toggle-kind="pkg-subitem" data-pkg-id="${esc(item.relative)}" data-pkg-subcat="${esc(ch.sub_category)}" data-pkg-subrel="${esc(ch.relative)}" ${ch.enabled ? "checked" : ""}>
                            <span class="geo-track"></span>
                          </label>`
-                      : `<span class="mod-pkg-pill" title="Controlled by package master toggle">PKG</span>`;
+                      : `<span class="mod-pkg-pill" title="${esc(t("mods.pkg_controlled_title"))}">${esc(t("mods.pkg_badge"))}</span>`;
                     return `
                       <div class="mod-child-row ${ch.enabled ? "" : "disabled"} ${ch.toggleable ? "is-toggleable" : ""} ${isHit ? "search-hit" : ""}">
                         <div class="mod-child-name-wrap">
-                          <span class="mod-badge badge-${esc(badgeCls)}">${esc(badge)}</span>
+                          <span class="mod-badge badge-${esc(badgeCls)}">${esc(badgeLabel)}</span>
                           <span class="mod-child-path" title="${esc(dispPath)}">${esc(dispPath)}</span>
-                          ${ch.undeclared ? `<span class="mod-warn-tag" title="${esc(ch.warning || "Undeclared in manifest")}">Undeclared</span>` : ""}
+                          ${ch.undeclared ? `<span class="mod-warn-tag" title="${esc(ch.warning || t("mods.undeclared_in_manifest"))}">${esc(t("mods.undeclared"))}</span>` : ""}
                         </div>
                         <span class="mod-size">${esc(sz)}</span>
                         <div class="mod-ctrl">
-                          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(ch.path)}" title="Reveal in Explorer">
+                          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(ch.path)}" title="${esc(t("mods.reveal_explorer"))}">
                             <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
                           </button>
                           ${ctrl}
@@ -1360,7 +1464,7 @@
                       </div>`;
                   })
                   .join("")
-              : `<div class="mod-child-empty">No files inside package.</div>`
+              : `<div class="mod-child-empty">${esc(t("mods.pkg_no_files"))}</div>`
           }
         </div>`
       : "";
@@ -1369,22 +1473,22 @@
       <div class="mod-group-wrap ${isExpanded ? "is-expanded" : ""}">
         <div class="mod-row mod-group-row mod-pkg-row ${item.enabled ? "" : "disabled"} ${isExpanded ? "expanded" : ""}" data-group-key="${esc(groupKey)}" aria-expanded="${isExpanded}">
           <div class="mod-name-wrap">
-            <button type="button" class="mod-chevron" tabindex="-1" aria-label="${isExpanded ? "Collapse package" : "Expand package"}">
+            <button type="button" class="mod-chevron" tabindex="-1" aria-label="${esc(t(isExpanded ? "mods.collapse_package" : "mods.expand_package"))}">
               <svg class="ic ic-13 mod-chev-ic" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
             </button>
             <div class="mod-title-col">
               <div class="mod-title-line">
                 <span class="mod-name">${esc(item.name)}</span>
                 ${versionTag ? `<span class="mod-core-mark">${esc(versionTag)}</span>` : ""}
-                ${undeclaredCount > 0 ? `<span class="mod-warn-tag" title="${undeclaredCount} undeclared .asi file(s) not listed in vise.mod.json">${undeclaredCount} undeclared</span>` : ""}
+                ${undeclaredCount > 0 ? `<span class="mod-warn-tag" title="${esc(t("mods.undeclared_count_title", { count: undeclaredCount }))}">${esc(t("mods.undeclared_count", { count: undeclaredCount }))}</span>` : ""}
               </div>
               <div class="mod-sub-summary">${esc(formatPackageSummary(contents))}</div>
             </div>
           </div>
-          <span class="mod-ext">PACKAGE</span>
+          <span class="mod-ext">${esc(assetCatLabel("package"))}</span>
           <span class="mod-size">${esc(item.size_label)}</span>
           <div class="mod-ctrl">
-            <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="Reveal package folder">
+            <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="${esc(t("mods.reveal_package"))}">
               <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             </button>
             <label class="geo-switch">
@@ -1404,7 +1508,8 @@
       group.folderName.toLowerCase().includes(query) ||
       group.rootTag.toLowerCase().includes(query) ||
       group.dominantCategory.toLowerCase().includes(query) ||
-      group.dominantBadge.toLowerCase().includes(query);
+      group.dominantBadge.toLowerCase().includes(query) ||
+      assetCatLabel(group.dominantCategory).toLowerCase().includes(query);
 
     const matchingItems = query
       ? group.items.filter(
@@ -1423,27 +1528,28 @@
     const isMixed = group.groupState === "mixed";
     const isOff = group.groupState === "off";
     const countLabel = isMixed
-      ? `<span class="is-mixed">${group.enabledCount}/${group.totalCount} on</span>`
-      : `${group.totalCount} files`;
+      ? `<span class="is-mixed">${esc(t("mods.folder_mixed", { enabled: group.enabledCount, total: group.totalCount }))}</span>`
+      : esc(t("mods.folder_files", { count: group.totalCount }));
     const groupPayload = JSON.stringify(group.items.map((i) => [i.category, i.relative]));
 
     const childHtml = isExpanded
       ? `<div class="mod-children">
           ${visibleItems
             .map((ch) => {
-              const badge = ASSET_CAT_LABELS[ch.category] || String(ch.category || "ASSET").toUpperCase();
-              const badgeCls = badge.toLowerCase();
+              const badgeRaw = ASSET_CAT_LABELS[ch.category] || String(ch.category || "ASSET").toUpperCase();
+              const badgeCls = badgeRaw.toLowerCase();
+              const badgeLabel = assetCatLabel(ch.category);
               const disp = ch._childRel || ch.name;
               const isHit = Boolean(query) && hitSet.has(ch);
               return `
                 <div class="mod-child-row is-toggleable ${ch.enabled ? "" : "disabled"} ${isHit ? "search-hit" : ""}">
                   <div class="mod-child-name-wrap">
-                    <span class="mod-badge badge-${esc(badgeCls)}">${esc(badge)}</span>
+                    <span class="mod-badge badge-${esc(badgeCls)}">${esc(badgeLabel)}</span>
                     <span class="mod-child-path" title="${esc(ch.name)}">${esc(disp)}</span>
                   </div>
                   <span class="mod-size">${esc(ch.size_label)}</span>
                   <div class="mod-ctrl">
-                    <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(ch.path)}" title="Reveal in Explorer">
+                    <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(ch.path)}" title="${esc(t("mods.reveal_explorer"))}">
                       <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
                     </button>
                     <label class="geo-switch">
@@ -1461,7 +1567,7 @@
       <div class="mod-group-wrap ${isExpanded ? "is-expanded" : ""}">
         <div class="mod-row mod-group-row mod-folder-row ${isOff ? "disabled" : ""} ${isExpanded ? "expanded" : ""}" data-group-key="${esc(groupKey)}" aria-expanded="${isExpanded}">
           <div class="mod-name-wrap">
-            <button type="button" class="mod-chevron" tabindex="-1" aria-label="${isExpanded ? "Collapse folder" : "Expand folder"}">
+            <button type="button" class="mod-chevron" tabindex="-1" aria-label="${esc(t(isExpanded ? "mods.collapse_folder" : "mods.expand_folder"))}">
               <svg class="ic ic-13 mod-chev-ic" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
             </button>
             <div class="mod-title-col">
@@ -1472,10 +1578,10 @@
               <div class="mod-sub-summary">${countLabel}</div>
             </div>
           </div>
-          <span class="mod-ext">${esc(group.dominantBadge)}</span>
+          <span class="mod-ext">${esc(assetCatLabel(group.dominantCategory))}</span>
           <span class="mod-size">${esc(group.sizeLabel)}</span>
           <div class="mod-ctrl">
-            <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(group.folderPath)}" title="Reveal folder">
+            <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(group.folderPath)}" title="${esc(t("mods.reveal_folder"))}">
               <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             </button>
             <label class="geo-switch">
@@ -1490,7 +1596,7 @@
 
   function renderModRow(item) {
     if (item.kind === "asset") {
-      const ext = ASSET_CAT_LABELS[item.category] || String(item.category || "ASSET").toUpperCase();
+      const ext = assetCatLabel(item.category);
       return `
       <div class="mod-row ${item.enabled ? "" : "disabled"}">
         <div class="mod-name-wrap">
@@ -1500,7 +1606,7 @@
         <span class="mod-ext">${esc(ext)}</span>
         <span class="mod-size">${esc(item.size_label)}</span>
         <div class="mod-ctrl">
-          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="Reveal in Explorer">
+          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="${esc(t("mods.reveal_explorer"))}">
             <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
           </button>
           <label class="geo-switch">
@@ -1515,12 +1621,12 @@
       <div class="mod-row ${item.enabled ? "" : "disabled"}">
         <div class="mod-name-wrap">
           <span class="mod-name">${esc(item.name)}</span>
-          ${item.is_core ? `<span class="mod-core-mark">Core</span>` : ""}
+          ${item.is_core ? `<span class="mod-core-mark">${esc(t("mods.core_mark"))}</span>` : ""}
         </div>
         <span class="mod-ext">${ext}</span>
         <span class="mod-size">${esc(item.size_label)}</span>
         <div class="mod-ctrl">
-          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="Reveal in Explorer">
+          <button type="button" class="icon-btn reveal-btn" data-reveal-file="${esc(item.path)}" title="${esc(t("mods.reveal_explorer"))}">
             <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
           </button>
           <label class="geo-switch">
@@ -1535,7 +1641,7 @@
     const v = Number(n || 0);
     if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
     if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`;
-    return v.toLocaleString("en-US");
+    return i18n ? i18n.formatNumber(v) : v.toLocaleString("en-US");
   }
 
   async function loadHubCatalog(page = 1, refreshUpdates = false) {
@@ -1566,7 +1672,7 @@
     if (request !== h.request) return;
     h.loading = false;
     h.hubUrl = res.hub_url || state.data.settings.hub_url;
-    h.error = res.ok ? "" : res.error || "Catalog request failed.";
+    h.error = res.ok ? "" : res.error || t("hub.catalog_failed");
     h.items = res.items || [];
     h.page = res.page || 1;
     h.pages = res.pages || 1;
@@ -1575,17 +1681,17 @@
   }
 
   async function installFromHub(slug, release = null) {
-    if (!activeRunner()) return showToast("Select an installation on Play first.", "warn");
-    if (state.hub.installingSlug) return showToast("Another mod is installing.", "info");
+    if (!activeRunner()) return showToast(t("mods.select_on_play"), "warn");
+    if (state.hub.installingSlug) return showToast(t("hub.another_installing"), "info");
     closeModal();
     state.hub.installingSlug = slug;
-    showToast("Downloading and verifying " + (release?.title || slug) + "...", "info");
+    showToast(t("hub.downloading", { name: release?.title || slug }), "info");
     renderHubCatalogPreservingScroll();
     const res = await callApi("install_hub_mod", slug, release?.download_url || "",
       release?.sha256 || "", release?.file_name || "", activeRunner().id);
     if (!res.ok) {
       state.hub.installingSlug = "";
-      showToast(res.error || "Mod installation failed.", "error");
+      showToast(res.error || t("hub.install_failed"), "error");
       renderHubCatalogPreservingScroll();
     }
   }
@@ -1647,7 +1753,7 @@
   async function removeHubMod(slug) {
     closeModal();
     const res = await callApi("uninstall_hub_mod", slug, activeRunner()?.id);
-    showToast(res.ok ? "Mod uninstalled." : res.error, res.ok ? "success" : "error");
+    showToast(res.ok ? t("hub.uninstalled") : res.error, res.ok ? "success" : "error");
     if (res.ok) {
       state.hub.installed = (state.hub.installed || []).filter((entry) => hubEntrySlug(entry) !== slug);
       delete state.hub.updates[slug];
@@ -1675,25 +1781,25 @@
   }
 
   async function openHubDetail(slug, { fromLink = false } = {}) {
-    openModal(fromLink ? "Install Mod" : "Mod details", "Loading " + esc(slug) + "...");
+    openModal(fromLink ? t("hub.detail_install_title") : t("hub.detail_title"), esc(t("hub.detail_loading", { slug })));
     const token = $("#modal-body").firstChild;
     const res = await callApi("get_hub_mod", slug);
     if ($("#modal-body").firstChild !== token || $("#modal-backdrop").hidden) return;
     if (!res.ok) {
-      openModal("Could not load mod", esc(res.error), [
-        { label: "Close", onClick: closeModal },
-        { label: "Retry", cls: "btn-white", onClick: () => openHubDetail(slug, { fromLink }) },
+      openModal(t("hub.detail_load_failed"), esc(res.error), [
+        { label: t("common.close"), onClick: closeModal },
+        { label: t("common.retry"), cls: "btn-white", onClick: () => openHubDetail(slug, { fromLink }) },
       ]);
       return;
     }
     const m = res.item;
     const installs = (state.data && state.data.installs) || [];
     const active = activeRunner();
-    const buttons = [{ label: fromLink ? "Cancel" : "Close", onClick: closeModal }];
-    if (m.installed) buttons.push({ label: "Uninstall", onClick: () => removeHubMod(slug) });
+    const buttons = [{ label: fromLink ? t("common.cancel") : t("common.close"), onClick: closeModal }];
+    if (m.installed) buttons.push({ label: t("common.uninstall"), onClick: () => removeHubMod(slug) });
     if (!m.installed || m.update_available || state.hub.updates?.[slug]) {
       buttons.push({
-        label: m.installed ? "Update" : fromLink ? "Install Mod" : "Install",
+        label: m.installed ? t("common.update") : fromLink ? t("hub.detail_install_title") : t("common.install"),
         cls: "btn-white",
         onClick: () => installFromHub(slug, m),
       });
@@ -1704,24 +1810,24 @@
       ? m.changelog.map(c => c?.notes || c?.changes || c).join("\n") : m.changelog;
     const targetBar = installs.length > 1
       ? `<div class="hub-target-bar">
-           <label for="hub-detail-runner">Install to</label>
+           <label for="hub-detail-runner">${esc(t("hub.detail_install_to"))}</label>
            <select class="ctrl-input ctrl-xs" id="hub-detail-runner">${installs
              .map(inst => `<option value="${esc(inst.id)}" ${active && inst.id === active.id ? "selected" : ""}>${esc(inst.title)}</option>`)
              .join("")}</select>
          </div>`
       : active
-      ? `<div class="hub-target-bar"><span>Install to</span><strong>${esc(active.title)}</strong></div>`
-      : `<div class="hub-target-bar is-warn"><span>No GTA VI installation selected — pick a runner folder on Play first.</span></div>`;
-    openModal(fromLink ? `Install ${m.title}` : m.title, `
+      ? `<div class="hub-target-bar"><span>${esc(t("hub.detail_install_to"))}</span><strong>${esc(active.title)}</strong></div>`
+      : `<div class="hub-target-bar is-warn"><span>${esc(t("hub.detail_no_install"))}</span></div>`;
+    openModal(fromLink ? t("hub.detail_install_named", { title: m.title }) : m.title, `
       <div class="hub-detail">
         <div class="hub-gallery">${[m.cover_url, ...(m.screenshots || [])].filter(Boolean).map(src =>
           '<img alt="" src="' + esc(src) + '">').join("")}</div>
         ${targetBar}
         <strong>${esc(m.author)} ${m.verified_author ? "&#10003;" : ""} / ${esc(m.latest_version)}</strong>
         <p>${esc(m.summary)}</p>
-        <h4>Files</h4><pre>${esc(list)}</pre>
-        <h4>SHA-256</h4><code>${esc(m.sha256 || "Checked on download")}</code>
-        <h4>Changelog</h4><pre>${esc(changes || "No release notes.")}</pre>
+        <h4>${esc(t("hub.detail_files"))}</h4><pre>${esc(list)}</pre>
+        <h4>SHA-256</h4><code>${esc(m.sha256 || t("hub.detail_sha_default"))}</code>
+        <h4>${esc(t("hub.detail_changelog"))}</h4><pre>${esc(changes || t("hub.detail_no_notes"))}</pre>
       </div>`, buttons);
     const runnerSel = $("#hub-detail-runner");
     if (runnerSel) {
@@ -1737,7 +1843,7 @@
     const footEl = $("#hub-foot");
     const h = state.hub;
     const source = $("#hub-source");
-    if (source) source.textContent = h.hubUrl + "  /  " + (activeRunner()?.title || "Select an installation on Play");
+    if (source) source.textContent = h.hubUrl + "  /  " + (activeRunner()?.title || t("hub.source_select"));
     const typeLabels = { script: "LUAU", plugin: "ASI", preset: "VPATCH", texture: "TEXTURE", pack: "PACK" };
 
     for (const item of h.items) {
@@ -1745,33 +1851,33 @@
     }
     paintHubBadge();
     if (h.loading) {
-      listEl.innerHTML = `<div class="empty-block"><strong>Loading catalog...</strong></div>`;
-      footEl.innerHTML = `<span>Source: ${esc(h.hubUrl)}</span><span>SHA-256 verified downloads</span>`;
+      listEl.innerHTML = `<div class="empty-block"><strong>${esc(t("hub.loading"))}</strong></div>`;
+      footEl.innerHTML = `<span>${esc(t("hub.source_label", { url: h.hubUrl }))}</span><span>${esc(t("hub.verified_downloads"))}</span>`;
       return;
     }
 
     if (h.error) {
       listEl.innerHTML = `
         <div class="empty-block">
-          <strong>Could not reach ${esc(h.hubUrl)}</strong>
+          <strong>${esc(t("hub.unreachable", { url: h.hubUrl }))}</strong>
           <div>${esc(h.error)}</div>
           <div class="hub-empty-actions">
-            <button type="button" class="btn-white btn-xs" id="btn-hub-retry">Retry</button>
-            <button type="button" class="btn-outline btn-xs" id="btn-hub-prefs">Hub URL Settings</button>
-            <button type="button" class="btn-outline btn-xs" data-external="${esc(h.hubUrl)}">Open in Browser</button>
+            <button type="button" class="btn-white btn-xs" id="btn-hub-retry">${esc(t("common.retry"))}</button>
+            <button type="button" class="btn-outline btn-xs" id="btn-hub-prefs">${esc(t("hub.url_settings"))}</button>
+            <button type="button" class="btn-outline btn-xs" data-external="${esc(h.hubUrl)}">${esc(t("hub.open_browser"))}</button>
           </div>
         </div>`;
       const retry = $("#btn-hub-retry");
       if (retry) retry.onclick = () => loadHubCatalog(1);
       const prefsBtn = $("#btn-hub-prefs");
       if (prefsBtn) prefsBtn.onclick = openPreferencesModal;
-      footEl.innerHTML = `<span>Source: ${esc(h.hubUrl)}</span><span>Offline / unreachable</span>`;
+      footEl.innerHTML = `<span>${esc(t("hub.source_label", { url: h.hubUrl }))}</span><span>${esc(t("hub.offline"))}</span>`;
       return;
     }
 
     if (!h.items.length) {
-      listEl.innerHTML = `<div class="empty-block"><strong>No mods matched</strong>Try clearing your search or choosing another category.</div>`;
-      footEl.innerHTML = `<span>0 mods matched</span><span>Source: ${esc(h.hubUrl)}</span>`;
+      listEl.innerHTML = `<div class="empty-block"><strong>${esc(t("hub.empty_title"))}</strong>${esc(t("hub.empty_desc"))}</div>`;
+      footEl.innerHTML = `<span>${esc(t("hub.empty_count"))}</span><span>${esc(t("hub.source_label", { url: h.hubUrl }))}</span>`;
       return;
     }
 
@@ -1784,13 +1890,13 @@
           ? `<img src="${esc(m.cover_url)}" alt="${esc(m.title)}" loading="lazy">`
           : `<div class="hub-thumb-fallback">${esc(tLbl)}</div>`;
         const hasUpdate = m.update_available || h.updates[m.slug];
-        const btnText = isInstalling ? "Installing..." : hasUpdate ? "Update" : m.installed ? "Installed" : "Install";
+        const btnText = isInstalling ? t("common.installing") : hasUpdate ? t("common.update") : m.installed ? t("common.installed") : t("common.install");
         const btnCls = m.installed ? "btn-outline btn-xs hub-install-btn" : "btn-white btn-xs hub-install-btn";
         return `
           <div class="hub-card" data-hub-slug="${esc(m.slug)}">
             <div class="hub-thumb">
               ${thumb}
-              <span class="hub-type-tag ${hasNative ? "is-native" : ""}" title="${hasNative ? "Native C++ ASI plugin" : esc(tLbl)}">${esc(tLbl)}</span>
+              <span class="hub-type-tag ${hasNative ? "is-native" : ""}" title="${esc(hasNative ? t("hub.native_plugin_title") : tLbl)}">${esc(tLbl)}</span>
             </div>
             <div class="hub-info">
               <div class="hub-top">
@@ -1800,12 +1906,12 @@
               <p class="hub-summary">${esc(m.summary)}</p>
               <div class="hub-bottom">
                 <div class="hub-meta">
-                  <span>${esc(m.author_display || m.author)}${m.verified_author ? ' <span class="hub-verified" title="Verified creator">✓</span>' : ""}</span>
+                  <span>${esc(m.author_display || m.author)}${m.verified_author ? ` <span class="hub-verified" title="${esc(t("hub.verified_creator"))}">✓</span>` : ""}</span>
                   <span>↓ ${fmtCompact(m.downloads)}</span>
                   <span>${esc(m.size_label || "")}</span>
                 </div>
                 <div class="hub-actions">
-                  <button type="button" class="${btnCls}" data-hub-install="${esc(m.slug)}" ${isInstalling ? "disabled" : ""}>${btnText}</button>
+                  <button type="button" class="${btnCls}" data-hub-install="${esc(m.slug)}" ${isInstalling ? "disabled" : ""}>${esc(btnText)}</button>
 
                 </div>
               </div>
@@ -1817,9 +1923,9 @@
     const pager =
       h.pages > 1
         ? `<div class="hub-pager">
-             <button type="button" class="btn-outline btn-xs" id="hub-prev" ${h.page <= 1 ? "disabled" : ""}>Prev</button>
-             <span class="mono-path">Page ${h.page} / ${h.pages}</span>
-             <button type="button" class="btn-outline btn-xs" id="hub-next" ${h.page >= h.pages ? "disabled" : ""}>Next</button>
+             <button type="button" class="btn-outline btn-xs" id="hub-prev" ${h.page <= 1 ? "disabled" : ""}>${esc(t("common.prev"))}</button>
+             <span class="mono-path">${esc(t("hub.page_of", { page: h.page, pages: h.pages }))}</span>
+             <button type="button" class="btn-outline btn-xs" id="hub-next" ${h.page >= h.pages ? "disabled" : ""}>${esc(t("common.next"))}</button>
            </div>`
         : "";
 
@@ -1829,7 +1935,7 @@
     const next = $("#hub-next");
     if (next) next.onclick = () => loadHubCatalog(h.page + 1);
 
-    footEl.innerHTML = `<span>${fmtCompact(h.total)} mod${h.total === 1 ? "" : "s"} on ${esc(h.hubUrl)}</span><span>SHA-256 verified on install</span>`;
+    footEl.innerHTML = `<span>${esc(t("hub.total_on", { count: fmtCompact(h.total), url: h.hubUrl }))}</span><span>${esc(t("hub.verified_on_install"))}</span>`;
   }
 
   function renderMods() {
@@ -1850,15 +1956,15 @@
     const subParts = [];
     if (active) {
       subParts.push(active.title);
-      if (packages.length) subParts.push(`${packages.length} package${packages.length === 1 ? "" : "s"}`);
-      subParts.push(`${userPlugins.length} user mod${userPlugins.length === 1 ? "" : "s"}`);
-      subParts.push(`${scripts.length} script${scripts.length === 1 ? "" : "s"}`);
-      subParts.push(`${groupedLoose.length} asset ${groupedLoose.length === 1 ? "item" : "items"}`);
-      subParts.push(`${corePlugins.length} core module${corePlugins.length === 1 ? "" : "s"}`);
+      if (packages.length) subParts.push(t("mods.summary_packages", { count: packages.length }));
+      subParts.push(t("mods.summary_user_mods", { count: userPlugins.length }));
+      subParts.push(t("mods.summary_scripts", { count: scripts.length }));
+      subParts.push(t("mods.summary_assets", { count: groupedLoose.length }));
+      subParts.push(t("mods.summary_core", { count: corePlugins.length }));
     }
     $("#mods-sub").textContent = active
       ? subParts.join("  ·  ")
-      : "Select an installation on Play to manage mods.";
+      : t("mods.sub_select_install");
 
     if (patches) return;
 
@@ -1881,7 +1987,7 @@
 
     const listEl = $("#mod-list");
     if (!active) {
-      listEl.innerHTML = `<div class="empty-block"><strong>No installation selected</strong>Choose a runner folder on the Play page first.</div>`;
+      listEl.innerHTML = `<div class="empty-block"><strong>${esc(t("mods.no_install_title"))}</strong>${esc(t("mods.no_install_desc"))}</div>`;
       $("#mods-foot").textContent = "";
       return;
     }
@@ -1893,52 +1999,52 @@
       const looseRows = renderLooseList(groupedLoose);
       const coreGroup = corePlugins.filter(matchesFlat);
       if (pkgRows.length) {
-        html += `<div class="mod-group-head"><span>Mod Packages</span><span>${pkgRows.length}</span></div>`;
+        html += `<div class="mod-group-head"><span>${esc(t("mods.group_packages"))}</span><span>${pkgRows.length}</span></div>`;
         html += pkgRows.join("");
       }
       if (userGroup.length) {
-        html += `<div class="mod-group-head"><span>User Mods &amp; Scripts</span><span>${userGroup.length}</span></div>`;
+        html += `<div class="mod-group-head"><span>${esc(t("mods.group_user_and_scripts"))}</span><span>${userGroup.length}</span></div>`;
         html += userGroup.map(renderModRow).join("");
       }
       if (looseRows.length) {
-        html += `<div class="mod-group-head"><span>Models, Textures &amp; Assets</span><span>${looseRows.length}</span></div>`;
+        html += `<div class="mod-group-head"><span>${esc(t("mods.group_loose_assets"))}</span><span>${looseRows.length}</span></div>`;
         html += looseRows.join("");
       }
       if (coreGroup.length) {
-        html += `<div class="mod-group-head"><span>Core VISE Modules</span><span>${coreGroup.length}</span></div>`;
+        html += `<div class="mod-group-head"><span>${esc(t("mods.group_core"))}</span><span>${coreGroup.length}</span></div>`;
         html += coreGroup.map(renderModRow).join("");
       }
     } else if (state.modsFilter === "user") {
       const pkgRows = renderPkgList(packages.filter((p) => packageMatchesFilter(p, "user")));
       const pluginRows = userPlugins.filter(matchesFlat).map(renderModRow);
       if (pkgRows.length) {
-        html += `<div class="mod-group-head"><span>Mod Packages</span><span>${pkgRows.length}</span></div>`;
+        html += `<div class="mod-group-head"><span>${esc(t("mods.group_packages"))}</span><span>${pkgRows.length}</span></div>`;
         html += pkgRows.join("");
       }
       if (pluginRows.length) {
-        if (pkgRows.length) html += `<div class="mod-group-head"><span>User ASI Plugins</span><span>${pluginRows.length}</span></div>`;
+        if (pkgRows.length) html += `<div class="mod-group-head"><span>${esc(t("mods.group_user_plugins"))}</span><span>${pluginRows.length}</span></div>`;
         html += pluginRows.join("");
       }
     } else if (state.modsFilter === "script") {
       const pkgRows = renderPkgList(packages.filter((p) => packageMatchesFilter(p, "script")));
       const scriptRows = scripts.filter(matchesFlat).map(renderModRow);
       if (pkgRows.length) {
-        html += `<div class="mod-group-head"><span>Script Packages</span><span>${pkgRows.length}</span></div>`;
+        html += `<div class="mod-group-head"><span>${esc(t("mods.group_script_packages"))}</span><span>${pkgRows.length}</span></div>`;
         html += pkgRows.join("");
       }
       if (scriptRows.length) {
-        if (pkgRows.length) html += `<div class="mod-group-head"><span>Standalone Scripts</span><span>${scriptRows.length}</span></div>`;
+        if (pkgRows.length) html += `<div class="mod-group-head"><span>${esc(t("mods.group_standalone_scripts"))}</span><span>${scriptRows.length}</span></div>`;
         html += scriptRows.join("");
       }
     } else if (state.modsFilter === "assets") {
       const pkgRows = renderPkgList(packages.filter((p) => packageMatchesFilter(p, "assets")));
       const looseRows = renderLooseList(groupedLoose);
       if (pkgRows.length) {
-        html += `<div class="mod-group-head"><span>Asset &amp; Mod Packages</span><span>${pkgRows.length}</span></div>`;
+        html += `<div class="mod-group-head"><span>${esc(t("mods.group_asset_packages"))}</span><span>${pkgRows.length}</span></div>`;
         html += pkgRows.join("");
       }
       if (looseRows.length) {
-        if (pkgRows.length) html += `<div class="mod-group-head"><span>Models, Textures &amp; Overrides</span><span>${looseRows.length}</span></div>`;
+        if (pkgRows.length) html += `<div class="mod-group-head"><span>${esc(t("mods.group_models_overrides"))}</span><span>${looseRows.length}</span></div>`;
         html += looseRows.join("");
       }
     } else if (state.modsFilter === "core") {
@@ -1948,8 +2054,8 @@
 
     if (!html) {
       html = q
-        ? `<div class="empty-block"><strong>No matching items</strong>Try clearing your search or switching filters.</div>`
-        : `<div class="empty-block"><strong>Nothing installed in this category</strong>Drag and drop any .asi, .luau, .zdr/.zft model, .dgtex texture, .vpatch.json, or .zip onto this window to install.</div>`;
+        ? `<div class="empty-block"><strong>${esc(t("mods.empty_search_title"))}</strong>${esc(t("mods.empty_search_desc"))}</div>`
+        : `<div class="empty-block"><strong>${esc(t("mods.empty_category_title"))}</strong>${esc(t("mods.empty_category_desc"))}</div>`;
     }
     listEl.innerHTML = html;
     listEl.querySelectorAll('input[data-indeterminate="1"]').forEach((el) => {
@@ -1958,7 +2064,7 @@
 
     const all = [...state.mods.plugins, ...scripts, ...assets];
     const enabledCount = all.filter((x) => x.enabled).length;
-    $("#mods-foot").innerHTML = `<span>${enabledCount} of ${all.length} enabled</span><span>Drag &amp; drop mod files anywhere to install</span>`;
+    $("#mods-foot").innerHTML = `<span>${esc(t("mods.footer_enabled", { enabled: enabledCount, total: all.length }))}</span><span>${esc(t("mods.footer_drop"))}</span>`;
   }
 
   // ---------------------------------------------------------------------------
@@ -1978,9 +2084,9 @@
     const card = $("#conflict-card");
     card.hidden = conflicts.length === 0;
     if (conflicts.length > 0) {
-      $("#conflict-summary").textContent = `${conflicts.length} overlapping patch conflict${conflicts.length === 1 ? "" : "s"}`;
+      $("#conflict-summary").textContent = t("mods.conflicts_count", { count: conflicts.length });
       $("#conflict-list").hidden = !state.conflictsExpanded;
-      $("#btn-toggle-conflicts").textContent = state.conflictsExpanded ? "Hide" : "Inspect";
+      $("#btn-toggle-conflicts").textContent = state.conflictsExpanded ? t("common.hide") : t("common.inspect");
       $("#conflict-list").innerHTML = conflicts
         .map(
           (c) => `<div class="conflict-item"><strong>${esc(c.target)}</strong> · <code>${esc(c.path)}</code> (${esc(c.field)}) — ${esc(c.mod_a)} vs ${esc(c.mod_b)}</div>`
@@ -1990,7 +2096,7 @@
 
     const wrap = $("#preset-groups");
     if (!presets.length) {
-      wrap.innerHTML = `<div class="empty-block"><strong>No XML tuning presets found</strong>Place preset packs in <code>mods/patches/</code> or drop a preset archive onto this window.</div>`;
+      wrap.innerHTML = `<div class="empty-block"><strong>${esc(t("mods.no_presets_title"))}</strong>${esc(t("mods.no_presets_desc_prefix"))}<code>mods/patches/</code>${esc(t("mods.no_presets_desc_suffix"))}</div>`;
       return;
     }
 
@@ -2019,8 +2125,8 @@
                 </label>
               </div>
               <div class="preset-meta">
-                <span>${p.patch_count} patch${p.patch_count === 1 ? "" : "es"}</span>
-                ${p.missing_patches && p.missing_patches.length ? `<span class="warn-text">${p.missing_patches.length} missing</span>` : ""}
+                <span>${esc(t("mods.patch_count", { count: p.patch_count }))}</span>
+                ${p.missing_patches && p.missing_patches.length ? `<span class="warn-text">${esc(t("mods.missing_count", { count: p.missing_patches.length }))}</span>` : ""}
               </div>
             </div>`
           )
@@ -2028,8 +2134,8 @@
         return `
           <div class="preset-group">
             <div class="preset-group-head">
-              <h3>${esc(isRadio ? group : "Independent Presets")}</h3>
-              <span>${isRadio ? "Choose one" : "Mix & match"}</span>
+              <h3>${esc(isRadio ? group : t("mods.independent_presets"))}</h3>
+              <span>${esc(t(isRadio ? "mods.choose_one" : "mods.mix_match"))}</span>
             </div>
             <div class="preset-grid">${tiles}</div>
           </div>`;
@@ -2066,7 +2172,7 @@
     $("#dot-dirty").hidden = !state.configDirty;
 
     if (!cfg || !cfg.has_runner) {
-      $("#config-guided-groups").innerHTML = `<div class="empty-block"><strong>No installation selected</strong>Select a runner folder on Play first.</div>`;
+      $("#config-guided-groups").innerHTML = `<div class="empty-block"><strong>${esc(t("mods.no_install_title"))}</strong>${esc(t("mods.select_on_play"))}</div>`;
       $("#raw-ini-path").textContent = "vise.ini";
       $("#raw-ini-editor").value = "";
       return;
@@ -2083,11 +2189,21 @@
       groups.get(f.group).push(f);
     });
 
+    const groupSlug = (name) => String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+    const groupLabel = (name) => {
+      const key = `cfg.group.${groupSlug(name)}`;
+      return i18n && i18n.has(key) ? t(key) : name;
+    };
+
     const groupHtml = (group, fields) => {
       const rows = fields
         .map((f) => {
           const k = `${f.section}.${f.key}`;
           const cur = state.guidedDraft[k] ?? f.default;
+          const titleKey = `cfg.field.${f.section}.${f.key}.title`;
+          const descKey = `cfg.field.${f.section}.${f.key}.desc`;
+          const fieldTitle = i18n && i18n.has(titleKey) ? t(titleKey) : f.title;
+          const fieldDesc = i18n && i18n.has(descKey) ? t(descKey) : f.description;
           let ctrl = "";
           if (f.kind === "bool") {
             const checked = ["true", "1", "yes", "on"].includes(String(cur).toLowerCase());
@@ -2103,14 +2219,14 @@
           return `
               <div class="cfg-row">
                 <div>
-                  <div class="cfg-title">${esc(f.title)}</div>
-                  <div class="cfg-desc">${esc(f.description)}</div>
+                  <div class="cfg-title">${esc(fieldTitle)}</div>
+                  <div class="cfg-desc">${esc(fieldDesc)}</div>
                 </div>
                 ${ctrl}
               </div>`;
         })
         .join("");
-      return `<div class="cfg-group" data-cfg-group="${esc(group)}"><h3>${esc(group)}</h3>${rows}</div>`;
+      return `<div class="cfg-group" data-cfg-group="${esc(group)}"><h3>${esc(groupLabel(group))}</h3>${rows}</div>`;
     };
 
     // Runtime (4) stays left. In-Game (3) and Luau Runtime (2) share the right
@@ -2149,9 +2265,9 @@
       state.configDirty = false;
       renderConfig();
       renderGlobal();
-      showToast("Saved vise.ini", "success");
+      showToast(t("cfg.saved"), "success");
     } else {
-      showToast(res.error || "Could not save vise.ini", "error");
+      showToast(res.error || t("cfg.save_failed"), "error");
     }
   }
 
@@ -2171,7 +2287,7 @@
     const term = $("#log-terminal");
     const foot = $("#log-footer");
     if (!state.logs.exists) {
-      term.innerHTML = `<div class="empty-block"><strong>No vise.log found</strong>Launch the game once with VISE enabled to generate diagnostic logs.</div>`;
+      term.innerHTML = `<div class="empty-block"><strong>${esc(t("logs.empty_file_title"))}</strong>${esc(t("logs.empty_file_desc"))}</div>`;
       foot.textContent = state.logs.path || "";
       return;
     }
@@ -2184,7 +2300,7 @@
     });
 
     if (!lines.length) {
-      term.innerHTML = `<div class="empty-block"><strong>No matching log entries</strong>Clear your search or filter.</div>`;
+      term.innerHTML = `<div class="empty-block"><strong>${esc(t("logs.empty_match_title"))}</strong>${esc(t("logs.empty_match_desc"))}</div>`;
     } else {
       term.innerHTML = lines
         .map(
@@ -2200,7 +2316,7 @@
     }
 
     const s = state.logs.summary || {};
-    foot.innerHTML = `<span>${lines.length} shown · ${s.ERROR || 0} errors · ${s.WARN || 0} warnings</span><span class="mono-path">${esc(state.logs.path)}</span>`;
+    foot.innerHTML = `<span>${esc(t("logs.footer_summary", { shown: lines.length, errors: s.ERROR || 0, warnings: s.WARN || 0 }))}</span><span class="mono-path">${esc(state.logs.path)}</span>`;
   }
 
   function setLiveTail(enabled) {
@@ -2222,7 +2338,7 @@
     const list = $("#activity-list");
     const items = (state.data && state.data.activity) || [];
     if (!items.length) {
-      list.innerHTML = `<div class="empty-block" style="padding:28px 12px">No activity logged yet.</div>`;
+      list.innerHTML = `<div class="empty-block" style="padding:28px 12px">${esc(t("drawer.empty"))}</div>`;
       return;
     }
     list.innerHTML = items
@@ -2245,6 +2361,7 @@
   }
 
   function openModal(title, bodyHtml, buttons = []) {
+    state.modalToken = (state.modalToken || 0) + 1;
     $("#modal-body").onclick = null;
     $("#modal-title").textContent = title;
     $("#modal-body").innerHTML = bodyHtml;
@@ -2264,6 +2381,7 @@
   }
 
   function closeModal() {
+    state.modalToken = (state.modalToken || 0) + 1;
     $("#modal-backdrop").hidden = true;
     clearGamepadFocus();
     syncInputGlyphs();
@@ -2275,16 +2393,16 @@
       callApi("check_updates");
       return;
     }
-    openModal(`VISE ${rel.tag} Release Notes`, rel.notes_html, [
-      { label: "Open on GitHub", cls: "btn-outline", onClick: () => callApi("open_external_url", rel.html_url) },
-      { label: "Close", cls: "btn-white", onClick: closeModal },
+    openModal(t("rn.title", { tag: rel.tag }), rel.notes_html, [
+      { label: t("rn.open_github"), cls: "btn-outline", onClick: () => callApi("open_external_url", rel.html_url) },
+      { label: t("common.close"), cls: "btn-white", onClick: closeModal },
     ]);
   }
 
   async function browseGameFolder() {
     const res = await callApi("set_game_dir");
     if (!res.ok) {
-      if (!res.cancelled) showToast(res.error || "Could not set Game Folder", "error");
+      if (!res.cancelled) showToast(res.error || t("play.set_game_dir_failed"), "error");
       return false;
     }
     state.data = res.state;
@@ -2300,39 +2418,70 @@
     state.data = result.state;
     renderGlobal();
     if (method === "restore_ignored_runner") openPreferencesModal();
-    else if (method === "ignore_runner") showToast("Runner hidden. Restore it in Settings.", "info");
+    else if (method === "ignore_runner") showToast(t("play.runner_hidden"), "info");
   }
 
-  function openPreferencesModal() {
+  function openPreferencesModal(preserve = null) {
     const curTheme = (state.data && state.data.settings.theme) || "vice-dusk";
+    const curLang = (i18n && i18n.getSetting()) || (state.data && state.data.settings.language) || "auto";
+    const locales = (i18n && i18n.getLocales()) || (state.data && state.data.i18n && state.data.i18n.locales) || [];
+    const warnings = (i18n && i18n.getWarnings()) || [];
     const autoCheck = state.data ? Boolean(state.data.settings.auto_check_updates) : true;
-    const hubUrl = (state.data && state.data.settings.hub_url) || "https://vise.website";
+    const hubUrl = (preserve && preserve.hubUrl !== undefined)
+      ? preserve.hubUrl
+      : ((state.data && state.data.settings.hub_url) || "https://vise.website");
     const hasStartMenu = Boolean(state.data?.app?.start_menu_shortcut);
     const hasDesktop = Boolean(state.data?.app?.desktop_shortcut);
+    const hasSelectedLocale =
+      curLang === "auto" || locales.some((loc) => String(loc.code).toLowerCase() === curLang.toLowerCase());
+    const langOptions = [
+      `<option value="auto" ${curLang === "auto" ? "selected" : ""}>${esc(detectAutoLocaleLabel())}</option>`,
+      ...(hasSelectedLocale
+        ? []
+        : [`<option value="${esc(curLang)}" selected disabled>${esc(t("pref.language_missing", { code: curLang }))}</option>`]),
+      ...locales.map((loc) => {
+        const label =
+          loc.source === "external"
+            ? t("pref.language_external_option", { name: loc.name, badge: t("pref.language_external_badge") })
+            : loc.name;
+        return `<option value="${esc(loc.code)}" ${curLang.toLowerCase() === String(loc.code).toLowerCase() ? "selected" : ""}>${esc(label)}</option>`;
+      }),
+    ].join("");
+    const warnHtml = warnings.length
+      ? `<div class="pref-lang-warn">${warnings.map((w) => esc(w)).join("<br>")}</div>`
+      : "";
     openModal(
-      "Preferences",
+      t("pref.title"),
       `
       <div class="cfg-row" style="padding-top:2px">
         <div>
-          <div class="cfg-title">Game Folder</div>
-          <div class="cfg-desc" id="pref-game-path" style="overflow-wrap:anywhere">${esc(state.data?.game_dir_valid ? state.data.game_dir : "Optional · Choose the GTA VI 1.0.2.1 folder containing game_scarlett_master.exe.")}</div>
+          <div class="cfg-title">${esc(t("pref.game_folder"))}</div>
+          <div class="cfg-desc" id="pref-game-path" style="overflow-wrap:anywhere">${esc(state.data?.game_dir_valid ? state.data.game_dir : t("pref.game_folder_desc"))}</div>
         </div>
-        <button type="button" class="btn-white" id="pref-game">Browse…</button>
+        <button type="button" class="btn-white" id="pref-game">${esc(t("common.browse"))}</button>
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">Theme</div>
-          <div class="cfg-desc">Matches vise.website Vice Dusk and Midnight palettes.</div>
+          <div class="cfg-title">${esc(t("pref.language"))}</div>
+          <div class="cfg-desc">${esc(t("pref.language_desc"))}</div>
+          ${warnHtml}
+        </div>
+        <select class="ctrl-input" id="pref-language">${langOptions}</select>
+      </div>
+      <div class="cfg-row">
+        <div>
+          <div class="cfg-title">${esc(t("pref.theme"))}</div>
+          <div class="cfg-desc">${esc(t("pref.theme_desc"))}</div>
         </div>
         <select class="ctrl-input" id="pref-theme">
-          <option value="vice-dusk" ${curTheme === "vice-dusk" ? "selected" : ""}>Vice Dusk</option>
-          <option value="midnight" ${curTheme === "midnight" ? "selected" : ""}>Midnight</option>
+          <option value="vice-dusk" ${curTheme === "vice-dusk" ? "selected" : ""}>${esc(t("pref.theme_vice_dusk"))}</option>
+          <option value="midnight" ${curTheme === "midnight" ? "selected" : ""}>${esc(t("pref.theme_midnight"))}</option>
         </select>
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">Check for updates on startup</div>
-          <div class="cfg-desc">Checks GitHub for new VISE and VISE Manager releases automatically.</div>
+          <div class="cfg-title">${esc(t("pref.auto_updates"))}</div>
+          <div class="cfg-desc">${esc(t("pref.auto_updates_desc"))}</div>
         </div>
         <label class="geo-switch">
           <input type="checkbox" id="pref-auto" ${autoCheck ? "checked" : ""}>
@@ -2341,8 +2490,8 @@
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">Subtle UI click sounds</div>
-          <div class="cfg-desc">Soft mechanical click audio on navigation and toggles.</div>
+          <div class="cfg-title">${esc(t("pref.ui_sounds"))}</div>
+          <div class="cfg-desc">${esc(t("pref.ui_sounds_desc"))}</div>
         </div>
         <label class="geo-switch">
           <input type="checkbox" id="pref-sounds" ${state.uiSounds ? "checked" : ""}>
@@ -2351,70 +2500,93 @@
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">Mod Hub URL</div>
-          <div class="cfg-desc">Catalog server for the Hub tab.</div>
+          <div class="cfg-title">${esc(t("pref.hub_url"))}</div>
+          <div class="cfg-desc">${esc(t("pref.hub_url_desc"))}</div>
         </div>
         <input type="url" class="ctrl-input" id="pref-hub-url" value="${esc(hubUrl)}" placeholder="https://vise.website" style="min-width:210px">
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">Open vise:// links in Manager</div>
-          <div class="cfg-desc">${state.data && state.data.app && state.data.app.protocol_registered ? "Registered — clicking Install on vise.website opens this app directly." : "Register so clicking Install on vise.website opens this app directly."}</div>
+          <div class="cfg-title">${esc(t("pref.protocol_title"))}</div>
+          <div class="cfg-desc">${esc(t(state.data && state.data.app && state.data.app.protocol_registered ? "pref.protocol_desc_registered" : "pref.protocol_desc_unregistered"))}</div>
         </div>
-        <button class="btn-outline btn-xs" id="pref-register">${state.data && state.data.app && state.data.app.protocol_registered ? "Re-register" : "Register"}</button>
+        <button class="btn-outline btn-xs" id="pref-register">${esc(t(state.data && state.data.app && state.data.app.protocol_registered ? "pref.protocol_reregister" : "pref.protocol_register"))}</button>
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">Start Menu shortcut</div>
-          <div class="cfg-desc">Add VISE Manager to the Start Menu to find it in Windows search. Re-create it if you moved the app.</div>
+          <div class="cfg-title">${esc(t("pref.shortcut_start_title"))}</div>
+          <div class="cfg-desc">${esc(t("pref.shortcut_start_desc"))}</div>
         </div>
-        <button type="button" class="btn-outline btn-xs" id="pref-shortcut-start">${hasStartMenu ? "Re-create in Start Menu" : "Add to Start Menu"}</button>
+        <button type="button" class="btn-outline btn-xs" id="pref-shortcut-start">${esc(t(hasStartMenu ? "pref.shortcut_start_recreate" : "pref.shortcut_start_add"))}</button>
       </div>
       <div class="cfg-row">
         <div>
-          <div class="cfg-title">Desktop shortcut</div>
-          <div class="cfg-desc">Place a VISE Manager shortcut on your desktop. Re-create it if you moved the app.</div>
+          <div class="cfg-title">${esc(t("pref.shortcut_desktop_title"))}</div>
+          <div class="cfg-desc">${esc(t("pref.shortcut_desktop_desc"))}</div>
         </div>
-        <button type="button" class="btn-outline btn-xs" id="pref-shortcut-desktop">${hasDesktop ? "Re-create on Desktop" : "Add to Desktop"}</button>
+        <button type="button" class="btn-outline btn-xs" id="pref-shortcut-desktop">${esc(t(hasDesktop ? "pref.shortcut_desktop_recreate" : "pref.shortcut_desktop_add"))}</button>
       </div>
       ${(state.data.settings.ignored_runner_keys || []).map(key => `
         <div class="cfg-row">
-          <div style="min-width:0"><div class="cfg-title">Hidden runner</div>
+          <div style="min-width:0"><div class="cfg-title">${esc(t("pref.hidden_runner"))}</div>
             <div class="cfg-desc" style="overflow-wrap:anywhere">${esc(key)}</div></div>
-          <button type="button" class="btn-outline btn-xs" data-restore="${esc(key)}">Restore</button>
+          <button type="button" class="btn-outline btn-xs" data-restore="${esc(key)}">${esc(t("common.restore"))}</button>
         </div>`).join("")}
       <div class="cfg-row" style="border-bottom:none">
         <div>
-          <div class="cfg-title">Settings folder</div>
-          <div class="cfg-desc">Open the folder storing manager-settings.json.</div>
+          <div class="cfg-title">${esc(t("pref.settings_folder"))}</div>
+          <div class="cfg-desc">${esc(t("pref.settings_folder_desc"))}</div>
         </div>
-        <button type="button" class="btn-outline btn-xs" id="pref-open-dir">Open Folder</button>
+        <button type="button" class="btn-outline btn-xs" id="pref-open-dir">${esc(t("common.open_folder"))}</button>
       </div>
       `,
-      [{ label: "Done", cls: "btn-white", onClick: closeModal }]
+      [{ label: t("common.done"), cls: "btn-white", onClick: closeModal }]
     );
 
     document.querySelectorAll("[data-restore]").forEach(btn => {
       btn.onclick = () => changeRunnerVisibility("restore_ignored_runner", btn.dataset.restore);
     });
     $("#pref-game").onclick = browseGameFolder;
+    $("#pref-language").onchange = async (e) => {
+      const selectEl = e.currentTarget;
+      const prevLang = curLang;
+      const token = state.modalToken;
+      const hubDraft = $("#pref-hub-url")?.value;
+      const prevScroll = $("#modal-body")?.scrollTop || 0;
+      const res = await callApi("update_preferences", { language: selectEl.value });
+      if (!res.ok) {
+        selectEl.value = prevLang;
+        showToast(res.error || t("pref.language_update_failed"), "error");
+        return;
+      }
+      state.data = res.state;
+      const bundle = res.i18n || (await callApi("get_i18n"));
+      if (i18n && bundle && bundle.active) i18n.setBundle(bundle);
+      applyLocaleUI();
+      if (state.modalToken === token && !$("#modal-backdrop").hidden) {
+        openPreferencesModal({ hubUrl: hubDraft });
+        const body = $("#modal-body");
+        if (body) body.scrollTop = prevScroll;
+        $("#pref-language")?.focus();
+      }
+    };
     $("#pref-register").onclick = async () => {
       const result = await callApi("register_protocol");
-      showToast(result.ok ? "Registered vise:// links." : result.error, result.ok ? "success" : "error");
+      showToast(result.ok ? t("pref.protocol_registered_toast") : result.error, result.ok ? "success" : "error");
     };
-    const addShortcut = async (btn, place, label, message) => {
+    const addShortcut = async (btn, place, labelKey, messageKey) => {
       btn.disabled = true;
       const res = await callApi("create_shortcut", place);
       btn.disabled = false;
-      if (!res.ok) return showToast(res.error || "Could not create the shortcut", "error");
+      if (!res.ok) return showToast(res.error || t("pref.shortcut_failed"), "error");
       state.data = res.state;
-      btn.textContent = label;
-      showToast(message, "success");
+      btn.textContent = t(labelKey);
+      showToast(t(messageKey), "success");
     };
     $("#pref-shortcut-start").onclick = (e) =>
-      addShortcut(e.currentTarget, "start_menu", "Re-create in Start Menu", "Added VISE Manager to the Start Menu.");
+      addShortcut(e.currentTarget, "start_menu", "pref.shortcut_start_recreate", "pref.shortcut_start_toast");
     $("#pref-shortcut-desktop").onclick = (e) =>
-      addShortcut(e.currentTarget, "desktop", "Re-create on Desktop", "Added VISE Manager to the desktop.");
+      addShortcut(e.currentTarget, "desktop", "pref.shortcut_desktop_recreate", "pref.shortcut_desktop_toast");
     $("#pref-theme").onchange = async (e) => {
       const res = await callApi("update_preferences", { theme: e.target.value });
       if (res.ok) {
@@ -2435,43 +2607,47 @@
       const res = await callApi("update_preferences", { hub_url: e.target.value });
       if (res.ok) {
         state.data = res.state;
-        showToast(`Mod Hub set to ${res.state.settings.hub_url}`, "info");
+        showToast(t("pref.hub_url_updated", { url: res.state.settings.hub_url }), "info");
         if (isHub()) loadHubCatalog(1, true);
       } else {
-        showToast(res.error || "Invalid Hub URL", "error");
+        showToast(res.error || t("pref.hub_url_invalid"), "error");
       }
     };
     $("#pref-open-dir").onclick = () => callApi("open_settings_folder");
   }
 
   function showAntivirusHelp({ message, items, retry }) {
+    const kindLabel = (kind) => {
+      const key = `av.kind_${String(kind || "").toLowerCase()}`;
+      return i18n && i18n.has(key) ? t(key) : kind;
+    };
     const rows = items
       .map(
         (item) => `
         <div class="cfg-row">
           <div>
-            <div class="cfg-title">${esc(item.kind)}</div>
+            <div class="cfg-title">${esc(kindLabel(item.kind))}</div>
             <div class="cfg-desc av-path">${esc(item.path)}</div>
           </div>
-          <button type="button" class="btn-outline btn-xs" data-copy-path="${esc(item.path)}">Copy</button>
+          <button type="button" class="btn-outline btn-xs" data-copy-path="${esc(item.path)}">${esc(t("common.copy"))}</button>
         </div>`
       )
       .join("");
     openModal(
-      "Antivirus blocked the update",
+      t("av.title"),
       `<p style="margin-top:0">${esc(message)}</p>
-       <p>The download matches the checksum published with this release, so this is probably a false positive. If you trust VISE, exclude these locations and try again:</p>
+       <p>${esc(t("av.intro"))}</p>
        ${rows}
        <ol class="av-steps">
-         <li>Select <strong>Open exclusions</strong> below. You can also get there from Windows Security &gt; Virus &amp; threat protection &gt; Manage settings &gt; Add or remove exclusions.</li>
-         <li>Select <strong>Add an exclusion</strong>, choose the type shown above, then paste the path. Do this for each location.</li>
-         <li>Come back here and select <strong>Try again</strong>.</li>
+         <li>${esc(t("av.step1"))}</li>
+         <li>${esc(t("av.step2"))}</li>
+         <li>${esc(t("av.step3"))}</li>
        </ol>
-       <p class="av-note">Defender stops scanning everything in an excluded folder, including mods you add later. If you use another antivirus, add the exclusions there instead.</p>`,
+       <p class="av-note">${esc(t("av.note"))}</p>`,
       [
-        { label: "Close", cls: "btn-outline", onClick: closeModal },
+        { label: t("common.close"), cls: "btn-outline", onClick: closeModal },
         {
-          label: "Open exclusions",
+          label: t("av.open_exclusions"),
           cls: "btn-outline",
           onClick: async () => {
             const res = await callApi("open_av_exclusions");
@@ -2479,7 +2655,7 @@
           },
         },
         {
-          label: "Try again",
+          label: t("av.try_again"),
           cls: "btn-white",
           onClick: async () => {
             closeModal();
@@ -2497,13 +2673,13 @@
 
   function confirmUninstall(install) {
     openModal(
-      "Uninstall VISE",
-      `<p style="margin-top:0">Remove VISE runtime DLLs from <strong>${esc(install.title)}</strong>?</p>
-       <p>Your <code>vise.ini</code>, user plugins, Luau scripts, and <code>mods/</code> folder remain preserved, and any backed-up <code>xinput1_4.dll</code> will be restored.</p>`,
+      t("uninstall.title"),
+      `<p style="margin-top:0">${esc(t("uninstall.confirm_prefix"))}<strong>${esc(install.title)}</strong>${esc(t("uninstall.confirm_suffix"))}</p>
+       <p>${esc(t("uninstall.preserve_note"))}</p>`,
       [
-        { label: "Cancel", cls: "btn-outline", onClick: closeModal },
+        { label: t("common.cancel"), cls: "btn-outline", onClick: closeModal },
         {
-          label: "Uninstall",
+          label: t("common.uninstall"),
           cls: "btn-danger",
           onClick: async () => {
             closeModal();
@@ -2529,8 +2705,10 @@
 
   function fmtWhen(iso) {
     if (!iso) return "";
-    const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+    return i18n ? i18n.formatDateTime(iso) : (() => {
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+    })();
   }
 
   function slotRank(slot) {
@@ -2549,13 +2727,13 @@
       callApi("get_all_saves"),
     ]);
     if (request !== state.libraryRequest) return;
-    if (!profiles.ok) showToast(profiles.error || "Could not load profiles", "error");
+    if (!profiles.ok) showToast(profiles.error || t("profiles.load_failed"), "error");
     state.library = {
       profiles: profiles.profiles || [],
       active: profiles.active || "",
       builds: saves.builds || [],
       vault: saves.vault || [],
-      warnings: saves.ok ? saves.warnings || [] : [saves.error || "Could not load saves"],
+      warnings: saves.ok ? saves.warnings || [] : [saves.error || t("profiles.saves_load_failed")],
     };
     if (!state.library.profiles.some((p) => p.id === state.selectedProfile)) state.selectedProfile = "";
     renderLibrary();
@@ -2574,20 +2752,23 @@
     markView($("#profiles-view"), state.profilesView);
     const count = builds.filter((b) => b.has_saves).length;
     $("#profiles-sub").textContent = saves
-      ? `${count} build${count === 1 ? "" : "s"} with saves · ${vault.length} shared backup${vault.length === 1 ? "" : "s"}`
-      : runner?.title || "Select an installation on Play.";
+      ? t("profiles.sub_saves", {
+          builds: t("profiles.sub_builds_count", { count }),
+          vault: t("profiles.sub_vault_count", { count: vault.length }),
+        })
+      : runner?.title || t("profiles.sub_select");
     if (!saves) {
       const selected = profiles.find((p) => p.id === state.selectedProfile);
       actions.innerHTML = `
-        <button type="button" class="btn-outline" data-lib="new">New</button>
-        <button type="button" class="btn-outline" data-lib="import">Import</button>
-        <button type="button" class="btn-outline" data-lib="collection">Import Collection</button>
-        <button type="button" class="btn-white" data-lib="export" ${selected ? "" : "hidden"}>Export</button>`;
+        <button type="button" class="btn-outline" data-lib="new">${esc(t("profiles.new"))}</button>
+        <button type="button" class="btn-outline" data-lib="import">${esc(t("common.import"))}</button>
+        <button type="button" class="btn-outline" data-lib="collection">${esc(t("profiles.import_collection"))}</button>
+        <button type="button" class="btn-white" data-lib="export" ${selected ? "" : "hidden"}>${esc(t("common.export"))}</button>`;
       list.innerHTML = renderProfilesBody(runner);
     } else {
       actions.innerHTML = `
-        <button type="button" class="btn-outline" data-lib="import-zip">+ Import Zip</button>
-        <button type="button" class="btn-white" data-lib="rescan">Rescan Saves</button>`;
+        <button type="button" class="btn-outline" data-lib="import-zip">${esc(t("profiles.import_zip"))}</button>
+        <button type="button" class="btn-white" data-lib="rescan">${esc(t("profiles.rescan_saves"))}</button>`;
       list.innerHTML = renderSavesBody();
       if (focused?.matches("#save-name, #save-target")) {
         libraryFocus(document.getElementById(focused.id));
@@ -2601,13 +2782,13 @@
 
   function renderProfilesBody(runner) {
     if (!runner) {
-      return `<div class="empty-block"><strong>No installation selected</strong>Choose a runner on Play first.</div>`;
+      return `<div class="empty-block"><strong>${esc(t("mods.no_install_title"))}</strong>${esc(t("profiles.no_install_desc"))}</div>`;
     }
     const bar = state.libraryBar && state.libraryBar.kind === "new" ? captureBar() : "";
     const rows = state.library.profiles;
     if (!rows.length) {
-      return `${bar}<div class="empty-block"><strong>No profiles for this installation.</strong>
-        <div class="hub-empty-actions"><button type="button" class="btn-white btn-xs" data-lib="new">New Profile</button></div></div>`;
+      return `${bar}<div class="empty-block"><strong>${esc(t("profiles.empty"))}</strong>
+        <div class="hub-empty-actions"><button type="button" class="btn-white btn-xs" data-lib="new">${esc(t("profiles.new_profile"))}</button></div></div>`;
     }
     const html = rows.map((p) => {
       const on = p.id === state.library.active;
@@ -2616,22 +2797,22 @@
       const renaming = state.libraryBar && state.libraryBar.kind === "rename" && state.libraryBar.id === p.id;
       const duplicating = state.libraryBar && state.libraryBar.kind === "duplicate" && state.libraryBar.id === p.id;
       const name = renaming || duplicating
-        ? `<input class="ctrl-input ctrl-xs" id="profile-name" value="${esc(duplicating ? p.name + " copy" : p.name)}" maxlength="48">`
+        ? `<input class="ctrl-input ctrl-xs" id="profile-name" value="${esc(duplicating ? t("profiles.copy_suffix", { name: p.name }) : p.name)}" maxlength="48">`
         : `<span class="mod-name">${esc(p.name)}</span>`;
       return `<div class="mod-row profile-row${sel}${on ? " is-active" : ""}" data-profile="${esc(p.id)}">
         <div class="mod-name-wrap">
           ${name}
-          ${on ? `<span class="mod-ext">ACTIVE</span>` : ""}
-          ${p.has_save ? `<span class="mod-ext" title="${esc(linked?.name || "Backup missing")}">+ SAVE</span>` : ""}
-          ${p.has_ini ? `<span class="mod-ext">+ INI</span>` : ""}
+          ${on ? `<span class="mod-ext">${esc(t("profiles.badge_active"))}</span>` : ""}
+          ${p.has_save ? `<span class="mod-ext" title="${esc(linked?.name || t("profiles.backup_missing"))}">${esc(t("profiles.badge_save"))}</span>` : ""}
+          ${p.has_ini ? `<span class="mod-ext">${esc(t("profiles.badge_ini"))}</span>` : ""}
         </div>
         <div class="row-actions">
-          ${renaming || duplicating ? `<button type="button" class="text-btn" data-lib="commit-name">Save</button>` : `
-          <button type="button" class="text-btn" data-lib="switch">Switch</button>
-          <button type="button" class="text-btn" data-lib="rename">Rename</button>
-          <button type="button" class="text-btn" data-lib="duplicate">Duplicate</button>
-          <button type="button" class="text-btn" data-lib="export">Export</button>
-          <button type="button" class="text-btn" data-lib="delete">Delete</button>`}
+          ${renaming || duplicating ? `<button type="button" class="text-btn" data-lib="commit-name">${esc(t("common.save"))}</button>` : `
+          <button type="button" class="text-btn" data-lib="switch">${esc(t("profiles.switch"))}</button>
+          <button type="button" class="text-btn" data-lib="rename">${esc(t("common.rename"))}</button>
+          <button type="button" class="text-btn" data-lib="duplicate">${esc(t("common.duplicate"))}</button>
+          <button type="button" class="text-btn" data-lib="export">${esc(t("common.export"))}</button>
+          <button type="button" class="text-btn" data-lib="delete">${esc(t("common.delete"))}</button>`}
         </div>
       </div>`;
     }).join("");
@@ -2641,22 +2822,25 @@
   function captureBar() {
     const c = enabledModCounts();
     return `<form class="inline-bar" id="capture-bar">
-      <input class="ctrl-input" id="profile-name" placeholder="Profile name" maxlength="48" autocomplete="off">
-      <select class="ctrl-input" id="capture-save" aria-label="Linked save">
-        <option value="">No linked save</option>
-        <option value="live">Back up current saves</option>
+      <input class="ctrl-input" id="profile-name" placeholder="${esc(t("profiles.name_placeholder"))}" maxlength="48" autocomplete="off">
+      <select class="ctrl-input" id="capture-save" aria-label="${esc(t("profiles.linked_save_aria"))}">
+        <option value="">${esc(t("profiles.no_linked_save"))}</option>
+        <option value="live">${esc(t("profiles.backup_current_saves"))}</option>
         ${state.library.vault.filter((v) => v.file_count).map((v) => `<option value="${esc(v.id)}">${esc(v.name)} · ${esc(v.source_label)}</option>`).join("")}
       </select>
-      <label class="inline-check"><input type="checkbox" id="capture-ini"> Include vise.ini keys</label>
-      <span class="library-path">${c.plugins} plugins · ${c.scripts} scripts · ${c.assets} assets · ${c.patches} patches</span>
-      <button type="submit" class="btn-white btn-xs">Capture</button>
-      <button type="button" class="btn-outline btn-xs" data-lib="cancel-bar">Cancel</button>
+      <label class="inline-check"><input type="checkbox" id="capture-ini"> ${esc(t("profiles.include_ini"))}</label>
+      <span class="library-path">${esc(t("profiles.counts_summary", c))}</span>
+      <button type="submit" class="btn-white btn-xs">${esc(t("profiles.capture"))}</button>
+      <button type="button" class="btn-outline btn-xs" data-lib="cancel-bar">${esc(t("common.cancel"))}</button>
     </form>`;
   }
 
 
   function saveStats(item) {
-    return `${item.slot_count} slot${item.slot_count === 1 ? "" : "s"} · ${formatSize(item.total_bytes)}`;
+    return t("saves.stats", {
+      slots: t("saves.slot_count", { count: item.slot_count }),
+      size: formatSize(item.total_bytes),
+    });
   }
 
   function saveButton(action, title, cls = "") {
@@ -2671,26 +2855,32 @@
     const bar = state.libraryBar;
     if (!bar || bar.id !== id) return "";
     const transfer = bar.kind === "copy" || bar.kind === "restore";
-    const labels = { backup: "Backup", rename: "Rename", import: "Import", copy: "Copy", restore: "Restore" };
+    const labels = {
+      backup: t("saves.backup"),
+      rename: t("common.rename"),
+      import: t("common.import"),
+      copy: t("common.copy"),
+      restore: t("common.restore"),
+    };
     const targets = transfer ? saveTargets(bar.kind === "copy" ? id : null) : [];
     const selected = bar.target || targets.find((b) => b.is_active)?.install_id;
     const field = transfer
-      ? `<select class="ctrl-input" id="save-target" aria-label="Destination build">
-          ${targets.map((b) => `<option value="${esc(b.install_id)}" ${b.install_id === selected ? "selected" : ""}>${esc(b.label)}${b.has_saves ? "" : " · Empty"}</option>`).join("")}
+      ? `<select class="ctrl-input" id="save-target" aria-label="${esc(t("saves.dest_build_aria"))}">
+          ${targets.map((b) => `<option value="${esc(b.install_id)}" ${b.install_id === selected ? "selected" : ""}>${esc(b.label)}${b.has_saves ? "" : esc(t("saves.empty_suffix"))}</option>`).join("")}
         </select>
-        <span class="safety-note">Existing saves are backed up before replacement.</span>`
-      : `<input class="ctrl-input" id="save-name" aria-label="Backup name" required maxlength="120" autocomplete="off" value="${esc(bar.name)}">`;
+        <span class="safety-note">${esc(t("saves.safety_note"))}</span>`
+      : `<input class="ctrl-input" id="save-name" aria-label="${esc(t("saves.backup_name_aria"))}" required maxlength="120" autocomplete="off" value="${esc(bar.name)}">`;
     return `<form class="inline-bar save-editor" id="save-editor">
       ${field}
-      <button type="submit" class="btn-white btn-xs">${labels[bar.kind]}</button>
-      <button type="button" class="btn-outline btn-xs" data-lib="cancel-bar">Cancel</button>
+      <button type="submit" class="btn-white btn-xs">${esc(labels[bar.kind])}</button>
+      <button type="button" class="btn-outline btn-xs" data-lib="cancel-bar">${esc(t("common.cancel"))}</button>
     </form>`;
   }
 
   function buildRow(build) {
     const id = build.install_id;
     const expanded = state.expandedBuilds.has(id);
-    const details = build.error || (build.has_saves ? saveStats(build) : "No saves yet");
+    const details = build.error || (build.has_saves ? saveStats(build) : t("saves.no_saves_yet"));
     const slots = [...build.slots].sort((a, b) => slotRank(a) - slotRank(b));
     const accounts = new Set(slots.map((s) => s.id.slice(0, s.id.lastIndexOf("/"))));
     const slotRows = expanded ? slots.map((s) => `
@@ -2699,22 +2889,22 @@
         <span class="library-path" title="${esc(s.id)}">${esc(accounts.size > 1 ? s.id : s.container)}</span>
         <span class="mod-size">${formatSize(s.size)}</span>
         <time>${esc(fmtWhen(s.modified))}</time>
-        ${saveButton("delete-slot", "Delete", "save-danger")}
+        ${saveButton("delete-slot", t("common.delete"), "save-danger")}
       </div>`).join("") : "";
     return `<section data-build="${esc(id)}">
       <div class="mod-row save-row ${build.is_active ? "save-active" : ""}">
         <button type="button" class="save-toggle" data-lib="expand" aria-expanded="${expanded}">
           <span class="save-caret" aria-hidden="true">${expanded ? "−" : "+"}</span>
           <span class="mod-name" title="${esc(build.label)}">${esc(build.label)}</span>
-          ${build.is_active ? `<span class="mod-core-mark">Active</span>` : ""}
+          ${build.is_active ? `<span class="mod-core-mark">${esc(t("common.active"))}</span>` : ""}
           <span class="save-meta ${build.error ? "save-warning" : ""}" title="${esc(details)}">${esc(details)}</span>
         </button>
         <div class="row-actions">
-          ${build.has_saves ? saveButton("backup", "Backup", "accent-link") : ""}
-          ${build.has_saves && saveTargets(id).length ? saveButton("copy", "Copy to…") : ""}
-          ${build.has_saves ? saveButton("export", "Export") : ""}
-          ${build.open_path ? saveButton("open", "Open") : ""}
-          ${build.has_saves ? saveButton("delete", "Delete", "save-danger") : ""}
+          ${build.has_saves ? saveButton("backup", t("saves.backup"), "accent-link") : ""}
+          ${build.has_saves && saveTargets(id).length ? saveButton("copy", t("saves.copy_to")) : ""}
+          ${build.has_saves ? saveButton("export", t("common.export")) : ""}
+          ${build.open_path ? saveButton("open", t("common.open")) : ""}
+          ${build.has_saves ? saveButton("delete", t("common.delete"), "save-danger") : ""}
         </div>
       </div>
       ${saveEditor(id)}
@@ -2732,17 +2922,17 @@
         <div class="vault-info">
           <div class="mod-name-wrap">
             <span class="mod-name" title="${esc(entry.name)}">${esc(entry.name)}</span>
-            ${entry.is_safety_backup ? `<span class="mod-core-mark">Safety</span>` : ""}
+            ${entry.is_safety_backup ? `<span class="mod-core-mark">${esc(t("saves.safety"))}</span>` : ""}
             <span class="mod-ext" title="${esc(entry.source_label)}">${esc(entry.source_label)}</span>
           </div>
-          <div class="save-meta">${saveStats(entry)} · ${esc(fmtWhen(entry.created_at))}</div>
+          <div class="save-meta">${esc(saveStats(entry))} · ${esc(fmtWhen(entry.created_at))}</div>
         </div>
         <div class="row-actions">
-          ${canRestore && active ? saveButton("quick-restore", `Restore to ${activeName}`, "accent-link quick-restore") : ""}
-          ${canRestore && targets.length ? saveButton("restore", "Restore to…") : ""}
-          ${saveButton("rename", "Rename")}
-          ${canRestore ? saveButton("export", "Export") : ""}
-          ${saveButton("delete", "Delete", "save-danger")}
+          ${canRestore && active ? saveButton("quick-restore", t("saves.quick_restore", { name: activeName }), "accent-link quick-restore") : ""}
+          ${canRestore && targets.length ? saveButton("restore", t("saves.restore_to")) : ""}
+          ${saveButton("rename", t("common.rename"))}
+          ${canRestore ? saveButton("export", t("common.export")) : ""}
+          ${saveButton("delete", t("common.delete"), "save-danger")}
         </div>
       </div>
       ${saveEditor(entry.id)}
@@ -2755,14 +2945,14 @@
     const empty = builds.filter((b) => !b.has_saves && !b.is_active && !b.error);
     return `${saveEditor("import")}
       ${warnings.map((w) => `<p class="safety-note save-warning">${esc(w)}</p>`).join("")}
-      <h2 class="mod-group-head">Detected builds with saves
-        ${empty.length ? `<button type="button" class="text-btn" data-lib="empty" aria-expanded="${state.showEmpty}">${state.showEmpty ? "Hide" : "Show"} empty builds (${empty.length})</button>` : ""}
+      <h2 class="mod-group-head">${esc(t("saves.detected_builds"))}
+        ${empty.length ? `<button type="button" class="text-btn" data-lib="empty" aria-expanded="${state.showEmpty}">${esc(t("saves.toggle_empty", { action: t(state.showEmpty ? "common.hide" : "common.show"), count: empty.length }))}</button>` : ""}
       </h2>
       ${visible.map(buildRow).join("")}
-      ${!builds.length ? `<p class="safety-note">No builds detected. Add a runner on Play or import a ZIP.</p>` : ""}
+      ${!builds.length ? `<p class="safety-note">${esc(t("saves.no_builds"))}</p>` : ""}
       ${state.showEmpty || !visible.length ? empty.map(buildRow).join("") : ""}
-      <h2 class="mod-group-head">Named Save Vault <span>${vault.length}</span></h2>
-      ${vault.length ? vault.map(vaultRow).join("") : `<p class="safety-note">Back up a build or import a ZIP to save a copy here.</p>`}`;
+      <h2 class="mod-group-head">${esc(t("saves.vault_title"))} <span>${vault.length}</span></h2>
+      ${vault.length ? vault.map(vaultRow).join("") : `<p class="safety-note">${esc(t("saves.vault_empty"))}</p>`}`;
   }
 
   function libraryFocus(el) {
@@ -2784,9 +2974,9 @@
     state.libraryBusy = true;
     try {
       const res = await callApi(method, ...args);
-      if (!res.ok) return showToast(res.error || "Save operation failed", "error");
+      if (!res.ok) return showToast(res.error || t("saves.op_failed"), "error");
       state.libraryBar = null;
-      showToast(message + (res.safety_id ? " · Safety backup stored" : ""), "success");
+      showToast(message + (res.safety_id ? t("saves.safety_stored") : ""), "success");
       await loadLibrary();
     } finally {
       state.libraryBusy = false;
@@ -2798,19 +2988,19 @@
     const { kind, id, path } = state.libraryBar;
     const target = $("#save-target")?.value;
     const name = $("#save-name")?.value.trim();
-    if (kind === "copy") return saveOperation("copy_saves_between", [id, target], "Saves copied");
-    if (kind === "restore") return saveOperation("restore_snapshot_to", [id, target], "Backup restored");
-    if (!name) return showToast("Enter a backup name.", "warn");
-    if (kind === "backup") return saveOperation("backup_saves_named", [id, name], "Backup stored");
-    if (kind === "rename") return saveOperation("rename_snapshot", [id, name], "Backup renamed");
-    if (kind === "import") return saveOperation("import_saves_zip_to_vault", [path, name], "Backup imported");
+    if (kind === "copy") return saveOperation("copy_saves_between", [id, target], t("saves.copied"));
+    if (kind === "restore") return saveOperation("restore_snapshot_to", [id, target], t("saves.restored"));
+    if (!name) return showToast(t("saves.enter_backup_name"), "warn");
+    if (kind === "backup") return saveOperation("backup_saves_named", [id, name], t("saves.backed_up"));
+    if (kind === "rename") return saveOperation("rename_snapshot", [id, name], t("saves.renamed"));
+    if (kind === "import") return saveOperation("import_saves_zip_to_vault", [path, name], t("saves.imported"));
   }
 
   async function onSaveAction(action, row, slotId) {
     if (state.libraryBusy) return;
     if (action === "rescan") {
       const res = await callApi("refresh_runners");
-      if (!res.ok) return showToast(res.error || "Rescan failed", "error");
+      if (!res.ok) return showToast(res.error || t("saves.rescan_failed"), "error");
       state.data = res.state;
       state.libraryBar = null;
       renderGlobal();
@@ -2845,29 +3035,32 @@
     }
     if (action === "open") {
       const res = await callApi("open_path", build.open_path);
-      if (!res.ok) showToast(res.error || "Could not open save folder", "error");
+      if (!res.ok) showToast(res.error || t("saves.open_folder_failed"), "error");
       return;
     }
     if (action === "export") return exportSavesZip(build ? "live" : id, build?.install_id);
-    if (action === "backup") return editSave({ kind: action, id, name: `${build.label} — ${new Date().toLocaleDateString()}` });
+    if (action === "backup") {
+      const dateStr = i18n ? i18n.formatDate(new Date()) : new Date().toLocaleDateString();
+      return editSave({ kind: action, id, name: `${build.label} — ${dateStr}` });
+    }
     if (action === "rename") return editSave({ kind: action, id, name: entry.name });
     if (action === "copy" || action === "restore") return editSave({ kind: action, id });
     if (action === "quick-restore") {
       const active = state.library.builds.find((b) => b.is_active);
-      return saveOperation("restore_snapshot_to", [id, active.install_id], "Backup restored");
+      return saveOperation("restore_snapshot_to", [id, active.install_id], t("saves.restored"));
     }
     if (action === "delete" || action === "delete-slot") {
       const slot = build?.slots.find((s) => s.id === slotId);
       if (action === "delete-slot" && !slot) return;
-      const what = entry ? entry.name : `${slot ? slot.label : "All saves"} · ${build.label}`;
-      const note = entry ? "This permanently removes the backup. Profiles linked to it will lose access." : "A full safety backup will be stored in the vault first.";
+      const what = entry ? entry.name : `${slot ? slot.label : t("saves.all_saves")} · ${build.label}`;
+      const note = entry ? t("saves.delete_backup_note") : t("saves.delete_live_note");
       const container = slot ? `<p class="library-path" title="${esc(slot.id)}">${esc(slot.id)}</p>` : "";
       const method = entry ? "delete_snapshot" : slot ? "delete_live_save_slot" : "delete_live_saves";
-      openModal(entry ? "Delete backup" : "Delete live saves", `<p>Delete <strong>${esc(what)}</strong>?</p>${container}<p>${note}</p>`, [
-        { label: "Cancel", onClick: closeModal },
-        { label: "Delete", cls: "btn-danger", onClick: () => {
+      openModal(t(entry ? "saves.delete_backup_title" : "saves.delete_live_title"), `<p>${esc(t("saves.delete_prompt_prefix"))}<strong>${esc(what)}</strong>${esc(t("saves.delete_prompt_suffix"))}</p>${container}<p>${esc(note)}</p>`, [
+        { label: t("common.cancel"), onClick: closeModal },
+        { label: t("common.delete"), cls: "btn-danger", onClick: () => {
           closeModal();
-          saveOperation(method, slot ? [id, slot.id] : [id], entry ? "Backup deleted" : "Live saves deleted");
+          saveOperation(method, slot ? [id, slot.id] : [id], t(entry ? "saves.backup_deleted" : "saves.live_deleted"));
         } },
       ]);
       libraryFocus($("#modal-footer button"));
@@ -2890,14 +3083,14 @@
       capture.onsubmit = async (e) => {
         e.preventDefault();
         const name = $("#profile-name").value.trim();
-        if (!name) return showToast("Name the profile first.", "warn");
+        if (!name) return showToast(t("profiles.name_required"), "warn");
         const runner = activeRunner();
         const save = $("#capture-save").value;
         const res = await callApi("capture_profile", name, save === "live", $("#capture-ini").checked, runner.id, "", save === "live" ? "" : save);
-        if (!res.ok) return showToast(res.error || "Capture failed", "error");
+        if (!res.ok) return showToast(res.error || t("profiles.capture_failed"), "error");
         state.libraryBar = null;
         state.selectedProfile = res.id || "";
-        showToast(`Captured ${res.name || name}`, "success");
+        showToast(t("profiles.captured", { name: res.name || name }), "success");
         await loadLibrary();
       };
     }
@@ -2906,7 +3099,7 @@
   async function onLibraryAction(action, row, slotId) {
     if (state.profilesView === "saves") return onSaveAction(action, row, slotId);
     const runner = activeRunner();
-    if (!runner) return showToast("Select an installation on Play first.", "warn");
+    if (!runner) return showToast(t("mods.select_on_play"), "warn");
     const profileId = row?.dataset.profile || state.selectedProfile;
     if (action === "new") {
       state.profilesView = "profiles";
@@ -2941,10 +3134,10 @@
     }
     if (action === "commit-name") {
       const name = $("#profile-name")?.value.trim();
-      if (!name) return showToast("Name the profile first.", "warn");
+      if (!name) return showToast(t("profiles.name_required"), "warn");
       const dup = state.libraryBar && state.libraryBar.kind === "duplicate";
       const res = await callApi(dup ? "duplicate_profile" : "rename_profile", profileId, name, runner.id);
-      if (!res.ok) return showToast(res.error || "Could not save name", "error");
+      if (!res.ok) return showToast(res.error || t("profiles.save_name_failed"), "error");
       state.libraryBar = null;
       state.selectedProfile = res.id || profileId;
       await loadLibrary();
@@ -2955,24 +3148,24 @@
 
   async function applyProfile(id, installId) {
     const res = await callApi("apply_profile", id, installId);
-    if (!res.ok) return showToast(res.error || "Could not switch profile", "error");
+    if (!res.ok) return showToast(res.error || t("profiles.switch_failed"), "error");
     const fresh = await callApi("get_state");
     if (fresh && fresh.app) state.data = fresh;
-    showToast(`Switched to ${res.name || "profile"}`, "success");
+    showToast(t("profiles.switched", { name: res.name || t("profiles.default_name") }), "success");
     renderGlobal();
     await loadLibrary();
   }
 
   function confirmDeleteProfile(id, installId) {
     const profile = state.library.profiles.find((p) => p.id === id);
-    openModal("Delete profile", `<p>Delete <strong>${esc(profile?.name || id)}</strong>? Mods and save snapshots stay on disk.</p>`, [
-      { label: "Cancel", cls: "btn-outline", onClick: closeModal },
-      { label: "Delete", cls: "btn-danger", onClick: async () => {
+    openModal(t("profiles.delete_title"), `<p>${esc(t("profiles.delete_confirm_prefix"))}<strong>${esc(profile?.name || id)}</strong>${esc(t("profiles.delete_confirm_suffix"))}</p>`, [
+      { label: t("common.cancel"), cls: "btn-outline", onClick: closeModal },
+      { label: t("common.delete"), cls: "btn-danger", onClick: async () => {
         closeModal();
         const res = await callApi("delete_profile", id, installId);
-        if (!res.ok) return showToast(res.error || "Delete failed", "error");
+        if (!res.ok) return showToast(res.error || t("profiles.delete_failed"), "error");
         if (state.selectedProfile === id) state.selectedProfile = "";
-        showToast("Profile deleted", "success");
+        showToast(t("profiles.deleted"), "success");
         await loadLibrary();
       } },
     ]);
@@ -2982,28 +3175,28 @@
     const picked = await callApi("library_dialog", kind, save);
     if (picked.cancelled) return null;
     if (!picked.ok) {
-      showToast(picked.error || "Could not open the file dialog", "error");
+      showToast(picked.error || t("profiles.dialog_failed"), "error");
       return null;
     }
     return picked.path;
   }
 
   async function exportProfile(id, installId) {
-    if (!id) return showToast("Select a profile first.", "warn");
+    if (!id) return showToast(t("profiles.select_first"), "warn");
     const profile = state.library.profiles.find((p) => p.id === id);
     const path = await pickLibraryFile(profile?.has_save ? "linked" : "profile", true);
     if (!path) return;
     const res = await callApi("export_profile", id, path, installId);
-    showToast(res.ok ? "Profile exported" : res.error || "Export failed", res.ok ? "success" : "error");
+    showToast(res.ok ? t("profiles.exported") : res.error || t("profiles.export_failed"), res.ok ? "success" : "error");
   }
 
   async function importProfile(installId) {
     const path = await pickLibraryFile("profile", false);
     if (!path) return;
     const res = await callApi("import_profile", path, installId);
-    if (!res.ok) return showToast(res.error || "Import failed", "error");
+    if (!res.ok) return showToast(res.error || t("profiles.import_failed"), "error");
     state.selectedProfile = res.id || "";
-    showToast(`Imported ${res.name || "profile"}`, "success");
+    showToast(t("profiles.imported", { name: res.name || t("profiles.default_name") }), "success");
     await loadLibrary();
   }
 
@@ -3011,21 +3204,21 @@
     const path = await pickLibraryFile("collection", false);
     if (!path) return;
     const preview = await callApi("import_hub_collection", path, installId);
-    if (!preview.ok) return showToast(preview.error || "Collection unreadable", "error");
+    if (!preview.ok) return showToast(preview.error || t("profiles.collection_unreadable"), "error");
     const slugs = preview.slugs || [];
     if (!slugs.length && preview.id) {
       state.selectedProfile = preview.id;
       await loadLibrary();
       return;
     }
-    openModal("Import collection", `<p>Install ${slugs.length} Hub mod${slugs.length === 1 ? "" : "s"}, then capture a profile?</p><pre>${esc(slugs.join("\n"))}</pre>`, [
-      { label: "Cancel", cls: "btn-outline", onClick: closeModal },
-      { label: "Install", cls: "btn-white", onClick: async () => {
+    openModal(t("profiles.collection_title"), `<p>${esc(t("profiles.collection_confirm", { count: slugs.length }))}</p><pre>${esc(slugs.join("\n"))}</pre>`, [
+      { label: t("common.cancel"), cls: "btn-outline", onClick: closeModal },
+      { label: t("common.install"), cls: "btn-white", onClick: async () => {
         closeModal();
         const res = await callApi("import_hub_collection", path, installId, slugs);
-        if (!res.ok) return showToast(res.error || "Collection install failed", "error");
+        if (!res.ok) return showToast(res.error || t("profiles.collection_install_failed"), "error");
         state.selectedProfile = res.id || "";
-        showToast("Collection installed and captured", "success");
+        showToast(t("profiles.collection_installed"), "success");
         const fresh = await callApi("get_state");
         if (fresh && fresh.app) state.data = fresh;
         renderGlobal();
@@ -3038,7 +3231,7 @@
     const path = await pickLibraryFile("saves", true);
     if (!path) return;
     const res = await callApi("export_saves_zip", id || "live", path, installId);
-    showToast(res.ok ? "Saves exported" : res.error || "Export failed", res.ok ? "success" : "error");
+    showToast(res.ok ? t("saves.exported") : res.error || t("profiles.export_failed"), res.ok ? "success" : "error");
   }
 
   async function refreshActivePage({ forceHub = false } = {}) {
@@ -3115,7 +3308,7 @@
       state.data = res.state;
       renderGlobal();
       await refreshActivePage();
-      showToast("Added runner folder", "success");
+      showToast(t("play.added_runner"), "success");
     } else if (res.error) {
       showToast(res.error, "error");
     }
@@ -3130,9 +3323,9 @@
   async function runLaunch(runnerId, retry = true) {
     tickSound(660);
     const res = await callApi("launch_runner", runnerId);
-    if (res.ok) showToast(`Launched ${res.exe}`, "success");
+    if (res.ok) showToast(t("play.launched_runner", { exe: res.exe }), "success");
     else {
-      showToast(res.error || "Could not launch runner", "error");
+      showToast(res.error || t("play.launch_failed"), "error");
       if (retry && res.error_code === "no_game_dir" && await browseGameFolder()) {
         await runLaunch(runnerId, false);
       }
@@ -3143,7 +3336,7 @@
     tickSound(580);
     try {
       await navigator.clipboard.writeText(text);
-      showToast("Path copied", "info");
+      showToast(t("common.path_copied"), "info");
     } catch (_) {}
   }
 
@@ -3178,15 +3371,17 @@
         };
         state.data = res.state;
       } else {
-        showToast(`${file.name}: ${res.error || "Install failed"}`, "error");
+        showToast(t("common.error_with_file", { file: file.name, error: res.error || t("common.install_failed") }), "error");
       }
     }
     if (total > 0) {
       renderGlobal();
       renderMods();
-      const unit = total === 1 ? "file" : "files";
-      const detail = skipped ? `${total} ${unit}, ${skipped} skipped` : `${total} ${unit}`;
-      const label = successSources === 1 && lastSuccessName ? `Installed ${lastSuccessName} (${detail})` : `Installed ${detail}`;
+      const detail = installSummaryText(total, skipped);
+      const label =
+        successSources === 1 && lastSuccessName
+          ? t("common.installed_named_summary", { name: lastSuccessName, detail })
+          : t("common.installed_summary", { detail });
       showToast(label, "success");
     }
   }
@@ -3214,33 +3409,50 @@
         };
         state.data = res.state;
       } else {
-        showToast(`${base}: ${res.error || "Install failed"}`, "error");
+        showToast(t("common.error_with_file", { file: base, error: res.error || t("common.install_failed") }), "error");
       }
     }
     if (total > 0) {
       renderGlobal();
       renderMods();
-      const unit = total === 1 ? "file" : "files";
-      const detail = skipped ? `${total} ${unit}, ${skipped} skipped` : `${total} ${unit}`;
-      const label = successSources === 1 && lastSuccessName ? `Installed ${lastSuccessName} (${detail})` : `Installed ${detail}`;
+      const detail = installSummaryText(total, skipped);
+      const label =
+        successSources === 1 && lastSuccessName
+          ? t("common.installed_named_summary", { name: lastSuccessName, detail })
+          : t("common.installed_summary", { detail });
       showToast(label, "success");
     }
   }
 
   window.__viseEvent = (event, payload) => {
+    if (event === "i18n" && payload && payload.active) {
+      if (i18n) {
+        i18n.setBundle(payload);
+        i18n.applyStaticDom(document);
+      }
+      if (state.data) applyLocaleUI();
+      return;
+    }
     if (event === "state" && payload) {
+      const prevLang = state.data && state.data.settings && state.data.settings.language;
+      const nextLang = payload.settings && payload.settings.language;
+      const prevActiveId = state.data && state.data.active_id;
       state.data = payload;
+      if (i18n && !i18n.isReady()) return;
       renderGlobal();
+      if (prevLang !== nextLang && prevActiveId === payload.active_id) return;
       refreshActivePage();
     } else if (event === "busy" && payload && state.data) {
       state.data.busy = payload.busy;
       state.data.busy_label = payload.label;
+      state.data.busy_key = payload.key || "";
+      state.data.busy_vars = payload.vars || null;
       renderGlobal();
     } else if (event === "activity" && payload && state.data) {
       state.data.activity = [...(state.data.activity || []), payload].slice(-250);
       renderActivity();
     } else if (event === "toast" && payload) {
-      showToast(payload.message, payload.tone || "info");
+      showToast(resolveToastPayload(payload), payload.tone || "info");
     } else if (event === "antivirus_blocked" && payload) {
       showAntivirusHelp(payload);
     } else if (event === "hub_installed" && payload) {
@@ -3364,7 +3576,7 @@
       }
     };
     $("#ob-next").onclick = () => {
-      if (state.onboardingStep < ONBOARDING_STEPS.length - 1) {
+      if (state.onboardingStep < getOnboardingSteps().length - 1) {
         state.onboardingStep += 1;
         tickSound(540);
         renderOnboarding();
@@ -3399,11 +3611,8 @@
       renderGlobal();
       renderMods();
       if (res.installed && res.installed.length) {
-        const count = res.installed.length;
-        const unit = count === 1 ? "file" : "files";
-        const skip = Number(res.skipped_count || 0);
-        const detail = skip ? `${count} ${unit}, ${skip} skipped` : `${count} ${unit}`;
-        showToast(`Installed ${detail}`, "success");
+        const detail = installSummaryText(res.installed.length, Number(res.skipped_count || 0));
+        showToast(t("common.installed_summary", { detail }), "success");
       }
       if (res.errors && res.errors.length) showToast(res.errors[0], "error");
     };
@@ -3513,7 +3722,7 @@
         renderMods();
       } else {
         renderMods();
-        showToast((res && res.error) || "Toggle failed", "error");
+        showToast((res && res.error) || t("mods.toggle_failed"), "error");
       }
     });
     $("#mod-list").addEventListener("click", (e) => {
@@ -3558,7 +3767,7 @@
         renderPresets();
       } else {
         input.checked = !input.checked;
-        showToast(res.error || "Failed to update preset", "error");
+        showToast(res.error || t("mods.preset_update_failed"), "error");
       }
     });
 
@@ -3614,8 +3823,8 @@
     $("#btn-export-bundle").onclick = async () => {
       const res = await callApi("export_support_bundle");
       if (res.cancelled) return;
-      if (res.ok) showToast(`Exported ${res.filename}`, "success");
-      else showToast(res.error || "Export failed", "error");
+      if (res.ok) showToast(t("logs.exported", { filename: res.filename }), "success");
+      else showToast(res.error || t("profiles.export_failed"), "error");
     };
 
     // Full-window drag & drop
@@ -3686,7 +3895,7 @@
 
     window.addEventListener("gamepadconnected", (e) => {
       const kind = detectControllerKind(e.gamepad);
-      showToast(`${kind === "ps" ? "PlayStation" : "Controller"} connected — LB/RB or D-pad to navigate`, "info");
+      showToast(t(kind === "ps" ? "gamepad.connected_ps" : "gamepad.connected_xbox"), "info");
       startGamepadPolling();
     });
     window.addEventListener("gamepaddisconnected", () => {
@@ -3814,7 +4023,14 @@
     await setupTauriListeners();
     bindEvents();
     $("#page-play").classList.add("initial-boot");
-    const initial = await callApi("get_state");
+    const [initial, bundle] = await Promise.all([
+      callApi("get_state"),
+      callApi("get_i18n"),
+    ]);
+    if (i18n && bundle && bundle.active) {
+      i18n.setBundle(bundle);
+      i18n.applyStaticDom(document);
+    }
     if (initial && initial.app) {
       state.data = initial;
       renderGlobal();

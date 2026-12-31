@@ -22,40 +22,40 @@
         <span class="brand-ver" id="app-version" data-tauri-drag-region>1.2.0</span>
       </div>
 
-      <nav class="top-nav" id="top-nav" aria-label="Primary navigation">
-        <button type="button" class="keycap" id="nav-prev" title="Previous page (Q)">Q</button>
+      <nav class="top-nav" id="top-nav" aria-label="Primary navigation" data-i18n-aria-label="nav.aria">
+        <button type="button" class="keycap" id="nav-prev" title="Previous page (Q)" data-i18n-title="nav.prev_title">Q</button>
         <div class="nav-tabs" id="nav-tabs">
-          <button type="button" class="nav-tab active" data-page="play">Play</button>
+          <button type="button" class="nav-tab active" data-page="play" data-i18n="nav.play">Play</button>
           <button type="button" class="nav-tab" data-page="mods">
-            Mods<sup class="tab-sup" id="sup-mods" hidden>0</sup><sup class="tab-sup" id="sup-hub" title="Hub updates" hidden></sup><span class="tab-warn-dot" id="dot-conflicts" hidden></span>
+            <span data-i18n="nav.mods">Mods</span><sup class="tab-sup" id="sup-mods" hidden>0</sup><sup class="tab-sup" id="sup-hub" title="Hub updates" data-i18n-title="nav.hub_updates_title" hidden></sup><span class="tab-warn-dot" id="dot-conflicts" hidden></span>
           </button>
-          <button type="button" class="nav-tab" data-page="profiles">Profiles</button>
+          <button type="button" class="nav-tab" data-page="profiles" data-i18n="nav.profiles">Profiles</button>
           <button type="button" class="nav-tab" data-page="config">
-            Config<span class="tab-dirty-dot" id="dot-dirty" hidden></span>
+            <span data-i18n="nav.config">Config</span><span class="tab-dirty-dot" id="dot-dirty" hidden></span>
           </button>
-          <button type="button" class="nav-tab" data-page="logs">Logs</button>
+          <button type="button" class="nav-tab" data-page="logs" data-i18n="nav.logs">Logs</button>
           <span class="nav-underline" id="nav-underline" aria-hidden="true"></span>
         </div>
-        <button type="button" class="keycap" id="nav-next" title="Next page (E)">E</button>
+        <button type="button" class="keycap" id="nav-next" title="Next page (E)" data-i18n-title="nav.next_title">E</button>
       </nav>
 
       <div class="tb-right">
         <div class="tb-drag-spacer"></div>
-        <button type="button" class="tb-util-btn" id="btn-activity" title="Activity log">
+        <button type="button" class="tb-util-btn" id="btn-activity" title="Activity log" data-i18n-title="nav.activity_title">
           <svg class="ic ic-16" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
           <span class="util-pulse" id="activity-pulse" hidden></span>
         </button>
-        <button type="button" class="tb-util-btn" id="btn-open-prefs" title="Preferences">
+        <button type="button" class="tb-util-btn" id="btn-open-prefs" title="Preferences" data-i18n-title="nav.preferences_title">
           <svg class="ic ic-16" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
         </button>
         <span class="tb-sep"></span>
-        <button type="button" class="win-btn" id="win-min" title="Minimize" aria-label="Minimize">
+        <button type="button" class="win-btn" id="win-min" title="Minimize" aria-label="Minimize" data-i18n-title="win.minimize" data-i18n-aria-label="win.minimize">
           <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
         </button>
-        <button type="button" class="win-btn" id="win-max" title="Maximize" aria-label="Maximize">
+        <button type="button" class="win-btn" id="win-max" title="Maximize" aria-label="Maximize" data-i18n-title="win.maximize" data-i18n-aria-label="win.maximize">
           <svg class="ic ic-12" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1"/></svg>
         </button>
-        <button type="button" class="win-btn win-close" id="win-close" title="Close" aria-label="Close">
+        <button type="button" class="win-btn win-close" id="win-close" title="Close" aria-label="Close" data-i18n-title="win.close" data-i18n-aria-label="win.close">
           <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -65,11 +65,11 @@
     <div class="self-update-strip" id="self-update-banner" hidden>
       <div class="sus-left">
         <span class="status-dot accent"></span>
-        <span id="self-update-text">VISE Manager update ready</span>
+        <span id="self-update-text" data-i18n="self_update.ready">VISE Manager update ready</span>
       </div>
       <div class="sus-right">
-        <button type="button" class="btn-outline btn-xs" id="btn-apply-self-update">Update &amp; Restart</button>
-        <button type="button" class="icon-btn" id="btn-dismiss-self-update" title="Dismiss">
+        <button type="button" class="btn-outline btn-xs" id="btn-apply-self-update" data-i18n="self_update.update_restart">Update &amp; Restart</button>
+        <button type="button" class="icon-btn" id="btn-dismiss-self-update" title="Dismiss" data-i18n-title="self_update.dismiss">
           <svg class="ic ic-13" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -82,23 +82,23 @@
         <!-- Empty First-Run Paged Stepper (only shown when 0 installations exist) -->
         <div class="onboarding-wrap" id="onboarding-wrap" hidden>
           <div class="onboarding-card">
-            <div class="ob-kicker" id="ob-kicker">STEP 1 OF 3</div>
-            <h1 class="ob-title" id="ob-title">Connect your GTA VI runner</h1>
-            <p class="ob-desc" id="ob-desc">Choose your VIctory/Bogdy, VODKA, Darner, ReVictory, or custom GTA VI runner folder. VISE Manager detects existing mods and configs automatically.</p>
+            <div class="ob-kicker" id="ob-kicker" data-i18n="ob.step1.kicker">STEP 1 OF 3</div>
+            <h1 class="ob-title" id="ob-title" data-i18n="ob.step1.title">Connect your GTA VI runner</h1>
+            <p class="ob-desc" id="ob-desc" data-i18n="ob.step1.desc">Select your VIctory/Bogdy, VODKA, Darner, ReVictory, or custom GTA VI runner folder. Existing mods, scripts, and vise.ini stay intact.</p>
             <div class="ob-actions" id="ob-actions">
               <button type="button" class="cta-primary" id="btn-ob-add">
                 <svg class="ic ic-16" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                Select Runner Folder
+                <span data-i18n="ob.step1.cta">Select Runner Folder</span>
               </button>
             </div>
             <div class="ob-pager">
-              <button type="button" class="ob-nav-btn" id="ob-prev">Back</button>
+              <button type="button" class="ob-nav-btn" id="ob-prev" data-i18n="common.back">Back</button>
               <div class="ob-dots" id="ob-dots">
                 <button type="button" class="ob-dot active" data-step="0" aria-label="Step 1"></button>
                 <button type="button" class="ob-dot" data-step="1" aria-label="Step 2"></button>
                 <button type="button" class="ob-dot" data-step="2" aria-label="Step 3"></button>
               </div>
-              <button type="button" class="ob-nav-btn" id="ob-next">Next</button>
+              <button type="button" class="ob-nav-btn" id="ob-next" data-i18n="common.next">Next</button>
             </div>
           </div>
         </div>
@@ -109,18 +109,18 @@
 
           <aside class="play-panel">
             <div class="panel-head">
-              <h2>Installations</h2>
+              <h2 data-i18n="play.installations">Installations</h2>
               <div class="panel-head-actions">
-                <button type="button" class="text-btn" id="btn-rescan">Rescan</button>
-                <button type="button" class="text-btn accent-link" id="btn-add-folder">+ Add Folder</button>
+                <button type="button" class="text-btn" id="btn-rescan" data-i18n="play.rescan">Rescan</button>
+                <button type="button" class="text-btn accent-link" id="btn-add-folder" data-i18n="play.add_folder">+ Add Folder</button>
               </div>
             </div>
 
-            <div class="install-menu" id="install-menu" role="listbox" aria-label="Detected installations"></div>
+            <div class="install-menu" id="install-menu" role="listbox" aria-label="Detected installations" data-i18n-aria-label="play.detected_aria"></div>
 
             <button type="button" class="update-all-bar" id="btn-update-all" hidden>
               <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>
-              <span id="btn-update-all-label">Update All Installations</span>
+              <span id="btn-update-all-label" data-i18n="play.update_all">Update All Installations</span>
             </button>
 
             <div class="quick-stats" id="quick-stats"></div>
@@ -133,49 +133,49 @@
         <div class="inner-wrap">
           <div class="inner-head">
             <div>
-              <h1>Mods</h1>
-              <p class="inner-sub" id="mods-sub">Manage installed plugins and Luau scripts.</p>
+              <h1 data-i18n="mods.title">Mods</h1>
+              <p class="inner-sub" id="mods-sub" data-i18n="mods.sub_default">Manage installed plugins and Luau scripts.</p>
               <p class="inner-sub" id="hub-source" hidden></p>
             </div>
             <div class="inner-head-actions" id="installed-actions">
-              <button type="button" class="btn-outline" id="btn-open-mods-folder">Open Folder</button>
-              <button type="button" class="btn-white" id="btn-browse-mod">+ Install Mod</button>
+              <button type="button" class="btn-outline" id="btn-open-mods-folder" data-i18n="mods.open_folder">Open Folder</button>
+              <button type="button" class="btn-white" id="btn-browse-mod" data-i18n="mods.install_mod">+ Install Mod</button>
             </div>
           </div>
 
-          <div class="sub-tabs view-switch" id="mods-view" role="group" aria-label="Mods view">
-            <button type="button" class="sub-tab active" data-view="installed" aria-pressed="true">Installed</button>
-            <button type="button" class="sub-tab" data-view="hub" aria-pressed="false">Hub</button>
+          <div class="sub-tabs view-switch" id="mods-view" role="group" aria-label="Mods view" data-i18n-aria-label="mods.view_aria">
+            <button type="button" class="sub-tab active" data-view="installed" aria-pressed="true" data-i18n="mods.view_installed">Installed</button>
+            <button type="button" class="sub-tab" data-view="hub" aria-pressed="false" data-i18n="mods.view_hub">Hub</button>
           </div>
           <div id="installed-panel" class="mods-panel">
           <div class="sub-toolbar">
             <div class="sub-tabs" id="mods-filter">
-              <button type="button" class="sub-tab active" data-filter="all">All</button>
-              <button type="button" class="sub-tab" data-filter="user">User Mods</button>
-              <button type="button" class="sub-tab" data-filter="script">Scripts</button>
-              <button type="button" class="sub-tab" data-filter="assets">Models &amp; Assets</button>
-              <button type="button" class="sub-tab" data-filter="core">Core VISE</button>
-              <button type="button" class="sub-tab" data-filter="patches">Patches</button>
+              <button type="button" class="sub-tab active" data-filter="all" data-i18n="mods.filter_all">All</button>
+              <button type="button" class="sub-tab" data-filter="user" data-i18n="mods.filter_user">User Mods</button>
+              <button type="button" class="sub-tab" data-filter="script" data-i18n="mods.filter_script">Scripts</button>
+              <button type="button" class="sub-tab" data-filter="assets" data-i18n="mods.filter_assets">Models &amp; Assets</button>
+              <button type="button" class="sub-tab" data-filter="core" data-i18n="mods.filter_core">Core VISE</button>
+              <button type="button" class="sub-tab" data-filter="patches" data-i18n="mods.filter_patches">Patches</button>
             </div>
             <div class="mods-right-tools">
               <div class="search-wrap">
                 <svg class="ic ic-14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-                <input type="text" id="mods-search" placeholder="Search mods, packages, and assets..." autocomplete="off">
+                <input type="text" id="mods-search" placeholder="Search mods, packages, and assets..." data-i18n-placeholder="mods.search_placeholder" autocomplete="off">
               </div>
             </div>
           </div>
 
           <div id="patch-panel" hidden>
-            <div class="inner-foot"><span>XML tuning presets &middot; mods/patches/ &amp; packages/</span>
-              <button type="button" class="text-btn" id="btn-open-presets-folder">Open Mods Folder</button>
+            <div class="inner-foot"><span data-i18n="mods.patches_hint">XML tuning presets · mods/patches/ &amp; packages/</span>
+              <button type="button" class="text-btn" id="btn-open-presets-folder" data-i18n="mods.open_mods_folder">Open Mods Folder</button>
             </div>
           <div class="conflict-strip" id="conflict-card" hidden>
             <div class="conflict-head" id="conflict-toggle">
               <div class="conflict-title">
                 <svg class="ic ic-16" viewBox="0 0 24 24"><path d="m10.29 3.86-8.48 14.7A2 2 0 0 0 3.53 21h16.94a2 2 0 0 0 1.72-2.44l-8.48-14.7a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
-                <span id="conflict-summary">Overlapping patches detected</span>
+                <span id="conflict-summary" data-i18n="mods.conflicts_detected">Overlapping patches detected</span>
               </div>
-              <button type="button" class="text-btn" id="btn-toggle-conflicts">Inspect</button>
+              <button type="button" class="text-btn" id="btn-toggle-conflicts" data-i18n="common.inspect">Inspect</button>
             </div>
             <div class="conflict-list" id="conflict-list" hidden></div>
           </div>
@@ -188,35 +188,35 @@
           <div id="hub-panel" class="mods-panel" hidden>
           <div class="sub-toolbar">
             <div class="search-wrap">
-              <input type="search" id="hub-search" aria-label="Search Hub" placeholder="Search mods..." autocomplete="off">
+              <input type="search" id="hub-search" aria-label="Search Hub" placeholder="Search mods..." data-i18n-aria-label="hub.search_aria" data-i18n-placeholder="hub.search_placeholder" autocomplete="off">
             </div>
               <div class="hub-controls" id="hub-controls">
-                <select class="ctrl-input ctrl-xs" id="hub-category" aria-label="Category">
-                  <option value="">All Categories</option>
-                  <option value="scripts">Scripts</option>
-                  <option value="plugins">Plugins</option>
-                  <option value="tuning">Tuning</option>
-                  <option value="vehicles">Vehicles</option>
-                  <option value="presets">Presets</option>
-                  <option value="textures">Textures</option>
-                  <option value="ui">UI</option>
-                  <option value="gameplay">Gameplay</option>
-                  <option value="tools">Tools</option>
+                <select class="ctrl-input ctrl-xs" id="hub-category" aria-label="Category" data-i18n-aria-label="hub.category_aria">
+                  <option value="" data-i18n="hub.cat_all">All Categories</option>
+                  <option value="scripts" data-i18n="hub.cat_scripts">Scripts</option>
+                  <option value="plugins" data-i18n="hub.cat_plugins">Plugins</option>
+                  <option value="tuning" data-i18n="hub.cat_tuning">Tuning</option>
+                  <option value="vehicles" data-i18n="hub.cat_vehicles">Vehicles</option>
+                  <option value="presets" data-i18n="hub.cat_presets">Presets</option>
+                  <option value="textures" data-i18n="hub.cat_textures">Textures</option>
+                  <option value="ui" data-i18n="hub.cat_ui">UI</option>
+                  <option value="gameplay" data-i18n="hub.cat_gameplay">Gameplay</option>
+                  <option value="tools" data-i18n="hub.cat_tools">Tools</option>
                 </select>
-                <select class="ctrl-input ctrl-xs" id="hub-type" aria-label="Format">
-                  <option value="">All Formats</option>
-                  <option value="script">Luau</option>
-                  <option value="plugin">ASI</option>
-                  <option value="preset">Patch</option>
-                  <option value="texture">Texture</option>
-                  <option value="pack">ZIP</option>
+                <select class="ctrl-input ctrl-xs" id="hub-type" aria-label="Format" data-i18n-aria-label="hub.type_aria">
+                  <option value="" data-i18n="hub.type_all">All Formats</option>
+                  <option value="script" data-i18n="hub.type_script">Luau</option>
+                  <option value="plugin" data-i18n="hub.type_plugin">ASI</option>
+                  <option value="preset" data-i18n="hub.type_preset">Patch</option>
+                  <option value="texture" data-i18n="hub.type_texture">Texture</option>
+                  <option value="pack" data-i18n="hub.type_pack">ZIP</option>
                 </select>
-                <select class="ctrl-input ctrl-xs" id="hub-sort" aria-label="Sort">
-                  <option value="trending">Trending</option>
-                  <option value="updated">Updated</option>
-                  <option value="downloads">Downloads</option>
+                <select class="ctrl-input ctrl-xs" id="hub-sort" aria-label="Sort" data-i18n-aria-label="hub.sort_aria">
+                  <option value="trending" data-i18n="hub.sort_trending">Trending</option>
+                  <option value="updated" data-i18n="hub.sort_updated">Updated</option>
+                  <option value="downloads" data-i18n="hub.sort_downloads">Downloads</option>
                 </select>
-                <button type="button" class="icon-btn" id="btn-hub-refresh" title="Refresh catalog">
+                <button type="button" class="icon-btn" id="btn-hub-refresh" title="Refresh catalog" data-i18n-title="hub.refresh_title">
                   <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
                 </button>
               </div>
@@ -232,19 +232,19 @@
         <div class="inner-wrap">
           <div class="inner-head">
             <div>
-              <h1>Profiles</h1>
+              <h1 data-i18n="profiles.title">Profiles</h1>
               <p class="inner-sub" id="profiles-sub"></p>
             </div>
             <div class="inner-head-actions" id="library-actions"></div>
           </div>
           <div class="sub-toolbar">
-            <div class="sub-tabs view-switch" id="profiles-view" role="group" aria-label="Profiles view">
-              <button type="button" class="sub-tab active" data-view="profiles" aria-pressed="true">Profiles</button>
-              <button type="button" class="sub-tab" data-view="saves" aria-pressed="false">Saves</button>
+            <div class="sub-tabs view-switch" id="profiles-view" role="group" aria-label="Profiles view" data-i18n-aria-label="profiles.view_aria">
+              <button type="button" class="sub-tab active" data-view="profiles" aria-pressed="true" data-i18n="profiles.view_profiles">Profiles</button>
+              <button type="button" class="sub-tab" data-view="saves" aria-pressed="false" data-i18n="profiles.view_saves">Saves</button>
             </div>
             <span id="library-status" role="status"></span>
           </div>
-          <div class="scroll-region" id="library-list" role="region" aria-label="Profiles and saves"></div>
+          <div class="scroll-region" id="library-list" role="region" aria-label="Profiles and saves" data-i18n-aria-label="profiles.region_aria"></div>
         </div>
       </section>
 
@@ -253,20 +253,20 @@
         <div class="inner-wrap">
           <div class="inner-head">
             <div>
-              <h1>Configuration</h1>
-              <p class="inner-sub" id="config-sub">Edit <code>vise.ini</code> without losing comments or formatting.</p>
+              <h1 data-i18n="cfg.title">Configuration</h1>
+              <p class="inner-sub" id="config-sub"><span data-i18n="cfg.sub_prefix">Edit </span><code>vise.ini</code><span data-i18n="cfg.sub_suffix"> without losing comments or formatting.</span></p>
             </div>
             <div class="inner-head-actions">
-              <button type="button" class="btn-outline" id="btn-open-ini-ext">Open Externally</button>
-              <button type="button" class="btn-outline" id="btn-config-revert" hidden>Revert</button>
-              <button type="button" class="btn-white" id="btn-config-save" hidden>Save Changes</button>
+              <button type="button" class="btn-outline" id="btn-open-ini-ext" data-i18n="cfg.open_externally">Open Externally</button>
+              <button type="button" class="btn-outline" id="btn-config-revert" data-i18n="cfg.revert" hidden>Revert</button>
+              <button type="button" class="btn-white" id="btn-config-save" data-i18n="cfg.save_changes" hidden>Save Changes</button>
             </div>
           </div>
 
           <div class="sub-toolbar">
             <div class="sub-tabs" id="config-mode-tabs">
-              <button type="button" class="sub-tab active" data-subtab="guided">Guided</button>
-              <button type="button" class="sub-tab" data-subtab="raw">Raw vise.ini</button>
+              <button type="button" class="sub-tab active" data-subtab="guided" data-i18n="cfg.tab_guided">Guided</button>
+              <button type="button" class="sub-tab" data-subtab="raw" data-i18n="cfg.tab_raw">Raw vise.ini</button>
             </div>
             <span class="mono-path" id="raw-ini-path">vise.ini</span>
           </div>
@@ -276,7 +276,7 @@
           </div>
 
           <div class="raw-region subview" id="subview-raw">
-            <textarea class="code-editor" id="raw-ini-editor" spellcheck="false" placeholder="Select an installation to edit vise.ini"></textarea>
+            <textarea class="code-editor" id="raw-ini-editor" spellcheck="false" placeholder="Select an installation to edit vise.ini" data-i18n-placeholder="cfg.raw_placeholder"></textarea>
           </div>
         </div>
       </section>
@@ -286,34 +286,34 @@
         <div class="inner-wrap">
           <div class="inner-head">
             <div>
-              <h1>Diagnostic Logs</h1>
-              <p class="inner-sub">Inspect <code>vise.log</code> live or export a sanitized support bundle.</p>
+              <h1 data-i18n="logs.title">Diagnostic Logs</h1>
+              <p class="inner-sub"><span data-i18n="logs.sub_prefix">Inspect </span><code>vise.log</code><span data-i18n="logs.sub_suffix"> live or export a sanitized support bundle.</span></p>
             </div>
             <div class="inner-head-actions">
-              <button type="button" class="btn-white" id="btn-export-bundle">Export Support Bundle</button>
+              <button type="button" class="btn-white" id="btn-export-bundle" data-i18n="logs.export_bundle">Export Support Bundle</button>
             </div>
           </div>
 
           <div class="sub-toolbar">
             <div class="sub-tabs" id="logs-level-filter">
-              <button type="button" class="sub-tab active" data-level="ALL">All</button>
-              <button type="button" class="sub-tab" data-level="ERROR">Errors</button>
-              <button type="button" class="sub-tab" data-level="WARN">Warnings</button>
-              <button type="button" class="sub-tab" data-level="INFO">Info</button>
+              <button type="button" class="sub-tab active" data-level="ALL" data-i18n="logs.filter_all">All</button>
+              <button type="button" class="sub-tab" data-level="ERROR" data-i18n="logs.filter_errors">Errors</button>
+              <button type="button" class="sub-tab" data-level="WARN" data-i18n="logs.filter_warnings">Warnings</button>
+              <button type="button" class="sub-tab" data-level="INFO" data-i18n="logs.filter_info">Info</button>
             </div>
             <div class="logs-right-tools">
               <div class="search-wrap">
                 <svg class="ic ic-14" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-                <input type="text" id="logs-search" placeholder="Filter log entries..." autocomplete="off">
+                <input type="text" id="logs-search" placeholder="Filter log entries..." data-i18n-placeholder="logs.search_placeholder" autocomplete="off">
               </div>
-              <label class="inline-switch" title="Auto-refresh vise.log">
-                <span>Live</span>
+              <label class="inline-switch" title="Auto-refresh vise.log" data-i18n-title="logs.live_title">
+                <span data-i18n="logs.live">Live</span>
                 <span class="geo-switch">
                   <input type="checkbox" id="logs-live-toggle">
                   <span class="geo-track"></span>
                 </span>
               </label>
-              <button type="button" class="icon-btn" id="btn-reload-logs" title="Reload log">
+              <button type="button" class="icon-btn" id="btn-reload-logs" title="Reload log" data-i18n-title="logs.reload_title">
                 <svg class="ic ic-15" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
               </button>
             </div>
@@ -327,9 +327,9 @@
       <!-- Full-Window Architectural Drop Overlay -->
       <div class="drop-overlay" id="drop-overlay" hidden>
         <div class="drop-frame">
-          <div class="drop-kicker">DROP MODS TO INSTALL</div>
+          <div class="drop-kicker" data-i18n="drop.kicker">DROP MODS TO INSTALL</div>
           <h2 id="drop-overlay-title">VIctory / Bogdy v3.0.0</h2>
-          <p>.asi plugins · .luau scripts · .dgtex textures · .vpatch.json · streaming assets · .zip packs</p>
+          <p data-i18n="drop.desc">.asi plugins · .luau scripts · .dgtex textures · .vpatch.json · streaming assets · .zip packs</p>
         </div>
       </div>
     </main>
@@ -338,7 +338,7 @@
     <footer class="hud-bar">
       <div class="hud-left">
         <span class="hud-spinner" id="status-spinner" hidden></span>
-        <span class="hud-status" id="status-text">Ready</span>
+        <span class="hud-status" id="status-text" data-i18n="hud.ready">Ready</span>
         <span class="hud-sep">·</span>
         <button type="button" class="hud-link" data-external="https://vise.website">vise.website</button>
         <span class="hud-sep">·</span>
@@ -348,16 +348,16 @@
       </div>
       <div class="hud-prompts">
         <button type="button" class="hud-prompt" id="hud-secondary-hint" hidden>
-          <kbd id="hud-secondary-key">X</kbd><span id="hud-secondary-label">Action</span>
+          <kbd id="hud-secondary-key">X</kbd><span id="hud-secondary-label" data-i18n="hud.action">Action</span>
         </button>
         <button type="button" class="hud-prompt" id="hud-check-updates">
-          <kbd id="hud-check-key">F5</kbd><span>Check Updates</span>
+          <kbd id="hud-check-key">F5</kbd><span data-i18n="hud.check_updates">Check Updates</span>
         </button>
         <button type="button" class="hud-prompt" id="hud-primary-hint">
-          <kbd id="hud-primary-key">Enter</kbd><span id="hud-primary-label">Play</span>
+          <kbd id="hud-primary-key">Enter</kbd><span id="hud-primary-label" data-i18n="hud.play">Play</span>
         </button>
         <button type="button" class="hud-prompt" id="hud-back-hint" hidden>
-          <kbd id="hud-back-key">Esc</kbd><span>Back</span>
+          <kbd id="hud-back-key">Esc</kbd><span data-i18n="hud.back">Back</span>
         </button>
       </div>
     </footer>
@@ -365,15 +365,15 @@
 
   <!-- Slide-Over Activity Drawer -->
   <div class="backdrop" id="drawer-backdrop" hidden></div>
-  <aside class="drawer" id="activity-drawer" aria-label="Activity">
+  <aside class="drawer" id="activity-drawer" aria-label="Activity" data-i18n-aria-label="drawer.title">
     <div class="drawer-head">
       <div>
-        <h3>Activity</h3>
-        <span class="drawer-sub" id="drawer-status">Idle</span>
+        <h3 data-i18n="drawer.title">Activity</h3>
+        <span class="drawer-sub" id="drawer-status" data-i18n="busy.idle">Idle</span>
       </div>
       <div class="drawer-actions">
-        <button type="button" class="text-btn" id="btn-clear-activity">Clear</button>
-        <button type="button" class="icon-btn" id="btn-close-drawer" aria-label="Close">
+        <button type="button" class="text-btn" id="btn-clear-activity" data-i18n="common.clear">Clear</button>
+        <button type="button" class="icon-btn" id="btn-close-drawer" aria-label="Close" data-i18n-aria-label="common.close">
           <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -385,8 +385,8 @@
   <div class="modal-backdrop" id="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true">
       <div class="modal-head">
-        <h3 id="modal-title">Dialog</h3>
-        <button type="button" class="icon-btn" id="modal-close" aria-label="Close">
+        <h3 id="modal-title" data-i18n="modal.default_title">Dialog</h3>
+        <button type="button" class="icon-btn" id="modal-close" aria-label="Close" data-i18n-aria-label="common.close">
           <svg class="ic ic-14" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
@@ -398,6 +398,7 @@
   <!-- Toast Stack -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
+  <script src="i18n.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
