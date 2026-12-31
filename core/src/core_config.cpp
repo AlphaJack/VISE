@@ -298,6 +298,7 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
 
     CoreConfig parsed{};
     Section active_section = Section::vise;
+    bool header_seen = false;
     std::size_t offset = 0u;
     std::size_t line_number = 0u;
     // A bad `key = value` line is skipped, not fatal: one typo must not reset the rest.
@@ -345,6 +346,7 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 active_section = Section::tracer;
             else
                 return make_error(line_number, "unsupported section '[" + std::string(section) + "]'");
+            header_seen = true;
             continue;
         }
 
@@ -598,6 +600,12 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
         } else if (key == "max_scripts" || key == "max_source_bytes" || key == "max_storage_bytes" ||
                    key == "max_memory_bytes") {
             // Luau plugin limits, validated by that plugin's own parser.
+            continue;
+        } else if (key == "menu_window" || key == "lock_game_input") {
+            // VISE Menu keys, validated by that plugin's own parser. It reads lock_game_input
+            // through the Win32 profile API, which has no implicit section.
+            if (key == "lock_game_input" && !header_seen)
+                note(line_number, "lock_game_input has no effect without a [vise] header above it");
             continue;
         } else {
             note(line_number, "unknown key '" + std::string(raw_key) + "'");

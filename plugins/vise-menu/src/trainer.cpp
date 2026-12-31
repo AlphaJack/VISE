@@ -18,6 +18,7 @@
 #include "world_poi_catalog.hpp"
 
 #include <vise/update_reminder.hpp>
+#include <vise/vise_ini_path.hpp>
 #include <vise_story.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -11674,11 +11675,11 @@ void vise_ini_module_anchor() noexcept {}
 {
     const std::filesystem::path module = module_file_path(
         reinterpret_cast<const void*>(&vise_ini_module_anchor));
-    const std::filesystem::path executable = module_file_path(nullptr);
     std::vector<std::filesystem::path> candidates;
-    if (!executable.empty() && !executable.parent_path().empty()) {
-        candidates.push_back(executable.parent_path() / L"vise.ini");
+    if (auto ini = vise::core::find_vise_ini_path(); !ini.empty()) {
+        candidates.push_back(std::move(ini));
     }
+    // Last resort: the folder above plugins/, for a loader that runs this plugin without vise_core.dll.
     if (is_vise_menu_filename(module)) {
         const std::filesystem::path plugins = module.parent_path();
         if (!plugins.empty() && !plugins.parent_path().empty()) {

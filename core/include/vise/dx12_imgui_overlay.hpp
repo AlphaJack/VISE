@@ -487,7 +487,7 @@ public:
         bool enable_insert_toggle = true;
         bool enable_f2_toggle = true;
         bool use_default_window = true;
-        // Used when vise.ini is absent. A vise.ini next to the host wins.
+        // Used when vise.ini is absent. A vise.ini in the VISE root wins.
         FrameGenCompatMode frame_gen_compat = FrameGenCompatMode::automatic;
         // True when an in-process DX12 overlay consumer (e.g. ViceHook/Kerosene
         // or a native HUD callback) is active so `auto` mode keeps it visible.
