@@ -431,6 +431,22 @@ int main(int argc, char** argv) {
             FreeLibrary(mod);
             return fail("missing vise_menu_get_ext_v1 export");
         }
+        // vise_core finds these two by name, so a rename would only show in the game.
+        using Dx12FlagFn = bool(VISE_CALL*)();
+        const auto install_pending =
+            reinterpret_cast<Dx12FlagFn>(GetProcAddress(mod, "vise_menu_dx12_install_pending"));
+        const auto dx12_required =
+            reinterpret_cast<Dx12FlagFn>(GetProcAddress(mod, "vise_menu_dx12_required"));
+        if (install_pending == nullptr || dx12_required == nullptr) {
+            session.stop();
+            FreeLibrary(mod);
+            return fail("missing DX12 hook exports");
+        }
+        if (install_pending() || dx12_required()) {
+            session.stop();
+            FreeLibrary(mod);
+            return fail("a menu without an overlay reports a DX12 hook to vise_core");
+        }
         const vise_menu_ext_v1* ext = get_ext();
         if (ext == nullptr || ext->abi_minor < 3 ||
             ext->size < sizeof(vise_menu_ext_v1) ||
