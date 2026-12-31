@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <utility>
 
 namespace vise::compat {
@@ -41,6 +42,8 @@ constexpr FontStyle kFonts[] = {
     {L"Georgia", DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL},                  // 5 serif
 };
 static_assert(std::size(kFonts) == CompatOverlayState::max_font + 1);
+
+std::atomic<bool> g_process_terminating{false};
 
 constexpr uint32_t kMaxPictureDim = 16384u;
 constexpr UINT kMaxTextureDim = 8192u;
@@ -2268,16 +2271,37 @@ struct ViceHookRaster::Impl {
     }
 };
 
+void vicehook_raster_note_process_terminating() noexcept
+{
+    g_process_terminating.store(true, std::memory_order_release);
+}
+
 ViceHookRaster::~ViceHookRaster()
 {
+    if (g_process_terminating.load(std::memory_order_acquire)) {
+        // Windows has already ended the raster worker thread during ExitProcess.
+        // Taking mutex_ could deadlock if the worker held it, and releasing Direct2D
+        // tears down D3D10Warp on a shut-down thread pool (0xC000000D).
+        if (impl_) {
+            (void)new (std::nothrow) std::shared_ptr<Impl>(std::move(impl_));
+        }
+        if (thread_.joinable()) {
+            thread_.detach();
+        }
+        return;
+    }
     {
         std::lock_guard lock(mutex_);
         quit_ = true;
     }
     wake_.notify_all();
     // stop() joins; a thread still here at process exit is already gone.
-    if (thread_.joinable())
+    if (thread_.joinable()) {
+        if (impl_) {
+            (void)new (std::nothrow) std::shared_ptr<Impl>(std::move(impl_));
+        }
         thread_.detach();
+    }
 }
 
 bool ViceHookRaster::start(SinkFn sink, void* sink_ctx, ForegroundFn foreground)
