@@ -924,6 +924,8 @@ void VISE_CALL bridge_draw_text_ex(void*, float x, float y, const char* text,
 
 uint32_t VISE_CALL bridge_create_canvas(void*, uint32_t width, uint32_t height)
 {
+    if (current_external_hud_capture() != nullptr)
+        return external_hud_create_canvas(width, height);
     if (g_active_overlay == nullptr)
         return 0u;
     try {
@@ -937,6 +939,8 @@ int VISE_CALL bridge_update_canvas(void*, uint32_t canvas_id,
                                    const uint8_t* rgba, std::size_t byte_len,
                                    uint32_t stride_bytes)
 {
+    if (current_external_hud_capture() != nullptr)
+        return external_hud_update_canvas(canvas_id, rgba, byte_len, stride_bytes) ? 1 : 0;
     if (g_active_overlay == nullptr)
         return 0;
     try {
@@ -950,6 +954,9 @@ int VISE_CALL bridge_draw_canvas(void*, uint32_t canvas_id,
                                  float x, float y, float w, float h,
                                  float r, float g, float b, float a)
 {
+    if (auto* ext = current_external_hud_capture())
+        return external_hud_has_canvas(canvas_id) &&
+                       ext->record_image(canvas_id, x, y, w, h, 0, 0, 1, 1, r, g, b, a) ? 1 : 0;
     if (g_active_overlay == nullptr)
         return 0;
     try {
@@ -961,6 +968,10 @@ int VISE_CALL bridge_draw_canvas(void*, uint32_t canvas_id,
 
 void VISE_CALL bridge_destroy_canvas(void*, uint32_t canvas_id)
 {
+    if (current_external_hud_capture() != nullptr) {
+        external_hud_destroy_canvas(canvas_id);
+        return;
+    }
     if (g_active_overlay == nullptr)
         return;
     try {
