@@ -851,12 +851,15 @@ struct WeaponAttachmentRestorer {
             if (existing.weapon_key != weapon_key) {
                 continue;
             }
-            std::erase_if(existing.items, [&](const WeaponAttachmentItemState& st) noexcept {
-                if (st.spec.item_hash == att.item_hash) {
-                    return true;
+            std::erase_if(existing.items, [&](const WeaponAttachmentItemState& st) {
+                const bool same_item = (st.spec.item_hash == att.item_hash);
+                const bool same_slot =
+                    !same_item && is_specific_attachment_slot(att.slot_hash) &&
+                    st.spec.slot_hash == att.slot_hash;
+                if (same_slot && st.submitted && !st.done) {
+                    record_pending_cancel(weapon_key, st.spec.item_hash);
                 }
-                return is_specific_attachment_slot(att.slot_hash) &&
-                       st.spec.slot_hash == att.slot_hash;
+                return same_item || same_slot;
             });
             if (existing.items.size() < kMaxWeaponAttachments) {
                 existing.items.push_back(WeaponAttachmentItemState{att, false, false});
@@ -882,7 +885,9 @@ struct WeaponAttachmentRestorer {
             submit_fn = keep_fn;
             ped = owner;
         }
-        clear_pending_cancel(weapon_key, 0u);
+        for (const WeaponAttachment& att : attachments) {
+            clear_pending_cancel(weapon_key, att.item_hash);
+        }
         if (reselect_when_done) {
             clear_reselect_flags();
         }
@@ -896,6 +901,19 @@ struct WeaponAttachmentRestorer {
         }
         for (auto& existing : pending) {
             if (existing.weapon_key == weapon_key) {
+                for (const auto& prev_item : existing.items) {
+                    if (!prev_item.submitted || prev_item.done) {
+                        continue;
+                    }
+                    const bool kept = std::any_of(
+                        attachments.begin(), attachments.end(),
+                        [&](const WeaponAttachment& a) noexcept {
+                            return a.item_hash == prev_item.spec.item_hash;
+                        });
+                    if (!kept) {
+                        record_pending_cancel(weapon_key, prev_item.spec.item_hash);
+                    }
+                }
                 existing = std::move(next);
                 return;
             }
@@ -921,6 +939,11 @@ struct WeaponAttachmentRestorer {
         const int32_t inv_id =
             inv.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
 
+        // Shared per-tick transaction budget covering cancellation unequips,
+        // child equips (INVENTORY_EQUIP_ITEM_WITH_GUID -> 0x02ED7000), and new
+        // child grants (SubmitAddItemTx -> 0x01B111B0).
+        std::size_t tx_ops_this_tick = 0u;
+
         // Clean up any in-flight attachment grants that arrived after the user
         // toggled them OFF or ran Strip All before AddItemTx completed.
         if (!pending_cancels.empty() && inv_id != -1 && inv_id != 0) {
@@ -932,15 +955,26 @@ struct WeaponAttachmentRestorer {
                     bool worn = false;
                     if (scarlett::find_inventory_child_guid(
                             inv, inv_id, wguid, c.item_hash, child_guid, &worn)) {
+                        bool unequip_ok = !worn;
                         if (worn) {
-                            (void)scarlett::set_wardrobe_guid_equipped(
+                            if (tx_ops_this_tick >= kMaxWeaponAttachmentGrantsPerTick) {
+                                // Budget exhausted this tick; keep record and retry next tick.
+                                continue;
+                            }
+                            ++tx_ops_this_tick;
+                            const int32_t unequip_tx = scarlett::set_wardrobe_guid_equipped(
                                 inv, inv_id, child_guid, false, kWeaponAttachmentAddReason);
+                            unequip_ok = scarlett::is_valid_inventory_tx(unequip_tx);
                         }
-                        (void)scarlett::remove_weapon_object_components(
+                        const bool obj_removed = scarlett::remove_weapon_object_components(
                             inv, ped, inv_id, wguid, current == c.weapon_key, {c.item_hash});
-                        result.any_completed = true;
-                        c.ticks_left = 0u;
-                        continue;
+                        if (unequip_ok || obj_removed) {
+                            result.any_completed = true;
+                        }
+                        if (unequip_ok) {
+                            c.ticks_left = 0u;
+                            continue;
+                        }
                     }
                 }
                 if (c.ticks_left > 0u) {
@@ -990,11 +1024,8 @@ struct WeaponAttachmentRestorer {
             return result;
         }
 
-        // Shared per-tick transaction budget covering both child equips
-        // (INVENTORY_EQUIP_ITEM_WITH_GUID -> 0x02ED7000) and new child grants
-        // (SubmitAddItemTx -> 0x01B111B0), scheduled round-robin across jobs and
-        // unfinished items so repeated invalid tx IDs cannot starve later attachments.
-        std::size_t tx_ops_this_tick = 0u;
+        // Continue sharing tx_ops_this_tick round-robin across jobs and unfinished
+        // items so repeated invalid tx IDs cannot starve later attachments.
         const std::size_t job_count = pending.size();
         const std::size_t job_start = (job_count > 0u) ? (next_job_index % job_count) : 0u;
         bool rotated_job = false;
@@ -2442,10 +2473,8 @@ void Trainer::on_script_tick(double dt_seconds) {
         } else {
             weapon_customizer_poll_timer_sec_ = 0.4;
             std::lock_guard<std::mutex> slk(state_mutex_);
-            if (weapon_customizer_refresh_delay_sec_ >= 0.0) {
-                weapon_customizer_refresh_delay_sec_ = -1.0;
-                weapon_customizer_dirty_ = true;
-            }
+            weapon_customizer_refresh_delay_sec_ = -1.0;
+            weapon_customizer_dirty_ = true;
         }
 
         const bool wardrobe_activity =

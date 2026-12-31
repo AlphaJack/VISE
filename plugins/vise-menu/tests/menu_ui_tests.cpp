@@ -19990,6 +19990,97 @@ void test_weapon_customizer_page_ui() {
     CHECK(comp_row != nullptr && comp_row->kind == RowKind::Toggle && !comp_row->bool_val);
     CHECK(fallback_row != nullptr && fallback_row->kind == RowKind::Toggle && !fallback_row->bool_val);
     CHECK(optic_row != nullptr && optic_row->kind == RowKind::Toggle && !optic_row->bool_val);
+
+    // Exercise stale-weapon guard via retained UI callbacks: swap the live held weapon
+    // after the page was built, then invoke both a toggle and Strip All. Neither may
+    // submit or remove attachments, and both must report "Weapon changed — refreshed".
+    struct StaleGuardMock {
+        vise::NativeHandle ped{0xCAFEu, 0x1u};
+        uint32_t live_weapon = 0x5875B5DCu; // Klose K17 (differs from displayed Schlamm DRX)
+        int equip_calls = 0;
+        int remove_calls = 0;
+        int submit_calls = 0;
+
+        static void log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t query_cap_fn(void*, vise_str_view_t, int32_t* out) {
+            if (out) *out = 1;
+            return VISE_OK;
+        }
+        static vise_status_t invoke_fn(void* ctx, uint64_t hash, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<StaleGuardMock*>(ctx);
+            nc->return_count = 0u;
+            if (hash == natives::hash::PLAYER_PED_ID || hash == natives::hash::GET_PLAYER_PED) {
+                nc->returns[0] = st->ped.lo;
+                nc->returns[1] = st->ped.hi;
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::DOES_ENTITY_EXIST) {
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_CURRENT_PED_WEAPON) {
+                if (nc->arg_count >= 3u && nc->args[2] != 0u) {
+                    *reinterpret_cast<uint32_t*>(nc->args[2]) = st->live_weapon;
+                }
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED) {
+                nc->returns[0] = static_cast<uint64_t>(static_cast<uint32_t>(0xC0000001u));
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::INVENTORY_EQUIP_ITEM_WITH_GUID) {
+                ++st->equip_calls;
+                nc->returns[0] = 0x00010000u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::REMOVE_WEAPON_OBJECT_COMPONENTS ||
+                       hash == natives::hash::REMOVE_WEAPON_OBJECT_COMPONENT) {
+                ++st->remove_calls;
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else {
+                nc->returns[0] = 0u;
+                nc->return_count = 1u;
+            }
+            return VISE_OK;
+        }
+    };
+
+    static StaleGuardMock* s_stale_mock = nullptr;
+    StaleGuardMock stale_mock{};
+    s_stale_mock = &stale_mock;
+    auto stale_submit = [](vise::NativeHandle, const uint64_t[2], uint32_t, uint32_t, uint32_t) noexcept -> bool {
+        if (s_stale_mock) ++s_stale_mock->submit_calls;
+        return true;
+    };
+
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &stale_mock;
+    host.log = &StaleGuardMock::log_fn;
+    host.query_capability = &StaleGuardMock::query_cap_fn;
+    host.invoke_native = &StaleGuardMock::invoke_fn;
+
+    std::vector<std::string> stale_toasts;
+    trainer.set_toast_sink([&](std::string msg) { stale_toasts.push_back(std::move(msg)); });
+    trainer.attach_host(&host);
+    TrainerTestAccess::set_inventory_child_submit_fn(trainer, stale_submit);
+
+    if (comp_row && comp_row->on_toggle) {
+        comp_row->on_toggle(true);
+    }
+    if (strip_row && strip_row->on_activate) {
+        strip_row->on_activate();
+    }
+    trainer.on_script_tick(0.016);
+    CHECK(stale_mock.submit_calls == 0);
+    CHECK(stale_mock.equip_calls == 0);
+    CHECK(stale_mock.remove_calls == 0);
+    CHECK(stale_toasts.size() >= 2u);
+    if (stale_toasts.size() >= 2u) {
+        CHECK(stale_toasts[0] == "Weapon changed — refreshed");
+        CHECK(stale_toasts[1] == "Weapon changed — refreshed");
+    }
+    s_stale_mock = nullptr;
+    trainer.shutdown_restore();
 }
 
 int main() {

@@ -6502,7 +6502,8 @@ std::vector<WeaponAttachment> capture_ped_weapon_attachments(const natives::Invo
         if (weapon_obj.valid()) {
             std::vector<uint32_t> candidates;
             for (const auto& child : inv_children) {
-                if (!child.is_ammo && child.item_hash != 0u) {
+                if (!child.is_ammo && child.item_hash != 0u &&
+                    std::find(candidates.begin(), candidates.end(), child.item_hash) == candidates.end()) {
                     candidates.push_back(child.item_hash);
                 }
             }
