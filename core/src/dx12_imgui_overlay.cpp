@@ -3311,10 +3311,10 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
     upload_heap.CreationNodeMask = 1u;
     upload_heap.VisibleNodeMask = 1u;
 
-    std::array<ComPtr<ID3D12Resource>, max_buffers> uploads{};
-    std::array<uint8_t*, max_buffers> mapped{};
+    std::array<ComPtr<ID3D12Resource>, frame_ring_size> uploads{};
+    std::array<uint8_t*, frame_ring_size> mapped{};
     const D3D12_RANGE read_none{0u, 0u};
-    for (uint32_t i = 0u; i < max_buffers; ++i) {
+    for (uint32_t i = 0u; i < frame_ring_size; ++i) {
         hr = device_->CreateCommittedResource(
             &upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploads[i]));
@@ -3345,7 +3345,7 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
     info.UserData = this;
     alloc_srv_descriptor(&info, &cpu, &gpu);
     if (cpu.ptr == 0u) {
-        for (uint32_t i = 0u; i < max_buffers; ++i) {
+        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
             if (mapped[i] != nullptr)
                 uploads[i]->Unmap(0u, nullptr);
         }
@@ -3456,7 +3456,7 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
     (void)frame_slot;
     return false;
 #else
-    if (!command_list_ || frame_slot >= max_buffers)
+    if (!command_list_ || frame_slot >= frame_ring_size)
         return false;
 
     bool recorded_commands = false;
@@ -3538,7 +3538,7 @@ bool Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
         auto it = retired_canvases_.begin();
         while (it != retired_canvases_.end()) {
             if (completed >= it->retire_fence) {
-                for (uint32_t i = 0u; i < max_buffers; ++i) {
+                for (uint32_t i = 0u; i < frame_ring_size; ++i) {
                     if (it->upload_buffers[i] && it->upload_mapped[i] != nullptr) {
                         it->upload_buffers[i]->Unmap(0u, nullptr);
                         it->upload_mapped[i] = nullptr;
@@ -3617,7 +3617,7 @@ void Dx12ImGuiOverlay::release_canvas_gpu_resources() noexcept
 {
     std::lock_guard<std::mutex> lock(canvas_mutex_);
     for (LiveCanvas& canvas : canvases_) {
-        for (uint32_t i = 0u; i < max_buffers; ++i) {
+        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
             if (canvas.upload_buffers[i] && canvas.upload_mapped[i] != nullptr) {
                 canvas.upload_buffers[i]->Unmap(0u, nullptr);
                 canvas.upload_mapped[i] = nullptr;
@@ -3633,7 +3633,7 @@ void Dx12ImGuiOverlay::release_canvas_gpu_resources() noexcept
         canvas.dirty = true;
     }
     for (RetiredCanvas& retired : retired_canvases_) {
-        for (uint32_t i = 0u; i < max_buffers; ++i) {
+        for (uint32_t i = 0u; i < frame_ring_size; ++i) {
             if (retired.upload_buffers[i] && retired.upload_mapped[i] != nullptr) {
                 retired.upload_buffers[i]->Unmap(0u, nullptr);
                 retired.upload_mapped[i] = nullptr;

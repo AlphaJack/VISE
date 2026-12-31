@@ -269,12 +269,14 @@ private:
 using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
 std::atomic<bool> g_iat_menu_open{false};
 std::atomic<bool> g_iat_filter_active{false};
+std::atomic<bool> g_iat_lock_game_input{false};
 std::atomic<GetAsyncKeyStateFn> g_orig_get_async_key_state{nullptr};
 
 SHORT WINAPI hooked_host_get_async_key_state(int vkey) {
     if (vkey >= 0 && g_iat_menu_open.load(std::memory_order_acquire)) {
         const bool filter = g_iat_filter_active.load(std::memory_order_acquire);
-        if (should_suppress_game_vk(static_cast<std::uint32_t>(vkey), true, filter)) {
+        if (should_suppress_game_vk(static_cast<std::uint32_t>(vkey), true, filter,
+                                    g_iat_lock_game_input.load(std::memory_order_acquire))) {
             return 0;
         }
     }
@@ -291,7 +293,8 @@ public:
         uninstall();
     }
 
-    void update(bool menu_open, bool filter_active) noexcept {
+    void update(bool menu_open, bool filter_active, bool lock_game_input = false) noexcept {
+        g_iat_lock_game_input.store(lock_game_input, std::memory_order_release);
         g_iat_menu_open.store(menu_open, std::memory_order_release);
         g_iat_filter_active.store(filter_active, std::memory_order_release);
     }
@@ -2295,7 +2298,8 @@ void OverlayD3D11::thread_main() {
             (void)ui_->apply_dev_actions(game_foreground);
         });
         const bool menu_open_now = ui_->is_open();
-        host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active());
+        host_key_guard.update(menu_open_now, menu_open_now && ui_->is_filter_active(),
+                              ui_->settings().lock_game_input);
         xinput.set_suppress_mask(gamepad_suppress_mask(menu_open_now, ui_->settings().lock_game_input));
         const bool hud_poll_due =
             (last_hud_poll == Clock::time_point{}) ||

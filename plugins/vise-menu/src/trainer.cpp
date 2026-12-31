@@ -1796,7 +1796,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     HoverPreviewSelection hover_selection{};
     if (menu_open_.load(std::memory_order_acquire) && !is_menu_search_active()) {
         std::lock_guard<std::mutex> lk(state_mutex_);
-        if (settings_.live_hover_previews) {
+        if (settings_.live_hover_previews && menu_open_.load(std::memory_order_acquire)) {
             hover_selection = hover_preview_selection_;
         }
     }
@@ -10122,6 +10122,9 @@ void Trainer::set_menu_input_state(bool menu_open, bool search_active) noexcept 
     // A bound row can pause with the menu already closed. Only an actual
     // close releases it. Retry a transient write failure on overlay frames.
     std::lock_guard<std::mutex> lk(state_mutex_);
+    if (!menu_open || search_active) {
+        hover_preview_selection_ = {};
+    }
     if ((was_open && !menu_open) || game_pause_.resume_pending()) {
         (void)game_pause_.set(false);
     }
@@ -10141,6 +10144,10 @@ void Trainer::set_open_menu_page(std::string_view page_id) {
     std::lock_guard<std::mutex> lk(state_mutex_);
     if (open_menu_page_ == page_id) {
         return;
+    }
+    if (hover_preview_selection_.target.kind == HoverPreviewKind::Weapon &&
+        !page_id.starts_with("weap_cat_")) {
+        hover_preview_selection_ = {};
     }
     open_menu_page_.assign(page_id.begin(), page_id.end());
 }
