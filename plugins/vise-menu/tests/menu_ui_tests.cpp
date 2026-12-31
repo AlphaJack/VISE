@@ -19869,6 +19869,74 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     trainer.shutdown_restore();
 }
 
+void test_weapon_customizer_page_ui() {
+    using namespace vise_menu;
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& r : page.rows) {
+            if (r.label == label) {
+                return &r;
+            }
+        }
+        return nullptr;
+    };
+
+    Trainer trainer;
+    {
+        const MenuPage weap_page = trainer.build_page("weapon");
+        const auto* cust_row = find_row(weap_page, "Customize Weapon");
+        CHECK(cust_row != nullptr);
+        if (cust_row) {
+            CHECK(cust_row->kind == RowKind::Submenu);
+            CHECK(cust_row->target_menu == "weap_customize");
+            CHECK(cust_row->right_text == "None");
+        }
+
+        const MenuPage empty_cust = trainer.build_page("weap_customize");
+        CHECK(empty_cust.id == "weap_customize");
+        CHECK(empty_cust.searchable);
+        CHECK(empty_cust.subtitle == "CUSTOMIZE WEAPON");
+        CHECK(find_row(empty_cust, "Rescan Weapon") != nullptr);
+        CHECK(find_row(empty_cust, "Acquire / Equip Weapon") != nullptr);
+    }
+
+    WeaponCustomizerSnapshot snap{};
+    snap.has_weapon = true;
+    snap.has_guid = true;
+    snap.has_object = true;
+    snap.weapon_key = 0x9FCAD864u;
+    snap.receiver_key = 0xB20F551Eu;
+    snap.weapon_name = "Schlamm DRX";
+    snap.options = {
+        {0x732A8F72u, 0xCD6D48B3u, 0xBF26DD9Fu, "Suppressor", "Muzzles & Suppressors", true, true, true},
+        {0xBCE722EEu, 0xCD6D48B3u, 0xBF26DD9Fu, "Compensator", "Muzzles & Suppressors", false, false, false},
+        {0x44441234u, 0xCD6D48B3u, 0xBF26DD9Fu, "Toggle view with ~INPUT_ACQUIRE_WEAPON_MOD~", "Muzzles & Suppressors", false, false, false},
+        {0x2A496CE7u, 0xFFA045CDu, 0xE86BF909u, "Micro Reflex", "Close Range", false, false, false},
+    };
+    trainer.set_weapon_customizer_snapshot_for_test(std::move(snap));
+
+    const MenuPage weap_page = trainer.build_page("weapon");
+    const auto* cust_row = find_row(weap_page, "Customize Weapon");
+    CHECK(cust_row != nullptr && cust_row->right_text == "Schlamm DRX");
+
+    const MenuPage cust = trainer.build_page("weap_customize");
+    CHECK(cust.subtitle == "Schlamm DRX (1 ON)");
+    const auto* strip_row = find_row(cust, "Strip All");
+    CHECK(strip_row != nullptr && strip_row->right_text == "1 ON");
+    CHECK(find_row(cust, "Refresh List") != nullptr);
+    CHECK(find_row(cust, "Muzzles & Suppressors (3)") != nullptr);
+    CHECK(find_row(cust, "Close Range (1)") != nullptr);
+
+    const auto* supp_row = find_row(cust, "Suppressor");
+    const auto* comp_row = find_row(cust, "Compensator");
+    const auto* fallback_row = find_row(cust, "Muzzle #1234");
+    const auto* optic_row = find_row(cust, "Micro Reflex");
+    CHECK(supp_row != nullptr && supp_row->kind == RowKind::Toggle && supp_row->bool_val);
+    CHECK(comp_row != nullptr && comp_row->kind == RowKind::Toggle && !comp_row->bool_val);
+    CHECK(fallback_row != nullptr && fallback_row->kind == RowKind::Toggle && !fallback_row->bool_val);
+    CHECK(optic_row != nullptr && optic_row->kind == RowKind::Toggle && !optic_row->bool_val);
+}
+
 int main() {
     // No PE at this address. The runtime must use Core's patched image directly.
     constexpr uintptr_t host_base = 0x170000000ull;
@@ -19949,6 +20017,7 @@ int main() {
     test_trainer_uses_the_ini_vise_core_loaded();
     test_external_language_sync();
     test_weapon_loadout_attachment_preserve_and_restore();
+    test_weapon_customizer_page_ui();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

@@ -627,6 +627,7 @@ public:
     [[nodiscard]] bool is_first_person_active() const noexcept;
     [[nodiscard]] std::vector<uint32_t> saved_weapon_loadout_snapshot() const;
     [[nodiscard]] std::vector<SavedWeaponEntry> saved_weapon_loadout_entries_snapshot() const;
+    void set_weapon_customizer_snapshot_for_test(WeaponCustomizerSnapshot snap);
 
     // Thread-safe recent vehicle spawn history helpers (last 10 spawned vehicles).
     void record_recent_vehicle_spawn(std::string_view model, std::string_view display_name,
@@ -1541,6 +1542,10 @@ private:
     void begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                               const std::string& display_name, uint32_t ammo_qty,
                               std::vector<WeaponAttachment> attachments = {});
+    void refresh_weapon_customizer_snapshot(vise::NativeHandle ped);
+    void toggle_current_weapon_attachment(uint32_t item_hash, uint32_t slot_hash,
+                                          bool enable, const std::string& label);
+    void strip_current_weapon_attachments();
     using InventoryChildSubmitFn = bool (*)(vise::NativeHandle ped,
                                             const uint64_t parent_guid[2],
                                             uint32_t item_hash,
@@ -1606,6 +1611,7 @@ private:
     MenuRow make_vehicle_spawn_row(const std::string& model, const std::string& display,
                                    bool is_fav, uint32_t factory_preset = 0u);
     MenuPage build_weapon_page();
+    MenuPage build_weapon_customizer_page();
     MenuPage build_weapon_loadouts_page();
     MenuPage build_weapon_give_page();
     MenuPage build_weapon_category_page(const std::string& category_id);
@@ -1815,6 +1821,10 @@ private:
     std::filesystem::path loadouts_path_override_;
     std::vector<SavedWeaponEntry> saved_weapon_loadout_;
     uint32_t saved_weapon_loadout_active_ = 0u;
+    WeaponCustomizerSnapshot weapon_customizer_{};
+    double weapon_customizer_poll_timer_sec_ = 0.0;
+    double weapon_customizer_refresh_delay_sec_ = -1.0; // >=0 schedules a deferred post-tx verify refresh
+    bool weapon_customizer_dirty_ = true;
     bool has_pre_swap_spot_ = false;
     vise::Vec3 last_pre_swap_pos_{};
     float last_pre_swap_hdg_ = 0.0f;

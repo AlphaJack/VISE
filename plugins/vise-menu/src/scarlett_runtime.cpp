@@ -7,6 +7,7 @@
 #include "title_tls_decode.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
+#include "weapon_catalog.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -43,6 +44,8 @@ constexpr uintptr_t kRvaVehicleResolve       = 0x00D35050u;
 constexpr uintptr_t kRvaPedResolve           = 0x0526E340u;
 constexpr uintptr_t kRvaEntityToGuid         = 0x002A6520u;
 constexpr uintptr_t kRvaInventoryById        = 0x004DD470u;
+constexpr uintptr_t kRvaItemInfoManager      = 0x0ABB75A0u; // UI label table at +0x110 (u16 count +0x118, stride 0x30)
+constexpr uintptr_t kRvaItemSetDb            = 0x0ABB8E50u; // Item set DB: records +0x10 (u16 count +0x18, stride 0x28)
 constexpr uintptr_t kRvaLocalPlayerInventory = 0x02EDE700u;
 constexpr uintptr_t kRvaItemDefLookup        = 0x03338D40u;
 constexpr uintptr_t kRvaInventoryForEach     = 0x02EB7360u;
@@ -5512,6 +5515,117 @@ bool resolve_ped_weapon_guid(const natives::Invoker& inv,
     return false;
 }
 
+bool resolve_weapon_attach_parent_guid(const natives::Invoker& inv,
+                                       int32_t inv_id,
+                                       const uint64_t weapon_guid[2],
+                                       uint32_t item_hash,
+                                       uint64_t out_parent_guid[2],
+                                       uint32_t* out_receiver_item,
+                                       bool* out_parent_is_receiver) noexcept {
+    if (out_parent_guid != nullptr) {
+        out_parent_guid[0] = 0u;
+        out_parent_guid[1] = 0u;
+    }
+    if (out_receiver_item != nullptr) {
+        *out_receiver_item = 0u;
+    }
+    if (out_parent_is_receiver != nullptr) {
+        *out_parent_is_receiver = false;
+    }
+    if (!inv.ready() || inv_id == -1 || inv_id == 0 || weapon_guid == nullptr ||
+        (weapon_guid[0] == 0u && weapon_guid[1] == 0u)) {
+        return false;
+    }
+
+    struct RecvCandidate {
+        uint64_t guid[2]{};
+        uint32_t item = 0u;
+        bool worn = false;
+    };
+    std::vector<RecvCandidate> receivers;
+    alignas(16) uint64_t aligned_weapon[4]{weapon_guid[0], weapon_guid[1], 0u, 0u};
+    WardrobeInvRecord wrec{};
+    if (inv_get_record(inv, inv_id, aligned_weapon, wrec)) {
+        const uint32_t child_count = std::min<uint32_t>(wrec.child_count(), 64u);
+        for (uint32_t i = 0u; i < child_count; ++i) {
+            WardrobeInvRecord crec{};
+            if (!inv_get_child(inv, inv_id, aligned_weapon, static_cast<int32_t>(i), crec)) {
+                continue;
+            }
+            if (crec.slot() != kWeaponReceiverSlotHash || crec.item() == 0u) {
+                continue;
+            }
+            RecvCandidate rc{};
+            std::memcpy(rc.guid, crec.b, 16u);
+            rc.item = crec.item();
+            rc.worn = crec.worn();
+            if (rc.guid[0] != 0u || rc.guid[1] != 0u) {
+                receivers.push_back(rc);
+            }
+        }
+    }
+
+    auto accepts_item = [&](uint32_t parent_item) -> bool {
+        if (item_hash == 0u || parent_item == 0u) {
+            return false;
+        }
+        const uint32_t slot = inv.call<uint32_t>(
+            natives::hash::ITEMDATABASE_GET_DEFAULT_ITEM_SLOT,
+            item_hash, parent_item, uint32_t{0u});
+        return is_specific_attachment_slot(slot) && slot != kWeaponReceiverSlotHash;
+    };
+
+    const RecvCandidate* chosen = nullptr;
+    // 1. Prefer a worn receiver child that explicitly accepts item_hash.
+    for (const auto& rc : receivers) {
+        if (rc.worn && accepts_item(rc.item)) {
+            chosen = &rc;
+            break;
+        }
+    }
+    // 2. Otherwise any receiver child (e.g. base receiver) that accepts item_hash.
+    if (chosen == nullptr) {
+        for (const auto& rc : receivers) {
+            if (accepts_item(rc.item)) {
+                chosen = &rc;
+                break;
+            }
+        }
+    }
+    // 3. Otherwise fall back to the worn receiver child (or first receiver child).
+    if (chosen == nullptr) {
+        for (const auto& rc : receivers) {
+            if (rc.worn) {
+                chosen = &rc;
+                break;
+            }
+        }
+    }
+    if (chosen == nullptr && !receivers.empty()) {
+        chosen = &receivers.front();
+    }
+
+    if (chosen != nullptr) {
+        if (out_parent_guid != nullptr) {
+            out_parent_guid[0] = chosen->guid[0];
+            out_parent_guid[1] = chosen->guid[1];
+        }
+        if (out_receiver_item != nullptr) {
+            *out_receiver_item = chosen->item;
+        }
+        if (out_parent_is_receiver != nullptr) {
+            *out_parent_is_receiver = true;
+        }
+        return true;
+    }
+
+    if (out_parent_guid != nullptr) {
+        out_parent_guid[0] = weapon_guid[0];
+        out_parent_guid[1] = weapon_guid[1];
+    }
+    return true;
+}
+
 bool find_inventory_child_guid(const natives::Invoker& inv,
                                int32_t inv_id,
                                const uint64_t parent_guid[2],
@@ -5530,13 +5644,17 @@ bool find_inventory_child_guid(const natives::Invoker& inv,
         return false;
     }
 
-    alignas(16) uint64_t aligned_parent[4]{parent_guid[0], parent_guid[1], 0u, 0u};
-    WardrobeInvRecord parent_rec{};
-    if (inv_get_record(inv, inv_id, aligned_parent, parent_rec)) {
-        const uint32_t child_count = std::min<uint32_t>(parent_rec.child_count(), 64u);
+    auto scan_direct_children = [&](const uint64_t guid[2],
+                                    std::vector<std::array<uint64_t, 2>>* out_receivers) -> bool {
+        alignas(16) uint64_t aligned[4]{guid[0], guid[1], 0u, 0u};
+        WardrobeInvRecord rec{};
+        if (!inv_get_record(inv, inv_id, aligned, rec)) {
+            return false;
+        }
+        const uint32_t child_count = std::min<uint32_t>(rec.child_count(), 64u);
         for (uint32_t i = 0u; i < child_count; ++i) {
             WardrobeInvRecord child_rec{};
-            if (!inv_get_child(inv, inv_id, aligned_parent, static_cast<int32_t>(i), child_rec)) {
+            if (!inv_get_child(inv, inv_id, aligned, static_cast<int32_t>(i), child_rec)) {
                 continue;
             }
             if (child_rec.item() == item_hash) {
@@ -5548,26 +5666,62 @@ bool find_inventory_child_guid(const natives::Invoker& inv,
                 }
                 return true;
             }
+            if (out_receivers != nullptr && child_rec.slot() == kWeaponReceiverSlotHash) {
+                std::array<uint64_t, 2> rg{};
+                std::memcpy(rg.data(), child_rec.b, 16u);
+                if (rg[0] != 0u || rg[1] != 0u) {
+                    if (child_rec.worn()) {
+                        out_receivers->insert(out_receivers->begin(), rg);
+                    } else {
+                        out_receivers->push_back(rg);
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    // Depth 1: direct children of parent_guid (works for both weapon_guid and receiver_guid).
+    std::vector<std::array<uint64_t, 2>> receivers;
+    if (scan_direct_children(parent_guid, &receivers)) {
+        return true;
+    }
+
+    // Depth 2: children of slot-0x8FC3C407 receiver children (where GTA VI stores
+    // gun-shop attachments, optics, suppressors, magazines, and finishes).
+    for (const auto& rg : receivers) {
+        if (scan_direct_children(rg.data(), nullptr)) {
+            return true;
         }
     }
 
-    alignas(16) uint64_t fallback_guid[4]{};
-    if (inv.call<bool>(natives::hash::INVENTORY_GUID_FROM_ITEM,
-                       inv_id, aligned_parent, item_hash, kWeaponSlotIdNone, fallback_guid) &&
-        (fallback_guid[0] != 0u || fallback_guid[1] != 0u)) {
-        if (out_child_guid != nullptr) {
-            out_child_guid[0] = fallback_guid[0];
-            out_child_guid[1] = fallback_guid[1];
-        }
-        if (out_worn != nullptr) {
-            WardrobeInvRecord child_rec{};
-            if (inv_get_record(inv, inv_id, fallback_guid, child_rec)) {
-                *out_worn = child_rec.worn();
+    auto try_guid_from_item = [&](const uint64_t guid[2]) -> bool {
+        alignas(16) uint64_t aligned[4]{guid[0], guid[1], 0u, 0u};
+        alignas(16) uint64_t fallback_guid[4]{};
+        if (inv.call<bool>(natives::hash::INVENTORY_GUID_FROM_ITEM,
+                           inv_id, aligned, item_hash, kWeaponSlotIdNone, fallback_guid) &&
+            (fallback_guid[0] != 0u || fallback_guid[1] != 0u)) {
+            if (out_child_guid != nullptr) {
+                out_child_guid[0] = fallback_guid[0];
+                out_child_guid[1] = fallback_guid[1];
             }
+            if (out_worn != nullptr) {
+                WardrobeInvRecord child_rec{};
+                if (inv_get_record(inv, inv_id, fallback_guid, child_rec)) {
+                    *out_worn = child_rec.worn();
+                }
+            }
+            return true;
         }
-        return true;
+        return false;
+    };
+
+    for (const auto& rg : receivers) {
+        if (try_guid_from_item(rg.data())) {
+            return true;
+        }
     }
-    return false;
+    return try_guid_from_item(parent_guid);
 }
 
 // Note: Do NOT gate weapon attachments on 0xD7FA81D97726E299 (0x04ABBC80 -> 0x02EE4050,
@@ -5641,6 +5795,616 @@ bool apply_weapon_object_components(const natives::Invoker& inv,
         return false;
     }
     return add_nc.return_bool();
+}
+
+bool remove_weapon_object_components(const natives::Invoker& inv,
+                                     vise::NativeHandle ped,
+                                     int32_t inv_id,
+                                     const uint64_t weapon_guid[2],
+                                     bool is_active,
+                                     const std::vector<uint32_t>& component_hashes) noexcept {
+    if (!inv.ready() || !ped.valid() || component_hashes.empty()) {
+        return false;
+    }
+    vise::NativeHandle weapon_obj{};
+    if (inv_id != -1 && inv_id != 0 && weapon_guid != nullptr &&
+        (weapon_guid[0] != 0u || weapon_guid[1] != 0u)) {
+        alignas(16) uint64_t aligned_guid[4]{weapon_guid[0], weapon_guid[1], 0u, 0u};
+        weapon_obj = inv.call<vise::NativeHandle>(
+            natives::hash::WEAPON_GET_OBJECT_FROM_INV_ITEM, inv_id, aligned_guid);
+    }
+    if (!weapon_obj.valid() && is_active) {
+        weapon_obj = inv.call<vise::NativeHandle>(
+            natives::hash::GET_WEAPON_OBJECT_FROM_PED, ped);
+    }
+    if (!weapon_obj.valid()) {
+        return false;
+    }
+
+    struct alignas(16) WeaponObjectComponentArray {
+        uint64_t reserved0 = 0u;
+        uint32_t count = 0u;
+        uint32_t reservedC = 0u;
+        uint32_t stride = sizeof(uint32_t);
+        uint32_t reserved14[5]{};
+        uint32_t hashes[kMaxWeaponAttachments]{};
+        uint64_t reserved_tail = 0u;
+    };
+    static_assert(offsetof(WeaponObjectComponentArray, count) == 0x08u);
+    static_assert(offsetof(WeaponObjectComponentArray, stride) == 0x10u);
+    static_assert(offsetof(WeaponObjectComponentArray, hashes) == 0x28u);
+    static_assert(sizeof(WeaponObjectComponentArray) == 0x70u);
+
+    WeaponObjectComponentArray arr{};
+    for (uint32_t h : component_hashes) {
+        if (h == 0u || arr.count >= kMaxWeaponAttachments) {
+            continue;
+        }
+        arr.hashes[arr.count++] = h;
+    }
+    if (arr.count == 0u) {
+        return false;
+    }
+
+    bool removed_any = false;
+    vise::NativeCall batch_nc{};
+    batch_nc.push_handle(weapon_obj);
+    batch_nc.push_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&arr)));
+    if (inv.call_raw(natives::hash::REMOVE_WEAPON_OBJECT_COMPONENTS, batch_nc) &&
+        batch_nc.return_bool()) {
+        removed_any = true;
+    }
+
+    // Fallback to single-component removal for any hash still reported mounted.
+    for (uint32_t i = 0u; i < arr.count; ++i) {
+        const uint32_t h = arr.hashes[i];
+        vise::NativeCall chk{};
+        chk.push_handle(weapon_obj);
+        chk.push_u32(h);
+        if (inv.call_raw(natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT, chk) &&
+            !chk.return_bool()) {
+            continue;
+        }
+        vise::NativeCall one_nc{};
+        one_nc.push_handle(weapon_obj);
+        one_nc.push_u32(h);
+        if (inv.call_raw(natives::hash::REMOVE_WEAPON_OBJECT_COMPONENT, one_nc) &&
+            one_nc.return_bool()) {
+            removed_any = true;
+        }
+    }
+    return removed_any;
+}
+
+std::string resolve_game_text_label(const natives::Invoker& inv,
+                                    uint32_t label_hash) noexcept {
+    if (!inv.ready() || label_hash == 0u) {
+        return {};
+    }
+    try {
+        char buf[256]{};
+        vise::NativeCall nc{};
+        nc.push_u32(label_hash);
+        nc.push_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf)));
+        nc.push_i32(static_cast<int32_t>(sizeof(buf)));
+        if (!inv.call_raw(natives::hash::VISE_GET_TEXT_LABEL, nc)) {
+            return {};
+        }
+        const int32_t len = nc.return_i32();
+        if (len <= 0 || len >= static_cast<int32_t>(sizeof(buf))) {
+            return {};
+        }
+        return std::string(buf, static_cast<std::size_t>(len));
+    } catch (...) {
+        return {};
+    }
+}
+
+namespace {
+
+struct GunShopCatalogEntry {
+    uint32_t item_hash = 0u;
+    uint32_t category_hash = 0u;
+};
+
+constexpr bool is_sane_user_ptr8(uintptr_t p) noexcept {
+    return p >= 0x10000u && p < 0x00007FFFFFFF0000ull && (p & 7u) == 0u;
+}
+
+// Binary-searches the verified 1.0.2.1 UI label table (*(base + 0x0ABB75A0) ->
+// [mgr+0x110], u16 count [mgr+0x118], stride 0x30) and resolves a clean short
+// display name for item_hash (preferring 0x00DCA6E6 short name, then 0x73186832
+// LABEL_TYPE_LABEL, then direct text lookup, rejecting prompt/tooltip strings
+// such as "Toggle view with ~INPUT_...~").
+std::string resolve_item_ui_name(const natives::Invoker& inv,
+                                 uint32_t item_hash,
+                                 std::size_t max_chars) noexcept {
+    if (item_hash == 0u) {
+        return {};
+    }
+
+    auto try_hash = [&](uint32_t text_hash) -> std::string {
+        if (text_hash == 0u) {
+            return {};
+        }
+        const std::string raw = resolve_game_text_label(inv, text_hash);
+        return sanitize_weapon_mod_label(raw, max_chars);
+    };
+
+    std::vector<uint32_t> short_hashes;
+    std::vector<uint32_t> main_hashes;
+    std::vector<uint32_t> other_hashes;
+
+    const uintptr_t base = game_image_base();
+    uintptr_t mgr = 0u;
+    uintptr_t entries = 0u;
+    uint16_t count = 0u;
+    if (base != 0u &&
+        safe_read(base + kRvaItemInfoManager, mgr) && is_sane_user_ptr8(mgr) &&
+        safe_read(mgr + 0x110u, entries) && safe_read(mgr + 0x118u, count) &&
+        count > 0u && count <= 32768u && is_sane_user_ptr8(entries)) {
+        constexpr std::size_t kUiEntryStride = 0x30u;
+        constexpr std::size_t kUiLabelStride = 0x18u;
+        constexpr uint32_t kLabelTypeShort = 0x00DCA6E6u;
+        constexpr uint32_t kLabelTypeMain  = 0x73186832u; // joaat("LABEL_TYPE_LABEL")
+
+        uint32_t lo = 0u;
+        uint32_t hi = count;
+        uintptr_t matched_entry = 0u;
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            const uintptr_t rec = entries + static_cast<uintptr_t>(mid) * kUiEntryStride;
+            uint32_t key = 0u;
+            if (!safe_read(rec, key)) {
+                break;
+            }
+            if (key == item_hash) {
+                matched_entry = rec;
+                break;
+            }
+            if (key < item_hash) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+
+        uintptr_t labels_ptr = 0u;
+        uint16_t label_count = 0u;
+        if (matched_entry != 0u &&
+            safe_read(matched_entry + 0x10u, labels_ptr) &&
+            safe_read(matched_entry + 0x18u, label_count) &&
+            label_count > 0u && label_count <= 64u && is_sane_user_ptr8(labels_ptr)) {
+            for (uint16_t i = 0u; i < label_count; ++i) {
+                const uintptr_t lbl = labels_ptr + static_cast<uintptr_t>(i) * kUiLabelStride;
+                uint32_t ltype = 0u;
+                uintptr_t hashes_ptr = 0u;
+                uint16_t hcount = 0u;
+                if (!safe_read(lbl + 0x00u, ltype) ||
+                    !safe_read(lbl + 0x08u, hashes_ptr) ||
+                    !safe_read(lbl + 0x10u, hcount) ||
+                    hcount == 0u || hcount > 32u || !is_sane_user_ptr8(hashes_ptr)) {
+                    continue;
+                }
+                const uint16_t cap = std::min<uint16_t>(hcount, 4u);
+                for (uint16_t j = 0u; j < cap; ++j) {
+                    uint32_t text_hash = 0u;
+                    if (!safe_read(hashes_ptr + static_cast<uintptr_t>(j) * sizeof(uint32_t), text_hash) ||
+                        text_hash == 0u) {
+                        continue;
+                    }
+                    if (ltype == kLabelTypeShort) {
+                        short_hashes.push_back(text_hash);
+                    } else if (ltype == kLabelTypeMain) {
+                        main_hashes.push_back(text_hash);
+                    } else {
+                        other_hashes.push_back(text_hash);
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t h : short_hashes) {
+        if (std::string s = try_hash(h); !s.empty()) {
+            return s;
+        }
+    }
+    for (uint32_t h : main_hashes) {
+        if (std::string s = try_hash(h); !s.empty()) {
+            return s;
+        }
+    }
+    if (std::string direct = try_hash(item_hash); !direct.empty()) {
+        return direct;
+    }
+    for (uint32_t h : other_hashes) {
+        if (std::string s = try_hash(h); !s.empty()) {
+            return s;
+        }
+    }
+    return {};
+}
+
+void walk_gunshop_set_node(uintptr_t node,
+                           uint32_t inherited_category,
+                           int depth,
+                           std::size_t& budget,
+                           std::vector<GunShopCatalogEntry>& out,
+                           std::unordered_set<uint32_t>& seen_items) {
+    if (!is_sane_user_ptr8(node) || depth > 8 || budget == 0u) {
+        return;
+    }
+    --budget;
+
+    uint32_t node_key = 0u;
+    (void)safe_read(node + 0x00u, node_key);
+    const uint32_t category = node_key != 0u ? node_key : inherited_category;
+
+    uintptr_t entries_ptr = 0u;
+    uint16_t entry_count = 0u;
+    if (safe_read(node + 0x28u, entries_ptr) && safe_read(node + 0x30u, entry_count) &&
+        entry_count > 0u && entry_count <= 2048u && is_sane_user_ptr8(entries_ptr)) {
+        constexpr std::size_t kSetEntryStride = 0x18u;
+        for (uint16_t i = 0u; i < entry_count; ++i) {
+            uint32_t item_hash = 0u;
+            if (!safe_read(entries_ptr + static_cast<uintptr_t>(i) * kSetEntryStride, item_hash) ||
+                item_hash == 0u) {
+                continue;
+            }
+            if (seen_items.insert(item_hash).second) {
+                out.push_back(GunShopCatalogEntry{item_hash, category});
+            }
+        }
+    }
+
+    uintptr_t children_ptr = 0u;
+    uint16_t child_count = 0u;
+    if (safe_read(node + 0x18u, children_ptr) && safe_read(node + 0x20u, child_count) &&
+        child_count > 0u && child_count <= 512u && is_sane_user_ptr8(children_ptr)) {
+        for (uint16_t i = 0u; i < child_count && budget != 0u; ++i) {
+            uintptr_t child = 0u;
+            if (safe_read(children_ptr + static_cast<uintptr_t>(i) * sizeof(uintptr_t), child)) {
+                walk_gunshop_set_node(child, category, depth + 1, budget, out, seen_items);
+            }
+        }
+    }
+}
+
+// Walks gun-shop item set 0x782D43DB in *0x0ABB8E50 once per session (cached once
+// populated) to obtain every gun-shop attachment item and its category subset hash.
+const std::vector<GunShopCatalogEntry>& enumerate_gunshop_attachment_catalog() {
+    static std::vector<GunShopCatalogEntry> cached;
+    if (!cached.empty()) {
+        return cached;
+    }
+    const uintptr_t base = game_image_base();
+    if (base == 0u) {
+        return cached;
+    }
+    uintptr_t db = 0u;
+    if (!safe_read(base + kRvaItemSetDb, db) || !is_sane_user_ptr8(db)) {
+        return cached;
+    }
+    uintptr_t recs = 0u;
+    uint16_t rec_count = 0u;
+    if (!safe_read(db + 0x10u, recs) || !safe_read(db + 0x18u, rec_count) ||
+        rec_count == 0u || rec_count > 4096u || !is_sane_user_ptr8(recs)) {
+        return cached;
+    }
+
+    constexpr std::size_t kSetRecordStride = 0x28u;
+    std::vector<GunShopCatalogEntry> found;
+    std::unordered_set<uint32_t> seen;
+    std::size_t budget = 16384u;
+
+    for (uint16_t i = 0u; i < rec_count; ++i) {
+        const uintptr_t rec = recs + static_cast<uintptr_t>(i) * kSetRecordStride;
+        uint32_t set_hash = 0u;
+        if (!safe_read(rec + 0x00u, set_hash) || set_hash != kGunShopAttachmentSetHash) {
+            continue;
+        }
+        uintptr_t nodes_ptr = 0u;
+        uint16_t node_count = 0u;
+        if (safe_read(rec + 0x08u, nodes_ptr) && safe_read(rec + 0x10u, node_count) &&
+            node_count > 0u && node_count <= 512u && is_sane_user_ptr8(nodes_ptr)) {
+            for (uint16_t j = 0u; j < node_count && budget != 0u; ++j) {
+                uintptr_t node = 0u;
+                if (safe_read(nodes_ptr + static_cast<uintptr_t>(j) * sizeof(uintptr_t), node)) {
+                    walk_gunshop_set_node(node, 0u, 1, budget, found, seen);
+                }
+            }
+        }
+        break;
+    }
+
+    if (!found.empty()) {
+        cached = std::move(found);
+    }
+    return cached;
+}
+
+std::string format_hex32_label(const char* prefix, uint32_t hash) {
+    char buf[48]{};
+    std::snprintf(buf, sizeof(buf), "%s 0x%08X", prefix, hash);
+    return std::string(buf);
+}
+
+std::string resolve_weapon_display_name(const natives::Invoker& inv, uint32_t weapon_key) {
+    for (const auto& entry : kWeaponCatalog) {
+        if (entry.key == weapon_key && entry.display != nullptr && entry.display[0] != '\0') {
+            return std::string(entry.display);
+        }
+    }
+    if (std::string lbl = resolve_item_ui_name(inv, weapon_key, 24u); !lbl.empty()) {
+        return lbl;
+    }
+    return format_hex32_label("Weapon", weapon_key);
+}
+
+std::string resolve_attachment_display_name(const natives::Invoker& inv,
+                                            uint32_t item_hash,
+                                            uint32_t slot_hash) {
+    if (std::string lbl = resolve_item_ui_name(inv, item_hash, 26u); !lbl.empty()) {
+        return lbl;
+    }
+    return fallback_weapon_mod_item_name(item_hash, slot_hash);
+}
+
+} // namespace
+
+WeaponCustomizerSnapshot inspect_current_weapon_customizer(const natives::Invoker& inv,
+                                                           vise::NativeHandle ped) noexcept {
+    WeaponCustomizerSnapshot snap{};
+    if (!inv.ready() || !ped.valid()) {
+        return snap;
+    }
+    try {
+        alignas(16) uint32_t out_hash[4]{};
+        const bool has_cur = inv.call<bool>(
+            natives::hash::GET_CURRENT_PED_WEAPON, ped, out_hash, int32_t{0}, true);
+        const uint32_t weapon_key = out_hash[0];
+        if (!has_cur || !is_customizable_weapon_key(weapon_key)) {
+            return snap;
+        }
+
+        snap.has_weapon = true;
+        snap.weapon_key = weapon_key;
+        snap.weapon_name = resolve_weapon_display_name(inv, weapon_key);
+
+        const int32_t inv_id =
+            inv.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
+        const bool has_inv = (inv_id != -1 && inv_id != 0);
+
+        alignas(16) uint64_t weapon_guid[4]{};
+        snap.has_guid = resolve_ped_weapon_guid(inv, ped, inv_id, weapon_key, true, weapon_guid);
+        if (snap.has_guid) {
+            snap.weapon_guid[0] = weapon_guid[0];
+            snap.weapon_guid[1] = weapon_guid[1];
+        }
+
+        vise::NativeHandle weapon_obj{};
+        if (has_inv && snap.has_guid) {
+            weapon_obj = inv.call<vise::NativeHandle>(
+                natives::hash::WEAPON_GET_OBJECT_FROM_INV_ITEM, inv_id, weapon_guid);
+        }
+        if (!weapon_obj.valid()) {
+            weapon_obj = inv.call<vise::NativeHandle>(
+                natives::hash::GET_WEAPON_OBJECT_FROM_PED, ped);
+        }
+        snap.has_object = weapon_obj.valid();
+
+        // Collect owned CInventory children under weapon_guid (depth 1) AND under
+        // any slot-0x8FC3C407 receiver children (depth 2, where GTA VI stores
+        // weapon attachments, optics, suppressors, magazines, and finishes).
+        struct OwnedChildInfo {
+            uint32_t slot_hash = 0u;
+            bool worn = false;
+        };
+        std::unordered_map<uint32_t, OwnedChildInfo> owned_children;
+        uint32_t worn_receiver_child = 0u;
+        uint64_t worn_receiver_guid[2]{};
+        std::vector<std::pair<std::array<uint64_t, 2>, bool>> receiver_guids;
+
+        auto collect_children_of = [&](const uint64_t pguid[2], bool record_receivers) {
+            alignas(16) uint64_t aligned[4]{pguid[0], pguid[1], 0u, 0u};
+            WardrobeInvRecord prec{};
+            if (!inv_get_record(inv, inv_id, aligned, prec)) {
+                return;
+            }
+            const uint32_t child_count = std::min<uint32_t>(prec.child_count(), 64u);
+            for (uint32_t i = 0u; i < child_count; ++i) {
+                WardrobeInvRecord crec{};
+                if (!inv_get_child(inv, inv_id, aligned, static_cast<int32_t>(i), crec)) {
+                    continue;
+                }
+                const uint32_t item = crec.item();
+                if (item == 0u || item == weapon_key) {
+                    continue;
+                }
+                const uint32_t slot = crec.slot();
+                if (record_receivers && slot == kWeaponReceiverSlotHash) {
+                    std::array<uint64_t, 2> rg{};
+                    std::memcpy(rg.data(), crec.b, 16u);
+                    if (rg[0] != 0u || rg[1] != 0u) {
+                        receiver_guids.emplace_back(rg, crec.worn());
+                        if (crec.worn()) {
+                            worn_receiver_child = item;
+                            worn_receiver_guid[0] = rg[0];
+                            worn_receiver_guid[1] = rg[1];
+                        }
+                    }
+                    continue;
+                }
+                if (slot == kWeaponReceiverSlotHash) {
+                    continue;
+                }
+                if (inv.call<bool>(natives::hash::IS_AMMO_VALID, item)) {
+                    continue;
+                }
+                auto it = owned_children.find(item);
+                if (it == owned_children.end()) {
+                    owned_children[item] = OwnedChildInfo{slot, crec.worn()};
+                } else if (crec.worn()) {
+                    it->second.worn = true;
+                    if (is_specific_attachment_slot(slot)) {
+                        it->second.slot_hash = slot;
+                    }
+                }
+            }
+        };
+
+        if (has_inv && snap.has_guid) {
+            collect_children_of(weapon_guid, true);
+            // Walk worn receiver children first, then any unworn receiver children.
+            for (const auto& [rg, is_worn] : receiver_guids) {
+                if (is_worn) {
+                    collect_children_of(rg.data(), false);
+                }
+            }
+            for (const auto& [rg, is_worn] : receiver_guids) {
+                if (!is_worn) {
+                    collect_children_of(rg.data(), false);
+                }
+            }
+        }
+
+        // Resolve the base receiver/frame item used by ITEMDATABASE_GET_DEFAULT_ITEM_SLOT
+        // to test per-weapon attachment compatibility (verified live on 1.0.2.1).
+        uint32_t receiver_key = inv.call<uint32_t>(
+            natives::hash::GET_DEFAULT_AMMO_ITEM_FOR_WEAPON, weapon_key);
+        if (receiver_key == 0u) {
+            receiver_key = worn_receiver_child;
+        }
+        snap.receiver_key = receiver_key;
+
+        if (has_inv && snap.has_guid) {
+            snap.has_attach_parent_guid = resolve_weapon_attach_parent_guid(
+                inv, inv_id, weapon_guid, 0u, snap.attach_parent_guid);
+            if (!snap.has_attach_parent_guid && (worn_receiver_guid[0] != 0u || worn_receiver_guid[1] != 0u)) {
+                snap.attach_parent_guid[0] = worn_receiver_guid[0];
+                snap.attach_parent_guid[1] = worn_receiver_guid[1];
+                snap.has_attach_parent_guid = true;
+            }
+        }
+
+        // Cache compatible attachment definitions per (weapon_key, receiver_key) once
+        // per session so scrolling Customize Current Weapon never re-scans the ~2,000
+        // gun-shop catalog items (eliminates 277ms hitches completely).
+        struct CachedModDef {
+            uint32_t item_hash = 0u;
+            uint32_t slot_hash = 0u;
+            uint32_t category_hash = 0u;
+            std::string name{};
+            std::string category_name{};
+        };
+        static std::unordered_map<uint64_t, std::vector<CachedModDef>> per_weapon_cache;
+        const uint64_t cache_key =
+            (static_cast<uint64_t>(weapon_key) << 32u) | static_cast<uint64_t>(receiver_key);
+
+        auto cache_it = per_weapon_cache.find(cache_key);
+        if (cache_it == per_weapon_cache.end() && receiver_key != 0u) {
+            const auto& catalog = enumerate_gunshop_attachment_catalog();
+            if (!catalog.empty()) {
+                std::unordered_map<uint32_t, std::string> category_name_cache;
+                auto get_category_name = [&](uint32_t cat_hash, uint32_t slot_hash) -> std::string {
+                    if (cat_hash == 0u) {
+                        return fallback_weapon_mod_category_name(slot_hash);
+                    }
+                    if (auto it = category_name_cache.find(cat_hash); it != category_name_cache.end()) {
+                        return it->second;
+                    }
+                    std::string lbl = resolve_item_ui_name(inv, cat_hash, 22u);
+                    if (lbl.empty()) {
+                        lbl = fallback_weapon_mod_category_name(slot_hash);
+                    }
+                    category_name_cache.emplace(cat_hash, lbl);
+                    return lbl;
+                };
+
+                std::vector<CachedModDef> defs;
+                std::unordered_set<uint32_t> seen_defs;
+                for (const auto& cand : catalog) {
+                    if (cand.item_hash == 0u || cand.item_hash == weapon_key ||
+                        cand.item_hash == receiver_key) {
+                        continue;
+                    }
+                    const uint32_t slot = inv.call<uint32_t>(
+                        natives::hash::ITEMDATABASE_GET_DEFAULT_ITEM_SLOT,
+                        cand.item_hash, receiver_key, uint32_t{0u});
+                    if (!is_specific_attachment_slot(slot) || slot == kWeaponReceiverSlotHash) {
+                        continue;
+                    }
+                    if (!seen_defs.insert(cand.item_hash).second) {
+                        continue;
+                    }
+                    defs.push_back(CachedModDef{
+                        cand.item_hash,
+                        slot,
+                        cand.category_hash,
+                        resolve_attachment_display_name(inv, cand.item_hash, slot),
+                        get_category_name(cand.category_hash, slot),
+                    });
+                }
+                cache_it = per_weapon_cache.emplace(cache_key, std::move(defs)).first;
+            }
+        }
+
+        auto is_mounted = [&](uint32_t mod_hash) -> bool {
+            if (!weapon_obj.valid() || mod_hash == 0u) {
+                return false;
+            }
+            vise::NativeCall nc{};
+            nc.push_handle(weapon_obj);
+            nc.push_u32(mod_hash);
+            return inv.call_raw(natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT, nc) &&
+                   nc.return_bool();
+        };
+
+        std::unordered_set<uint32_t> added_items;
+        if (cache_it != per_weapon_cache.end()) {
+            snap.options.reserve(cache_it->second.size() + owned_children.size());
+            for (const auto& def : cache_it->second) {
+                added_items.insert(def.item_hash);
+                WeaponModOption opt{};
+                opt.item_hash = def.item_hash;
+                opt.slot_hash = def.slot_hash;
+                opt.category_hash = def.category_hash;
+                opt.name = def.name;
+                opt.category_name = def.category_name;
+                if (auto it = owned_children.find(def.item_hash); it != owned_children.end()) {
+                    opt.owned = true;
+                    opt.worn = it->second.worn;
+                    if (is_specific_attachment_slot(it->second.slot_hash)) {
+                        opt.slot_hash = it->second.slot_hash;
+                    }
+                }
+                opt.mounted = is_mounted(def.item_hash);
+                snap.options.push_back(std::move(opt));
+            }
+        }
+
+        // Also surface any owned non-ammo attachment already on the gun that wasn't
+        // in the gun-shop item set so the player can always see & unequip it.
+        for (const auto& [item_hash, child_info] : owned_children) {
+            if (item_hash == 0u || item_hash == weapon_key || item_hash == receiver_key ||
+                !added_items.insert(item_hash).second) {
+                continue;
+            }
+            WeaponModOption opt{};
+            opt.item_hash = item_hash;
+            opt.slot_hash = child_info.slot_hash;
+            opt.name = resolve_attachment_display_name(inv, item_hash, child_info.slot_hash);
+            opt.category_name = "Owned";
+            opt.owned = true;
+            opt.worn = child_info.worn;
+            opt.mounted = is_mounted(item_hash);
+            snap.options.push_back(std::move(opt));
+        }
+    } catch (...) {
+        // Keep partial/empty snapshot safely on any unexpected error.
+    }
+    return snap;
 }
 
 std::vector<WeaponAttachment> capture_ped_weapon_attachments(const natives::Invoker& inv,

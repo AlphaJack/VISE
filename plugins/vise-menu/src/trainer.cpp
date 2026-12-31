@@ -667,6 +667,7 @@ struct WeaponAttachmentItemState {
 struct WeaponAttachmentStepResult {
     std::vector<std::string> failed_weapons;
     std::vector<std::string> diag_logs;
+    bool any_completed = false;
 };
 
 struct WeaponAttachmentJob {
@@ -756,6 +757,63 @@ struct WeaponAttachmentRestorer {
         std::erase_if(pending, [&](const WeaponAttachmentJob& job) noexcept {
             return job.weapon_key == weapon_key;
         });
+    }
+
+    // Removes a single attachment item (or any pending item sharing slot_hash)
+    // from an in-flight restore job without canceling unrelated attachments.
+    void cancel_attachment(uint32_t weapon_key, uint32_t item_hash, uint32_t slot_hash = 0u) noexcept {
+        for (auto& job : pending) {
+            if (job.weapon_key != weapon_key) {
+                continue;
+            }
+            std::erase_if(job.items, [&](const WeaponAttachmentItemState& st) noexcept {
+                if (item_hash != 0u && st.spec.item_hash == item_hash) {
+                    return true;
+                }
+                return is_specific_attachment_slot(slot_hash) && st.spec.slot_hash == slot_hash;
+            });
+        }
+        std::erase_if(pending, [](const WeaponAttachmentJob& job) noexcept {
+            return job.items.empty();
+        });
+    }
+
+    // Appends a single attachment to an existing job for weapon_key (or creates
+    // one), replacing any conflicting pending item in the same specific slot.
+    void add_attachment(vise::NativeHandle owner,
+                        uint32_t weapon_key,
+                        WeaponAttachment att,
+                        std::string_view display_name = {}) {
+        if (!owner.valid() || weapon_key == 0u || att.item_hash == 0u || att.item_hash == weapon_key) {
+            return;
+        }
+        if (att.slot_hash == kWeaponSlotIdNone) {
+            att.slot_hash = 0u;
+        }
+        if (owner != ped) {
+            const ChildSubmitFn keep_fn = submit_fn;
+            *this = {};
+            submit_fn = keep_fn;
+            ped = owner;
+        }
+        for (auto& existing : pending) {
+            if (existing.weapon_key != weapon_key) {
+                continue;
+            }
+            std::erase_if(existing.items, [&](const WeaponAttachmentItemState& st) noexcept {
+                if (st.spec.item_hash == att.item_hash) {
+                    return true;
+                }
+                return is_specific_attachment_slot(att.slot_hash) &&
+                       st.spec.slot_hash == att.slot_hash;
+            });
+            if (existing.items.size() < kMaxWeaponAttachments) {
+                existing.items.push_back(WeaponAttachmentItemState{att, false, false});
+            }
+            existing.ticks_left = 90u;
+            return;
+        }
+        request(owner, weapon_key, {att}, false, display_name);
     }
 
     void request(vise::NativeHandle owner,
@@ -928,15 +986,24 @@ struct WeaponAttachmentRestorer {
                         next_job_index = (job_idx + 1u) % job_count;
                         rotated_job = true;
                     }
-                    const bool ok = submit_fn(ped, job.weapon_guid, item.spec.item_hash,
+                    uint64_t attach_parent[2]{job.weapon_guid[0], job.weapon_guid[1]};
+                    uint32_t attach_recv_item = 0u;
+                    bool attach_is_recv = false;
+                    (void)scarlett::resolve_weapon_attach_parent_guid(
+                        inv, inv_id, job.weapon_guid, item.spec.item_hash,
+                        attach_parent, &attach_recv_item, &attach_is_recv);
+
+                    const bool ok = submit_fn(ped, attach_parent, item.spec.item_hash,
                                               item.spec.slot_hash, kWeaponAttachmentAddReason);
                     if (ok) {
                         item.submitted = true;
-                        char sbuf[192]{};
+                        char sbuf[224]{};
                         std::snprintf(sbuf, sizeof(sbuf),
-                                      "[vise-menu] Queued attachment 0x%08X (slot=0x%08X) for %s (0x%08X, inv_id=0x%X)",
+                                      "[vise-menu] Queued attachment 0x%08X (slot=0x%08X, parent=%s 0x%08X) for %s (0x%08X, inv_id=0x%X)",
                                       static_cast<unsigned>(item.spec.item_hash),
                                       static_cast<unsigned>(effective_attachment_slot(item.spec.slot_hash)),
+                                      attach_is_recv ? "recv" : "weap",
+                                      static_cast<unsigned>(attach_is_recv ? attach_recv_item : job.weapon_key),
                                       resolve_weapon_display_name(job.weapon_key, job.display_name).c_str(),
                                       static_cast<unsigned>(job.weapon_key),
                                       static_cast<unsigned>(inv_id));
@@ -946,6 +1013,7 @@ struct WeaponAttachmentRestorer {
             }
 
             if (job.all_done()) {
+                result.any_completed = true;
                 const auto hashes = job.active_component_hashes();
                 const std::string name =
                     resolve_weapon_display_name(job.weapon_key, job.display_name);
@@ -986,6 +1054,7 @@ struct WeaponAttachmentRestorer {
                 const std::string name =
                     resolve_weapon_display_name(job.weapon_key, job.display_name);
                 if (obj_ok) {
+                    result.any_completed = true;
                     ammo.request(ped, job.weapon_key);
                     char buf[192]{};
                     std::snprintf(buf, sizeof(buf),
@@ -2231,6 +2300,53 @@ void Trainer::on_script_tick(double dt_seconds) {
         const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
         const bool dev_watch_active =
             now_ns < dev_state_requested_until_ns_.load(std::memory_order_acquire);
+        // Refresh live weapon customizer snapshot only when dirty (initial open,
+        // after toggle/strip/job-completion) or when the player switches guns.
+        // Never re-scan continuously while scrolling (avoids menu tearing/hitches).
+        const bool customizer_page_open = menu_open && open_page == "weap_customize";
+        const bool weapon_page_open = menu_open && (open_page == "weapon" || customizer_page_open);
+        if (weapon_page_open && ped.valid() && inv_.ready()) {
+            weapon_customizer_poll_timer_sec_ += safe_dt;
+            bool force_refresh = false;
+            uint32_t cached_weapon_key = 0u;
+            bool cached_has_weapon = false;
+            {
+                std::lock_guard<std::mutex> slk(state_mutex_);
+                if (weapon_customizer_refresh_delay_sec_ >= 0.0) {
+                    weapon_customizer_refresh_delay_sec_ -= safe_dt;
+                    if (weapon_customizer_refresh_delay_sec_ <= 0.0) {
+                        weapon_customizer_refresh_delay_sec_ = -1.0;
+                        force_refresh = true;
+                    }
+                }
+                if (weapon_customizer_dirty_) {
+                    force_refresh = true;
+                    weapon_customizer_dirty_ = false;
+                }
+                cached_weapon_key = weapon_customizer_.weapon_key;
+                cached_has_weapon = weapon_customizer_.has_weapon;
+            }
+            bool weapon_changed = false;
+            if (!force_refresh && weapon_customizer_poll_timer_sec_ >= 0.4) {
+                weapon_customizer_poll_timer_sec_ = 0.0;
+                const uint32_t live_key = current_weapon_key(inv_, ped);
+                const bool live_customizable = is_customizable_weapon_key(live_key);
+                weapon_changed = (live_customizable != cached_has_weapon) ||
+                                 (live_customizable && live_key != cached_weapon_key);
+            }
+            if (force_refresh || weapon_changed) {
+                weapon_customizer_poll_timer_sec_ = 0.0;
+                refresh_weapon_customizer_snapshot(ped);
+            }
+        } else {
+            weapon_customizer_poll_timer_sec_ = 0.4;
+            std::lock_guard<std::mutex> slk(state_mutex_);
+            if (weapon_customizer_refresh_delay_sec_ >= 0.0) {
+                weapon_customizer_refresh_delay_sec_ = -1.0;
+                weapon_customizer_dirty_ = true;
+            }
+        }
+
         const bool wardrobe_activity =
             pending_live_dress_cleanup_.active ||
             pending_outfit_strip_.phase != OutfitStripPhase::Idle ||
@@ -6460,6 +6576,11 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     for (const std::string& diag : att_step.diag_logs) {
         log(VISE_LOG_INFO, diag);
     }
+    if (att_step.any_completed || !att_step.failed_weapons.empty()) {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        weapon_customizer_refresh_delay_sec_ =
+            std::max(weapon_customizer_refresh_delay_sec_, 0.25);
+    }
     if (!att_step.failed_weapons.empty()) {
         std::string names;
         for (std::size_t i = 0u; i < att_step.failed_weapons.size(); ++i) {
@@ -7602,6 +7723,212 @@ void Trainer::advance_tracker_strip_jobs(double dt) {
                 scarlett::unlock_and_clear_hotwire(inv_, veh);
             }
         });
+}
+
+void Trainer::set_weapon_customizer_snapshot_for_test(WeaponCustomizerSnapshot snap) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    weapon_customizer_ = std::move(snap);
+    weapon_customizer_dirty_ = false;
+    weapon_customizer_refresh_delay_sec_ = -1.0;
+}
+
+void Trainer::refresh_weapon_customizer_snapshot(vise::NativeHandle ped) {
+    if (!inv_.ready() || !ped.valid()) {
+        return;
+    }
+    WeaponCustomizerSnapshot snap = scarlett::inspect_current_weapon_customizer(inv_, ped);
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    weapon_customizer_ = std::move(snap);
+}
+
+void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
+                                               uint32_t slot_hash,
+                                               bool enable,
+                                               const std::string& label) {
+    if (!inv_.ready() || item_hash == 0u) {
+        notify("Natives unavailable");
+        return;
+    }
+    const auto ped = get_player_ped();
+    if (!ped.valid()) {
+        notify("Player ped unavailable");
+        return;
+    }
+
+    // Re-inspect live weapon state on the script thread before mutating so we never
+    // apply an attachment to the wrong gun if the player swapped weapons.
+    WeaponCustomizerSnapshot snap = scarlett::inspect_current_weapon_customizer(inv_, ped);
+    if (!snap.has_weapon || !is_customizable_weapon_key(snap.weapon_key)) {
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            weapon_customizer_ = std::move(snap);
+        }
+        notify("Hold a firearm to customize attachments");
+        return;
+    }
+
+    const int32_t inv_id =
+        inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
+    const bool has_inv = (inv_id != -1 && inv_id != 0);
+
+    auto remove_single = [&](uint32_t rem_hash, uint32_t rem_slot) {
+        runtime_ext_->weapon_attachments.cancel_attachment(snap.weapon_key, rem_hash, rem_slot);
+        bool found_child = false;
+        int32_t unequip_tx = 0;
+        if (has_inv && snap.has_guid) {
+            alignas(16) uint64_t child_guid[4]{};
+            // find_inventory_child_guid searches both depth-1 (weapon_guid) and depth-2
+            // (slot-0x8FC3C407 receiver children where gun-shop attachments live).
+            if (scarlett::find_inventory_child_guid(
+                    inv_, inv_id, snap.weapon_guid, rem_hash, child_guid)) {
+                found_child = true;
+                unequip_tx = scarlett::set_wardrobe_guid_equipped(
+                    inv_, inv_id, child_guid, false, kWeaponAttachmentAddReason);
+            }
+        }
+        const bool obj_removed = scarlett::remove_weapon_object_components(
+            inv_, ped, inv_id, snap.weapon_guid, true, {rem_hash});
+        char rbuf[192]{};
+        std::snprintf(rbuf, sizeof(rbuf),
+                      "[vise-menu] Remove attachment 0x%08X (slot=0x%08X): found_guid=%d unequip_tx=0x%08X obj_removed=%d",
+                      static_cast<unsigned>(rem_hash),
+                      static_cast<unsigned>(rem_slot),
+                      found_child ? 1 : 0,
+                      static_cast<unsigned>(unequip_tx),
+                      obj_removed ? 1 : 0);
+        log(VISE_LOG_INFO, rbuf);
+    };
+
+    if (enable) {
+        // If an owned receiver child matching this item isn't currently worn (e.g. a unique
+        // preset variant is worn in 0x8FC3C407 while the attachment belongs to the base
+        // receiver), equip the matching receiver child first so the attachment renders.
+        if (has_inv && snap.has_guid) {
+            uint64_t attach_parent[2]{};
+            uint32_t recv_item = 0u;
+            bool is_recv = false;
+            if (scarlett::resolve_weapon_attach_parent_guid(
+                    inv_, inv_id, snap.weapon_guid, item_hash,
+                    attach_parent, &recv_item, &is_recv) &&
+                is_recv && recv_item != 0u) {
+                uint64_t recv_guid_check[2]{};
+                bool recv_worn = false;
+                if (scarlett::find_inventory_child_guid(
+                        inv_, inv_id, snap.weapon_guid, recv_item, recv_guid_check, &recv_worn) &&
+                    !recv_worn) {
+                    (void)scarlett::set_wardrobe_guid_equipped(
+                        inv_, inv_id, recv_guid_check, true, kWeaponAttachmentAddReason);
+                }
+            }
+        }
+
+        // Unequip & detach any active sibling sharing this exact attachment slot.
+        const auto conflicts = collect_conflicting_slot_mods(snap, item_hash, slot_hash);
+        for (const auto& c : conflicts) {
+            remove_single(c.item_hash, c.slot_hash);
+        }
+
+        // Queue inventory grant/equip + live CWeaponObject sync via the hardened restorer.
+        runtime_ext_->weapon_attachments.add_attachment(
+            ped, snap.weapon_key, WeaponAttachment{item_hash, slot_hash}, snap.weapon_name);
+
+        // Also attempt immediate visual mount on CWeaponObject for responsive 1-click feedback.
+        (void)scarlett::apply_weapon_object_components(
+            inv_, ped, inv_id, snap.weapon_guid, true, {item_hash});
+
+        // Optimistically flip local snapshot state so the toggle pill stays ON while
+        // the async AddItemTx/equip job finishes (dirty flag is set on job completion).
+        for (auto& opt : snap.options) {
+            if (opt.item_hash == item_hash) {
+                opt.worn = true;
+                opt.mounted = true;
+            } else if (is_specific_attachment_slot(slot_hash) && opt.slot_hash == slot_hash) {
+                opt.worn = false;
+                opt.mounted = false;
+            }
+        }
+        notify("Equipped: " + label);
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            weapon_customizer_ = std::move(snap);
+        }
+        return;
+    } else {
+        remove_single(item_hash, slot_hash);
+        for (auto& opt : snap.options) {
+            if (opt.item_hash == item_hash) {
+                opt.worn = false;
+                opt.mounted = false;
+            }
+        }
+        notify("Removed: " + label);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        weapon_customizer_ = std::move(snap);
+        weapon_customizer_refresh_delay_sec_ =
+            std::max(weapon_customizer_refresh_delay_sec_, 0.35);
+    }
+}
+
+void Trainer::strip_current_weapon_attachments() {
+    if (!inv_.ready()) {
+        notify("Natives unavailable");
+        return;
+    }
+    const auto ped = get_player_ped();
+    if (!ped.valid()) {
+        notify("Player ped unavailable");
+        return;
+    }
+    WeaponCustomizerSnapshot snap = scarlett::inspect_current_weapon_customizer(inv_, ped);
+    if (!snap.has_weapon || !is_customizable_weapon_key(snap.weapon_key)) {
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            weapon_customizer_ = std::move(snap);
+        }
+        notify("Hold a firearm to strip attachments");
+        return;
+    }
+
+    runtime_ext_->weapon_attachments.cancel_weapon(snap.weapon_key);
+    const int32_t inv_id =
+        inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
+    const bool has_inv = (inv_id != -1 && inv_id != 0);
+
+    std::vector<uint32_t> to_remove;
+    for (auto& opt : snap.options) {
+        if (!opt.active()) {
+            continue;
+        }
+        to_remove.push_back(opt.item_hash);
+        if (has_inv && snap.has_guid) {
+            alignas(16) uint64_t child_guid[4]{};
+            if (scarlett::find_inventory_child_guid(
+                    inv_, inv_id, snap.weapon_guid, opt.item_hash, child_guid)) {
+                (void)scarlett::set_wardrobe_guid_equipped(
+                    inv_, inv_id, child_guid, false, kWeaponAttachmentAddReason);
+            }
+        }
+        opt.worn = false;
+        opt.mounted = false;
+    }
+    if (!to_remove.empty()) {
+        (void)scarlett::remove_weapon_object_components(
+            inv_, ped, inv_id, snap.weapon_guid, true, to_remove);
+        notify("Stripped " + std::to_string(to_remove.size()) + " attachment(s) from " +
+               snap.weapon_name);
+    } else {
+        notify("No active attachments on " + snap.weapon_name);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        weapon_customizer_ = std::move(snap);
+        weapon_customizer_refresh_delay_sec_ =
+            std::max(weapon_customizer_refresh_delay_sec_, 0.35);
+    }
 }
 
 void Trainer::set_inventory_child_submit_fn_for_test(InventoryChildSubmitFn fn) noexcept {
@@ -12853,6 +13180,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "veh_spawn_opts")  return build_vehicle_spawn_opts_page();
     if (menu_id.rfind("veh_cat_", 0) == 0) return build_vehicle_category_page(menu_id);
     if (menu_id == "weapon")          return build_weapon_page();
+    if (menu_id == "weap_customize")  return build_weapon_customizer_page();
     if (menu_id == "weap_loadouts")   return build_weapon_loadouts_page();
     if (menu_id == "weap_give")       return build_weapon_give_page();
     if (menu_id.rfind("weap_cat_", 0) == 0) return build_weapon_category_page(menu_id);
@@ -17188,6 +17516,22 @@ MenuPage Trainer::build_weapon_page() {
     p.rows.push_back(make_submenu("Acquire / Equip Weapon", "Acquire or equip individual verified GTA VI weapons (respects inventory slots).", "weap_give"));
 
     {
+        std::string held_badge = "None";
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (weapon_customizer_.has_weapon && !weapon_customizer_.weapon_name.empty()) {
+                held_badge = compact_weapon_badge(weapon_customizer_.weapon_name, 16u);
+            }
+        }
+        MenuRow cust_sub = make_submenu(
+            "Customize Weapon",
+            "Toggle attachments on your equipped firearm.",
+            "weap_customize");
+        cust_sub.right_text = std::move(held_badge);
+        p.rows.push_back(std::move(cust_sub));
+    }
+
+    {
         std::size_t saved_count = 0u;
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
@@ -17487,6 +17831,109 @@ MenuPage Trainer::build_weapon_page() {
                 }
             });
         }));
+
+    return p;
+}
+
+MenuPage Trainer::build_weapon_customizer_page() {
+    WeaponCustomizerSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        snap = weapon_customizer_;
+    }
+
+    MenuPage p{};
+    p.id = "weap_customize";
+    p.searchable = true;
+
+    if (!snap.has_weapon || !is_customizable_weapon_key(snap.weapon_key)) {
+        p.subtitle = "CUSTOMIZE WEAPON";
+        p.rows.push_back(make_section("NO FIREARM"));
+        p.rows.push_back(make_action(
+            "Rescan Weapon",
+            "Equip a firearm, then scan compatible mods.",
+            [this]() {
+                enqueue([this]() {
+                    const auto ped = get_player_ped();
+                    if (ped.valid()) {
+                        refresh_weapon_customizer_snapshot(ped);
+                    }
+                });
+            },
+            "Scan"));
+        p.rows.push_back(make_submenu(
+            "Acquire / Equip Weapon",
+            "Equip a firearm first, then return to customize.",
+            "weap_give"));
+        return p;
+    }
+
+    const std::size_t active_count = count_active_weapon_mods(snap);
+    const std::string short_weapon = compact_weapon_badge(snap.weapon_name, 18u);
+    p.subtitle = short_weapon + " (" + std::to_string(active_count) + " ON)";
+
+    p.rows.push_back(make_search_trigger("Filter Mods (/ or Ctrl+F)",
+                                         "Search mods by name or category."));
+
+    p.rows.push_back(make_section("ACTIONS"));
+    p.rows.push_back(make_action(
+        "Strip All",
+        "Remove all active mods from " + snap.weapon_name + ".",
+        [this]() {
+            enqueue([this]() {
+                strip_current_weapon_attachments();
+            });
+        },
+        active_count > 0u ? (std::to_string(active_count) + " ON") : "Stock"));
+
+    p.rows.push_back(make_action(
+        "Refresh List",
+        "Re-scan mods on " + snap.weapon_name + ".",
+        [this]() {
+            enqueue([this]() {
+                const auto ped = get_player_ped();
+                if (ped.valid()) {
+                    refresh_weapon_customizer_snapshot(ped);
+                    notify("Refreshed weapon mods");
+                }
+            });
+        }));
+
+    if (snap.options.empty()) {
+        p.rows.push_back(make_section("MODS"));
+        p.rows.push_back(make_action(
+            "No Mods Available",
+            "This weapon has no customizable mod slots.",
+            {}));
+        return p;
+    }
+
+    const auto groups = group_weapon_mod_categories(snap.options);
+    for (const auto& group : groups) {
+        p.rows.push_back(make_section(group.title + " (" +
+                                      std::to_string(group.option_indices.size()) + ")"));
+        for (const std::size_t idx : group.option_indices) {
+            const auto& opt = snap.options[idx];
+            const uint32_t item_hash = opt.item_hash;
+            const uint32_t slot_hash = opt.slot_hash;
+            std::string opt_name = sanitize_weapon_mod_label(opt.name, 26u);
+            if (opt_name.empty()) {
+                opt_name = fallback_weapon_mod_item_name(item_hash, slot_hash);
+            }
+            const std::string desc =
+                "Toggle " + opt_name + " on " + snap.weapon_name +
+                ". Replaces conflicting slot parts.";
+            p.rows.push_back(make_toggle(
+                opt_name,
+                desc,
+                opt.active(),
+                [this, item_hash, slot_hash, opt_name](bool v) {
+                    enqueue([this, item_hash, slot_hash, v, opt_name]() {
+                        toggle_current_weapon_attachment(item_hash, slot_hash, v, opt_name);
+                    });
+                }));
+        }
+    }
 
     return p;
 }
