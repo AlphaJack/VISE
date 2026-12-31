@@ -7,7 +7,7 @@ Builds <OutDir>\VISE-Runner-Bundle-<Version>-windows-x64.zip containing the
 1-click Windows installer (Install-VISE.cmd + Install-VISE.ps1), xinput1_4.dll proxy adapter,
 vise_core.dll, ViceHook.dll compatibility bridge, build profile and native map
 catalog, built-in plugins (vise-menu.asi, vise-vfs.asi, vise-mnk.asi,
-vise-textures.asi, vise-luau.asi, hello.asi), starter scripts & shared libraries, default
+vise-textures.asi, vise-luau.asi), starter scripts & shared libraries, default
 vise.ini, vise-bundle.json manifest, runner integration README and docs,
 licenses, and SHA256SUMS.txt.
 Verifies PE32+ x64 headers on all packaged binaries and validates the archive
@@ -325,12 +325,6 @@ $items.Add([PSCustomObject]@{
     SourcePath = Join-Path $RepoRoot 'profiles/natives.1.0.2.1.json'
     Bytes      = $null
     IsPeX64    = $false
-})
-$items.Add([PSCustomObject]@{
-    RelPath    = 'plugins/.disabled/hello.asi'
-    SourcePath = Join-Path $BuildRoot "plugins/hello-asi/$Config/hello.asi"
-    Bytes      = $null
-    IsPeX64    = $true
 })
 $consolePluginPath = Join-Path $BuildRoot "plugins/vise-console/$Config/vise-console.asi"
 if (Test-Path -LiteralPath $consolePluginPath -PathType Leaf) {

@@ -81,7 +81,6 @@ jobs:
               'plugins/vise-mnk.asi'
               'plugins/vise-textures.asi'
               'plugins/vise-luau.asi'
-              'plugins/.disabled/hello.asi'
               'profiles/1.0.2.1.json'
               'profiles/natives.1.0.2.1.json'
               'tools/vise-manage.py'
