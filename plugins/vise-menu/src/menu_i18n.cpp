@@ -679,7 +679,6 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Xbox Gamepad Navigation", "Xbox 手柄导航"},
         {"Gamepad Open Combo", "手柄呼出组合键"},
         {"Menu Sound & Haptics", "菜单音效与震动"},
-        {"Persist Core Gameplay Toggles", "记住核心开关状态"},
         {"Save Settings Now", "立即保存设置"},
         {"Load Saved Settings", "重新读取已存设置"},
         {"Reset Settings to Defaults", "恢复默认设置"},
@@ -2122,11 +2121,17 @@ std::string zh_menu_fields(std::string_view key) {
     if (auto x = between("", ": Strength, Cardio, and Focus set to level 4"); !x.empty()) {
         return tr(x) + "：力量、体能与专注均已设为 4 级";
     }
-    if (auto x = between("", ": ON by default"); !x.empty()) {
-        return tr(x) + "：默认开启";
+    if (auto x = between("", ": ON at start"); !x.empty()) {
+        return tr(x) + "：启动时始终开启";
     }
-    if (auto x = between("", ": no longer ON by default"); !x.empty()) {
-        return tr(x) + "：不再默认开启";
+    if (auto x = between("", ": OFF at start"); !x.empty()) {
+        return tr(x) + "：启动时始终关闭";
+    }
+    if (auto x = between("", ": SAVE at start"); !x.empty()) {
+        return tr(x) + "：启动时恢复上次状态";
+    }
+    if (auto x = between("", ": LEAVE at start"); !x.empty()) {
+        return tr(x) + "：启动时由模组决定";
     }
     if (auto x = between("", ": training is already maxed out"); !x.empty()) {
         return tr(x) + "：训练等级已全部满级";
@@ -2277,9 +2282,7 @@ std::string zh_menu_fields(std::string_view key) {
     static constexpr std::pair<V, V> extra_prefixes[] = {
         {"Key binding removed: ", "已移除按键绑定："},
         {"Key binding unavailable: ", "按键绑定不可用："},
-        {"ON by default toggle unavailable: ", "默认开启的开关不可用："},
-        {"Remove ON by default: ", "取消默认开启："},
-        {"ON by default: switched on at every start. Select to remove it from the list. Row id: ", "默认开启：每次启动时自动开启。选择即可从列表中移除。选项 ID："},
+        {"Start setting unavailable: ", "启动设置不可用："},
         {"Not bound: ", "未绑定按键："},
         {"Saved vehicle: ", "已保存载具："},
         {"Updated factory preset: ", "已更新出厂预设："},
@@ -3683,6 +3686,53 @@ std::string MenuI18n::translate_locked(const std::string& code, std::string_view
             for (V prefix : {"Enter: Play | Right/F7/X: Toggle Favorite | Key: ",
                              "Enter: Play | Right/F7/X: Unfavorite | Key: "}) {
                 if (key.starts_with(prefix)) return tr(prefix) + std::string(key.substr(prefix.size()));
+            }
+            constexpr V play_npc = "Play on this NPC | Key: ";
+            if (key.starts_with(play_npc)) {
+                if (const auto hit = lookup_override(play_npc); !hit.empty()) {
+                    return std::string(hit) + std::string(key.substr(play_npc.size()));
+                }
+            }
+            constexpr V spawn = "Enter to spawn ";
+            constexpr V npc_role = " as an NPC";
+            if (key.starts_with("Enter to spawn '") && key.ends_with("].")) {
+                const auto pos = key.rfind("' as an NPC [0x");
+                const auto action = lookup_override("Enter to spawn NPC");
+                if (pos != V::npos && pos > spawn.size() && !action.empty()) {
+                    return std::string(action) + ": " + std::string(key.substr(spawn.size(), pos + 1 - spawn.size())) +
+                           std::string(key.substr(0, key.size() - 1).substr(pos + 1 + npc_role.size()));
+                }
+            }
+            constexpr V verified = "Verified model '";
+            constexpr V prompt = "Enter to spawn NPC.";
+            if (key.starts_with(verified) && key.ends_with("] - Enter to spawn NPC.") &&
+                key.find("' [0x", verified.size()) != V::npos) {
+                const auto model = lookup_override(verified);
+                const auto action = lookup_override(prompt);
+                if (!model.empty() && !action.empty()) {
+                    const V middle = key.substr(verified.size(), key.size() - verified.size() - prompt.size());
+                    return std::string(model) + std::string(middle) + std::string(action);
+                }
+            }
+            constexpr V found = "Found ";
+            constexpr V tail = " unlisted / standout)";
+            if (key.starts_with(found) && key.ends_with(tail)) {
+                const V body = key.substr(found.size(), key.size() - found.size() - tail.size());
+                const auto split = body.rfind(" (");
+                const auto count = body.find_first_not_of("0123456789");
+                if (split != V::npos && count > 0 && count < split && split + 2 < body.size() &&
+                    body.find_first_not_of("0123456789", split + 2) == V::npos) {
+                    const V kind = body.substr(count, split - count);
+                    constexpr V vehicle = " preset(s) for ";
+                    const bool live = kind == " live preset(s)";
+                    const auto title = lookup_override(live ? "Live presets found: " : "Vehicle presets found: ");
+                    const auto detail = lookup_override(" found (unlisted / standout: ");
+                    if ((live || kind.starts_with(vehicle)) && !title.empty() && !detail.empty()) {
+                        return (live ? std::string{} : std::string(kind.substr(vehicle.size())) + " ") +
+                               std::string(title) + std::string(body.substr(0, count)) + std::string(detail) +
+                               std::string(body.substr(split + 2)) + ")";
+                    }
+                }
             }
             constexpr V rescan = " for active, disabled, and example .luau mods.";
             if (key.starts_with("Rescans ") && key.ends_with(rescan)) {

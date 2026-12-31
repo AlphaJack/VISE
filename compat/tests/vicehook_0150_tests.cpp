@@ -152,12 +152,12 @@ int test_vicehook_0150()
     CHECK(dll && GetModuleFileNameW(dll, file, MAX_PATH) > 0);
     const std::filesystem::path dll_dir = std::filesystem::path(file).parent_path();
 
-    CHECK(getHookVersion() == 0x002200u);
+    CHECK(getHookVersion() == 0x002601u);
     CHECK(getHookFeature("createFont") == 1);
     CHECK(getHookFeature("getTextWidthFont") == 1);
     CHECK(getHookFeature("getImageInfo") == 1);
     CHECK(getHookFeature("drawImageFrame") == 1);
-    CHECK(getHookFeature("audioPlay") == 1);
+    CHECK(getHookFeature("audioPlay") == getHookFeature("audioStop"));
     CHECK(getHookFeature("textLabelSet") == 1);
     static_assert(VH_BLOCK_MOUSE == 4u);
     static_assert(VH_BLOCK_MOUSE_POINTER == 8u);

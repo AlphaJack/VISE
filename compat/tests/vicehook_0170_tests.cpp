@@ -118,9 +118,9 @@ int main()
 #define VH_EXPORT(symbol, since) CHECK(GetProcAddress(module, #symbol) != nullptr); CHECK(getHookFeature(#symbol) >= 0);
 #include "../vicehook/exports0170.inc"
 #undef VH_EXPORT
-    CHECK(getHookVersion() == 0x002200u);
+    CHECK(getHookVersion() == 0x002601u);
     char build[128]{};
-    CHECK(getHookBuild(build, sizeof(build)) > 0 && std::string(build).starts_with("0.34.0 dev "));
+    CHECK(getHookBuild(build, sizeof(build)) > 0 && std::string(build).starts_with("0.38.1 dev "));
     CHECK(getHookFeature("audioNotAnExport") == -1 && getHookFeature("hudNotAnExport") == -1);
     CHECK(getHookFeature(nullptr) == -1 && getHookFeature("") == -1);
     CHECK(!textLabelSet(1, nullptr) && !textLabelSet(1, ""));
@@ -133,10 +133,10 @@ int main()
     CHECK(textLabelGet(1, small, -1) == 511 && small[2] == 'c');
     textLabelClear(1); CHECK(textLabelGet(1, small, 1) == 0 && small[0] == 0);
     textLabelClear(999);
-    for (uint32_t i = 0; i < 256; ++i) CHECK(textLabelSet(i, "cached"));
-    CHECK(!textLabelSet(256, "overflow") && textLabelSet(0, "replace"));
-    for (uint32_t i = 0; i < 256; ++i) textLabelClear(i);
-    CHECK(textLabelSet(256, "reuse")); textLabelClear(256);
+    for (uint32_t i = 0; i < 1024; ++i) CHECK(textLabelSet(i, "cached"));
+    CHECK(!textLabelSet(1024, "overflow") && textLabelSet(0, "replace"));
+    for (uint32_t i = 0; i < 1024; ++i) textLabelClear(i);
+    CHECK(textLabelSet(1024, "reuse")); textLabelClear(1024);
     std::thread worker([] { (void)textLabelSet(11, "thread"); }); worker.join();
     CHECK(textLabelGet(11, small, 1) == 6 && small[0] == 0); textLabelClear(11);
     CHECK(hudPromptFor("off fiber", 1) == 0 && !hudPromptPressed(0) && !hudPromptShown(0)); hudPromptDelete(0);
@@ -186,6 +186,7 @@ int main()
     std::memcpy(wave.data() + 36, "data", 4); put32(40, static_cast<uint32_t>(wave.size() - 44u));
     { std::ofstream out(wav, std::ios::binary); out.write(reinterpret_cast<const char*>(wave.data()), static_cast<std::streamsize>(wave.size())); CHECK(out.good()); }
     const int flat = audioPlay(wav.c_str(), 0.1f, TRUE);
+    CHECK(getHookFeature("audioPlay") == (flat > 0 ? 1 : 0));
     if (flat > 0) {
         CHECK(audioPlaying(flat) == 1 && !audioMove(flat, {1, 2, 3}));
         CHECK(audioVolume(flat, 0) && !audioVolume(flat, -1) && !audioVolume(flat, 2));

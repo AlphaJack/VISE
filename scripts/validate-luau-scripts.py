@@ -280,9 +280,9 @@ NATIVE_CALL_RE = re.compile(
 
 # Maximum .luau source size the VISE Luau script watcher accepts by default, and the
 # range vise.ini's max_source_bytes is clamped to (plugins/luau/src/luau_config.hpp).
-MAX_WATCHER_SOURCE_BYTES = 256 * 1024
+MAX_WATCHER_SOURCE_BYTES = 1024 * 1024
 MIN_MAX_SOURCE_BYTES = 4 * 1024
-UPPER_MAX_SOURCE_BYTES = 1024 * 1024
+UPPER_MAX_SOURCE_BYTES = 4 * 1024 * 1024
 
 # Exact slot types accepted by parse_slot_type() in plugins/luau/src/plugin.cpp:390-442.
 # Maps token -> (native_slot_cells, lua_value_count).

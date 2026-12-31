@@ -9095,6 +9095,9 @@ type ViseApi = {
     version: () -> ViseVersionInfo,
     -- Returns the host platform identifier ("windows", "linux", or "unknown").
     platform: () -> VisePlatform,
+    -- Returns the active VISE BCP-47 language code (for example "en" or "zh-CN"),
+    -- available during script load before Tick 1.
+    language: () -> string,
     -- Returns a live snapshot of runtime tick, script, listener, timer, and storage telemetry.
     stats: () -> ViseRuntimeStats,
     time: ViseTimeApi,

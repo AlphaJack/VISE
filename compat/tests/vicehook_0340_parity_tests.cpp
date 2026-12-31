@@ -955,9 +955,9 @@ int main()
     const DWORD dll_len = GetModuleFileNameW(dll, dll_path_w, static_cast<DWORD>(std::size(dll_path_w)));
     CHECK(dll_len > 0u && dll_len < std::size(dll_path_w));
 
-    // 1. Exact PE export count = 356 (all 351 ViceHook 0.34.0 SDK exports + 5 VISE host bindings),
-    //    preserving @1..@315 untouched and appending @316..@356 in exact order.
-    CHECK(count_pe_exports(dll) == 356u);
+    // 1. Exact PE export count = 363 (all 358 ViceHook 0.38.1 SDK exports + 5 VISE host bindings),
+    //    preserving @1..@315 untouched and appending @316..@363 in exact order.
+    CHECK(count_pe_exports(dll) == 363u);
     CHECK(GetProcAddress(dll, "scriptRegister") == GetProcAddress(dll, MAKEINTRESOURCEA(20)));
     CHECK(GetProcAddress(dll, "savesCancel") == GetProcAddress(dll, MAKEINTRESOURCEA(315)));
 
@@ -1003,8 +1003,10 @@ int main()
         "phoneSims",               // @354
         "phoneSimThreads",         // @355
         "phoneCall",               // @356
+        "gravitySet", "gravityReset", "gravityGet", "getHookKeyName",
+        "getHookKeyDefault", "resetHookKeys", "passHookKeys",
     };
-    static_assert(std::size(kParityExports) == 41u);
+    static_assert(std::size(kParityExports) == 48u);
     for (size_t i = 0u; i < std::size(kParityExports); ++i) {
         const auto by_name = GetProcAddress(dll, kParityExports[i]);
         const auto by_ord = GetProcAddress(dll, MAKEINTRESOURCEA(316u + i));
@@ -1118,7 +1120,7 @@ int main()
 
     // All 41 features should report 1 with full mocks attached.
     for (const char* sym : kParityExports)
-        CHECK(getHookFeature(sym) == 1);
+        CHECK(getHookFeature(sym) == (std::strncmp(sym, "gravity", 7) == 0 ? 0 : 1));
 
     // 2. Catalog, part values & thumbs (any-thread)
     {
@@ -1276,6 +1278,6 @@ int main()
 
     attachment.detach();
     std::filesystem::remove_all(tmp_root, ec);
-    std::puts("ViceHook 0.34.0 full-parity (351/351) tests PASSED");
+    std::puts("ViceHook 0.38.1 export coverage (358/358) tests PASSED");
     return 0;
 }

@@ -134,6 +134,30 @@ fffaaf03d8994415   # the badge
 ```
 
 The "holding" line counts the keys in sets the title granted (`256 of 300 ...; the rest when the texture-set pools have room` while some wait for room, then one more line when all are granted). It does not confirm that the mips are resident yet.
+### The texture list of a new model (`<file>.like`)
+
+A new `addon/` model has no stock entry, so it gets no external texture list: the textures it shares with the game are not loaded with it, and it draws untextured or see-through up close. A sidecar names a stock model of the same type, the donor. When `vise-vfs` registers the new model, the model takes the donor's list, as a replacement keeps the stock entry's:
+
+```text
+mods/stream/my_car/my_car.zft
+mods/stream/my_car/my_car.zft.like
+```
+
+```text
+# my_car.zft.like: the donor, by its name or by 0x and 16 hex digits
+blista
+```
+
+- One donor per sidecar: its asset name without extension (letters, digits, `_`, `-`, `.`; any case), or `0x` and 16 hex digits, its 64-bit key. By key it is found only in a streaming module that looks its assets up by their 64-bit key; use the name otherwise. `#` comments and blank lines allowed, at most 4 KiB. Anything else rejects the sidecar (one log line).
+- Only next to a `.zft`, `.zdr` or `.zdd` the scan uses, and only for a new asset (`registered_addon`): a replacement keeps the stock entry's list, and a sidecar next to one is not used. The donor is looked up among the assets of the model's own type.
+- The donor must be an archive entry. The new model gets the dependencies the title keeps for that entry, as a replacement gets its stock entry's, so a donor whose entry has no list gives it none (`vise-vfs` does not read the list itself). When the donor's archive has not registered it yet, the list is taken at a later sync (up to 300 syncs, then one `sync_error` line). A donor that a loose file replaces, or whose archive entry cannot be read, gets one `sync_error` line, and the model stays registered without a list. When the model's own stock entry mounts first (it becomes a replacement), it keeps that entry's list and the waiting donor is dropped. Without a sidecar nothing changes.
+- `<file>.needs` still adds textures on top of the donor's list. Sidecars are never stream files themselves. Live Rescan reads them again; a model registered before keeps the list it took.
+
+```text
+[vise-vfs] [like] 1 of 1 .like donor(s) used
+[vise-vfs] [stream:texture_list] ...\my_car\my_car.zft (took the texture list of 'blista' (strIdx=..., donor handle=0x...))
+```
+
 ### Shared tables (`packages/<id>/tables/`)
 
 An add-on vehicle needs rows in tables that every vehicle shares: the vehicle register (`lights_and_vehicleinfo`), the content list (`vehiclecontent`), and the models, walk, rig, rims and handling lists. These are binary (`RSC8`, `PSIN`, `RBF0`), so `.vpatch.json` patches skip them, and a whole copy in `stream/` lets only one package win. A package can instead ship its own rows, and `vise-vfs` merges every active package's rows into one copy of each table and serves it in place of the stock entry.
@@ -173,25 +197,30 @@ packages/<id>/tables/
 
 Paths are relative to `tables/`: `/` or `\`, no `:`, `.` or `..` segment, at most 250 bytes, not reached through a link. Each data file is at most 64 MiB; each list holds at most 256 items.
 
-The tables and the entries they replace (served as `0x<entry>.zmt`):
+The tables, the entries they replace and how the merged entry is served:
 
-| Name | Archive (nested archive) | Entry | Form |
-| :--- | :--- | :--- | :--- |
-| `register` | `packs.rpf` (`0x323df7ea46ec4c21`) | `0x6c515f365f7bdf08` | RSC8 resource |
-| `vehicles` | `packs.rpf` (`0x323df7ea46ec4c21`) | `0xfbdbcf412c1e487f` | plain `PSIN` |
-| `models` | `levels.rpf` (`0x3a60648d1eaddf1e`) | `0x92769c3150ab96c9` | plain `PSIN` |
-| `walk` | `navmeshes.rpf` (`0xf657f29853e656af`) | `0x9cb6b7b081fcd2d2` | RSC8 resource |
-| `rig` | `anim.rpf` | `0x27b40c11f3f04259` | plain `RBF0` |
-| `rims` | `levels.rpf` (`0xa82304007614c489`) | `0xa95e3468b8ac9fca` | plain `PSIN` |
-| `handling` | `data.rpf` | `0xffa84d3f6db63be3` | plain `PSIN` |
-| `tints` | `common.rpf` | `0x247939e0c7e03c72` | not served |
+| Name | Archive (nested archive) | Entry | Form | Served as |
+| :--- | :--- | :--- | :--- | :--- |
+| `register` | `packs.rpf` (`0x323df7ea46ec4c21`) | `0x6c515f365f7bdf08` | RSC8 resource | `lights_and_vehicleinfo.zmt` |
+| `vehicles` | `packs.rpf` (`0x323df7ea46ec4c21`) | `0xfbdbcf412c1e487f` | plain `PSIN` | `vehiclecontent.zmt` |
+| `models` | `levels.rpf` (`0x3a60648d1eaddf1e`) | `0x92769c3150ab96c9` | plain `PSIN` | `0x<entry>.zmt` |
+| `walk` | `navmeshes.rpf` (`0xf657f29853e656af`) | `0x9cb6b7b081fcd2d2` | RSC8 resource | `0x<entry>.zmt` |
+| `rig` | `anim.rpf` | `0x27b40c11f3f04259` | plain `RBF0` | `0x<entry>.zmt` |
+| `rims` | `levels.rpf` (`0xa82304007614c489`) | `0xa95e3468b8ac9fca` | plain `PSIN` | `0x<entry>.zmt` |
+| `handling` | `data.rpf` | `0xffa84d3f6db63be3` | plain `PSIN` | `platform:/data/vehiclehandling.zmt` (Layer 1) |
+| `tints` | `common.rpf` | `0x247939e0c7e03c72` | not served | |
 
 Rules:
 
 - **Stock entries.** `vise-vfs` reads each stock entry from the player's own archives in the game folder, the one byte ranges use (with `data/ttdb`, found as the runners find it, `VISE_GAME_DIR` first), which must also hold `game_scarlett_master.exe` (logged once as `table merge: stock entries from <folder>`). It decrypts their tables of contents and the entries with the keys and cipher tables it finds in that `game_scarlett_master.exe` by their shape: no key, table or offset of the title is in VISE. Then it inflates the entry's zlib chunks and gives a resource its loose RSC8 header (`src/rpf9.hpp`). An entry read once is kept for later Rescans. The stock entry must be of the type `ext` names; a diff whose `ext` names another type is skipped alone. Without the game folder, or when an entry cannot be read, every contribution to that entry is skipped with one log line.
 - **Order.** Per entry: the stock entry, then every diff in package order (`(load_order, id)`, then the order in `tables.json`), then the table's merge with every package's rows in that order. Two diffs that change the same bytes: the later one wins.
 - **Checked at load.** A diff whose stock entry has another size or FNV-1a (another game version) is skipped with one log line, as is a fragment, part or name the merge refuses. The other contributions still load. A `tables.json` that does not parse, has an unknown key or a bad path is rejected as a whole. An entry with nothing left to change is not served.
-- **Serving.** The merged entries are written to `mods/.vise_cache/tables/0x<16 hex>.<ext>` and served as the first package stream root, through the same path as `mods/stream/0x<16 hex>.zmt`. A file named after an asset and one named after its number are one asset (`vehiclecontent.zmt` is `0xfbdbcf412c1e487f.zmt`). So a merged table wins over a package's whole copy in `stream/` under either name, and a loose copy in `mods/stream/` under either name wins over the merged table (logged as a collision). The same limit applies: the stock entry mounts first and is replaced afterwards, so a table the game has already loaded is not replaced (`already loaded in memory`).
+- **Serving.** The title finds the tables in three ways, and each merged entry is served the way the title finds its stock one:
+  - **By name** (`register`, `vehicles`: `.zmt` entries of `vehicle_metadata.rpf`, whose entry is mm3 of the name). They are registered under their name when the archive mounts, and the `.zmt` streaming module finds no slot by the number: a file named `0x6c515f365f7bdf08.zmt` ends with `no stock asset of this type has this number`. So they are written as `mods/.vise_cache/tables/<name>.zmt` and replace the stock entry at its mount, as a package's `stream/vehiclecontent.zmt` does (`[stream:intercepted_at_mount]`). The stock entry must mount after `vise-vfs` hooks the stream registration.
+  - **By path** (`handling`: data.rpf keys its entries by their path, `0xffa84d3f6db63be3` is mm3 of `data/vehiclehandling`). The title opens it as `platform:/data/vehiclehandling.zmt`, so it is written as `mods/.vise_cache/table-paths/platform/data/vehiclehandling.zmt`, a folder served as the first package `overrides/` root (Layer 1).
+  - **By number** (the others, and the entries `diffs` name). Written as `mods/.vise_cache/tables/0x<16 hex>.<ext>`, served as `mods/stream/0x<16 hex>.zmt` is. Not checked in the game yet for these tables.
+
+  The stream folder is the first package stream root, so a merged table wins over a package's whole copy in `stream/` under its name or number, and a loose copy in `mods/stream/` wins over it (logged as a collision). A loose `mods/platform/data/vehiclehandling.zmt` wins over the merged handling. A table the game has already loaded is not replaced (`already loaded in memory`).
 - **Live Rescan** rebuilds every merged table and removes the ones no longer served. When one of them cannot be removed, or a table cannot be written in full, no merged table is served and the log says why. A table the game has already loaded keeps its old rows until the next start.
 - **Tints** are not served. The list is an untyped entry of `common.rpf` (218 zlib chunks in `1.0.2.1`), not a streaming entry, so no entry number reaches it. Serving it means serving a rebuilt `common.rpf`, and the TOC has to change with the entry: its chunk table is in the TOC, and new contents would have to compress to the same stored length in each of the 218 chunks. The executable holds only the decrypting direction of the TOC keys, so a rebuilt TOC is written in the clear. vicerpf-core notes that the title then loads the archive only with its archive signature check off. s21carloader switches that check off in memory. `vise-vfs` does neither, so tints parts are skipped with one log line. #611's byte ranges would not change that: the bytes to splice in are the same rebuilt TOC.
 

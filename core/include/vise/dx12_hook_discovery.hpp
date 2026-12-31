@@ -70,7 +70,8 @@ Dx12VtableDiscovery probe_dx12_vtables(bool prefer_warp = false) noexcept;
 Dx12CodeModule classify_dx12_code_module(const void* address) noexcept;
 
 // `fallback` is used when vise.ini is missing. A present vise.ini wins so
-// vise_core.dll and vise-menu.asi apply the same mode.
+// vise_core.dll and vise-menu.asi apply the same mode. It is the one in the folder
+// of vise_core.dll, then the one beside the host exe (find_vise_ini_path).
 FrameGenCompatMode resolve_frame_gen_mode(FrameGenCompatMode fallback) noexcept;
 
 // Fills module_loaded / module_beside_host / host_is_vodka_runner.

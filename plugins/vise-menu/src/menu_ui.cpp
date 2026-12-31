@@ -39,11 +39,12 @@ struct ThemePalette {
     ImU32 header_bl;
     ImU32 header_br;
     ImU32 accent;
-    ImU32 accent_sel; // Darker accent, readable on the light selected row.
     ImU32 accent_dim;
     ImU32 footer_bg;
     ImU32 toggle_on;
     ImU32 toggle_on_sel;
+    ImU32 save;
+    ImU32 save_sel; // Darker, like toggle_on_sel.
 };
 
 ImU32 imu(banner::Rgba c) noexcept {
@@ -58,11 +59,12 @@ ThemePalette palette_for(int theme_id) noexcept {
     p.header_bl = imu(s.header_bl);
     p.header_br = imu(s.header_br);
     p.accent = imu(s.accent);
-    p.accent_sel = imu(banner::mix(s.accent, banner::Rgba{0, 0, 0, 255}, 0.40f));
     p.accent_dim = imu(s.accent_dim);
     p.footer_bg = imu(s.footer_bg);
     p.toggle_on = imu(s.toggle_on);
     p.toggle_on_sel = imu(s.toggle_on_sel);
+    p.save = imu(s.save);
+    p.save_sel = imu(banner::mix(s.save, banner::Rgba{0, 0, 0, 255}, 0.36f));
     return p;
 }
 
@@ -75,6 +77,30 @@ ImU32 scale_alpha(ImU32 col, float factor) noexcept {
     const unsigned int a = static_cast<unsigned int>((col >> IM_COL32_A_SHIFT) & 0xFFu);
     const unsigned int na = static_cast<unsigned int>(std::round(static_cast<float>(a) * clamped));
     return (col & ~(0xFFu << IM_COL32_A_SHIFT)) | ((na & 0xFFu) << IM_COL32_A_SHIFT);
+}
+
+// ON and OFF look like the toggle itself. `on_light` is the selected row.
+ImU32 start_state_color(const ThemePalette& pal, StartState state, bool on_light) noexcept {
+    switch (state) {
+        case StartState::On:   return on_light ? pal.toggle_on_sel : pal.toggle_on;
+        case StartState::Save: return on_light ? pal.save_sel : pal.save;
+        case StartState::Leave:
+        case StartState::Off:
+        default:               return on_light ? IM_COL32(62, 74, 92, 255) : IM_COL32(142, 156, 176, 225);
+    }
+}
+
+// The color of the dot tells the state.
+void draw_start_state_mark(ImDrawList* dl, ImVec2 c, StartState state, ImU32 col, float scale) {
+    if (state != StartState::Leave) {
+        dl->AddCircleFilled(c, 3.2f * scale, col);
+    }
+}
+
+// OFF and LEAVE get no mark where nothing is done at start, so most rows stay clean.
+bool start_state_has_mark(std::string_view row_id, StartState state) noexcept {
+    return state == StartState::On || state == StartState::Save ||
+           (state == StartState::Off && default_start_state(row_id) != StartState::Off);
 }
 
 std::string to_upper_ascii(const std::string& input) {
@@ -2266,6 +2292,7 @@ void MenuUi::set_open(bool open) noexcept {
         page_refresh_accum_sec_ = 0.0f;
         emit_feedback(MenuSoundEvent::Open);
     } else {
+        confirm_action_ = nullptr;
         filter_active_ = false;
         filter_text_.clear();
         cancel_text_input();
@@ -2488,7 +2515,7 @@ HoverPreviewSelection MenuUi::hover_preview_selection() const noexcept {
 
 void MenuUi::begin_filter() {
     ensure_page_loaded(false);
-    if (text_input_active_) {
+    if (text_input_active_ || confirm_action_) {
         return;
     }
     if (!is_page_searchable() && !filter_active_ && filter_text_.empty()) {
@@ -2601,6 +2628,10 @@ void MenuUi::clear_filter() {
         cancel_text_input();
         return;
     }
+    if (confirm_action_) { // Esc on a searched page
+        nav_back();
+        return;
+    }
     const bool had_filter = filter_active_ || !filter_text_.empty();
     filter_active_ = false;
     filter_text_.clear();
@@ -2655,7 +2686,7 @@ void MenuUi::cancel_text_input() {
 }
 
 bool MenuUi::begin_key_capture() {
-    if (!open_ || text_input_active_ || filter_active_) {
+    if (!open_ || text_input_active_ || filter_active_ || confirm_action_) {
         return false;
     }
     ensure_page_loaded(false);
@@ -2925,7 +2956,7 @@ void MenuUi::text_input_backspace() {
     if (!text_input_active_ || key_capture_active_ || text_input_text_.empty()) {
         return;
     }
-    text_input_text_.pop_back();
+    pop_utf8_codepoint(text_input_text_);
     filter_blink_sec_ = 0.0f;
 }
 
@@ -3100,7 +3131,7 @@ void MenuUi::enter_submenu(const std::string& target_id) {
 }
 
 void MenuUi::nav_up() {
-    if (text_input_active_) {
+    if (text_input_active_ || step_confirm(false)) {
         return;
     }
     ensure_page_loaded(false);
@@ -3126,7 +3157,7 @@ void MenuUi::nav_up() {
 }
 
 void MenuUi::nav_down() {
-    if (text_input_active_) {
+    if (text_input_active_ || step_confirm(true)) {
         return;
     }
     ensure_page_loaded(false);
@@ -3152,7 +3183,7 @@ void MenuUi::nav_down() {
 }
 
 void MenuUi::nav_page_up() {
-    if (text_input_active_) {
+    if (text_input_active_ || step_confirm(false)) {
         return;
     }
     ensure_page_loaded(false);
@@ -3182,7 +3213,7 @@ void MenuUi::nav_page_up() {
 }
 
 void MenuUi::nav_page_down() {
-    if (text_input_active_) {
+    if (text_input_active_ || step_confirm(true)) {
         return;
     }
     ensure_page_loaded(false);
@@ -3212,7 +3243,7 @@ void MenuUi::nav_page_down() {
 }
 
 void MenuUi::nav_home() {
-    if (text_input_active_) {
+    if (text_input_active_ || step_confirm(false)) {
         return;
     }
     ensure_page_loaded(false);
@@ -3237,7 +3268,7 @@ void MenuUi::nav_home() {
 }
 
 void MenuUi::nav_end() {
-    if (text_input_active_) {
+    if (text_input_active_ || step_confirm(true)) {
         return;
     }
     ensure_page_loaded(false);
@@ -3262,7 +3293,7 @@ void MenuUi::nav_end() {
 }
 
 void MenuUi::step_row_horizontal(int delta) {
-    if (text_input_active_) {
+    if (text_input_active_ || step_confirm(delta > 0)) {
         return;
     }
     ensure_page_loaded(false);
@@ -3354,6 +3385,15 @@ void MenuUi::nav_select() {
         submit_text_input();
         return;
     }
+    if (confirm_action_) {
+        const auto action = std::exchange(confirm_action_, nullptr);
+        if (confirm_accept_) {
+            invoke_row_callback(action);
+        }
+        emit_feedback(confirm_accept_ ? MenuSoundEvent::Select : MenuSoundEvent::Back);
+        ensure_page_loaded(true);
+        return;
+    }
     ensure_page_loaded(false);
     if (!is_selectable(selected_index_)) {
         return;
@@ -3429,23 +3469,105 @@ void MenuUi::nav_select() {
     }
 }
 
-bool MenuUi::can_pin_row(const MenuRow& row) const {
-    return startup_pin_handler_ && !row.on_secondary && row.kind == RowKind::Toggle &&
+bool MenuUi::has_start_state(const MenuRow& row) const {
+    return start_state_cycle_ && start_state_of_ && !row.on_secondary && row.kind == RowKind::Toggle &&
            active_page_.bindable && is_startup_row_allowed(row.id);
 }
 
-std::string MenuUi::startup_pin_hint() const {
+std::optional<MenuUi::StartStateHint> MenuUi::start_state_hint() const {
     const MenuRow* row = selected_row();
-    if (text_input_active_ || row == nullptr || !can_pin_row(*row)) {
-        return {};
+    if (text_input_active_ || row == nullptr || !has_start_state(*row)) {
+        return std::nullopt;
     }
-    const char* key = !settings_.gamepad_enabled ? "F7: "
-        : is_playstation_gamepad(active_gamepad_kind()) ? "F7 / Square: " : "F7 / X: ";
-    return global_menu_i18n().translate(key) + global_menu_i18n().translate("Default ON / OFF");
+    const auto& i18n = global_menu_i18n();
+    StartStateHint hint{};
+    hint.text = i18n.translate(!settings_.gamepad_enabled ? "F7"
+                               : is_playstation_gamepad(active_gamepad_kind()) ? "F7 / Square" : "F7 / X") +
+                ": " + i18n.translate("Change start mode | Now:");
+    hint.state = start_state_of_(row->id);
+    hint.state_name = i18n.translate(std::string(start_state_name(hint.state)));
+    return hint;
+}
+
+void MenuUi::ask_confirm(std::string title, std::string text, std::string accept_label,
+                         std::function<void()> on_confirm, bool warning) {
+    confirm_title_ = std::move(title);
+    confirm_text_ = std::move(text);
+    confirm_accept_label_ = std::move(accept_label);
+    confirm_action_ = std::move(on_confirm);
+    confirm_accept_ = false;
+    confirm_warning_ = warning;
+    filter_active_ = false; // The keys go to the window; the search text stays.
+}
+
+bool MenuUi::step_confirm(bool accept) noexcept {
+    if (!confirm_action_) {
+        return false;
+    }
+    if (confirm_accept_ != accept) {
+        confirm_accept_ = accept;
+        emit_feedback(MenuSoundEvent::Navigate);
+    }
+    return true;
+}
+
+void MenuUi::draw_confirm(ImDrawList* dl, ImFont* body_font, ImFont* bold_font, float font_size, float x, float y,
+                          float w, float ui_scale, const FallbackGlyphProvider* fb) const {
+    const ThemePalette pal = palette_for(settings_.theme);
+    const auto& i18n = global_menu_i18n();
+    const std::string title = i18n.translate(confirm_title_);
+    const std::string text = i18n.translate(confirm_text_);
+    const std::string buttons[] = {i18n.translate("Cancel"), i18n.translate(confirm_accept_label_)};
+
+    const float pad = snap_px(12.0f * ui_scale);
+    const float wrap_w = w - 2.0f * pad;
+    const float title_size = font_size * 1.15f;
+    const float badge = confirm_warning_ ? snap_px(title_size * 1.25f) : 0.0f; // "!" before the title.
+    const float title_x = confirm_warning_ ? badge + snap_px(8.0f * ui_scale) : 0.0f;
+    const float title_wrap = std::max(1.0f, wrap_w - title_x);
+    const float title_h = std::max(badge, measure_utf8_text(bold_font, title_size, title.c_str(), title_wrap, fb).y);
+    const float text_h = measure_utf8_text(body_font, font_size, text.c_str(), wrap_w, fb).y;
+    const float gap = snap_px(6.0f * ui_scale);
+    const float button_h = snap_px(font_size * 1.9f);
+    const float h = snap_px(pad + title_h + gap + text_h + 2.0f * gap + 2.0f * button_h + gap + pad);
+
+    draw_drop_shadow(dl, ImVec2(x, y), ImVec2(x + w, y + h));
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), IM_COL32(10, 14, 22, 252));
+    dl->AddRect(ImVec2(x, y), ImVec2(x + w, y + h), IM_COL32(255, 255, 255, 48));
+    constexpr ImU32 kWarning = IM_COL32(220, 38, 38, 255);
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + 2.0f), confirm_warning_ ? kWarning : pal.accent);
+
+    float cy = y + pad;
+    if (confirm_warning_) {
+        const ImVec2 center(snap_px(x + pad + badge * 0.5f), snap_px(cy + badge * 0.5f));
+        dl->AddCircleFilled(center, badge * 0.5f, kWarning);
+        const ImVec2 mark = measure_utf8_text(bold_font, title_size, "!", 0.0f, fb);
+        draw_utf8_text(dl, bold_font, title_size,
+                       ImVec2(snap_px(center.x - mark.x * 0.5f), snap_px(center.y - mark.y * 0.5f)),
+                       IM_COL32(255, 255, 255, 255), "!", 0.0f, fb);
+    }
+    const float title_y = measure_utf8_text(bold_font, title_size, title.c_str(), title_wrap, fb).y;
+    draw_utf8_text(dl, bold_font, title_size, ImVec2(x + pad + title_x, snap_px(cy + (title_h - title_y) * 0.5f)),
+                   IM_COL32(255, 255, 255, 255), title.c_str(), title_wrap, fb);
+    cy += title_h + gap;
+    draw_utf8_text(dl, body_font, font_size, ImVec2(x + pad, snap_px(cy)), IM_COL32(226, 233, 244, 242), text.c_str(), wrap_w, fb);
+    cy += text_h + 2.0f * gap;
+    for (int i = 0; i < 2; ++i) {
+        const bool selected = (i == 1) == confirm_accept_;
+        const ImVec2 b0(x + pad, snap_px(cy));
+        const ImVec2 b1(x + w - pad, snap_px(cy) + button_h);
+        dl->AddRectFilled(b0, b1, selected ? IM_COL32(240, 244, 250, 250) : IM_COL32(255, 255, 255, 14), 3.0f);
+        dl->AddRect(b0, b1, selected ? pal.accent : IM_COL32(255, 255, 255, 48), 3.0f);
+        ImFont* font = selected ? bold_font : body_font;
+        const ImVec2 size = measure_utf8_text(font, font_size, buttons[i].c_str(), 0.0f, fb);
+        draw_utf8_text(dl, font, font_size, ImVec2(snap_px((b0.x + b1.x - size.x) * 0.5f), snap_px(b0.y + (button_h - size.y) * 0.5f)),
+                       selected ? IM_COL32(14, 18, 28, 255) : IM_COL32(200, 210, 226, 235), buttons[i].c_str(), 0.0f, fb);
+        cy += button_h + gap;
+    }
 }
 
 void MenuUi::nav_secondary() {
-    if (text_input_active_) {
+    if (text_input_active_ || confirm_action_) {
         return;
     }
     ensure_page_loaded(false);
@@ -3458,12 +3580,12 @@ void MenuUi::nav_secondary() {
         invoke_row_callback(row.on_secondary);
         emit_feedback(MenuSoundEvent::Favorite);
         ensure_page_loaded(true);
-    } else if (can_pin_row(row)) {
-        StartupToggle pin{row.id, row.label};
-        if (auto fresh = find_row_by_id(pin.row_id)) {
-            pin.label = fresh->label; // English, whatever the menu language
+    } else if (has_start_state(row)) {
+        StartupToggle item{row.id, row.label};
+        if (auto fresh = find_row_by_id(item.row_id)) {
+            item.label = fresh->label; // English, whatever the menu language
         }
-        startup_pin_handler_(pin);
+        start_state_cycle_(item);
         emit_feedback(MenuSoundEvent::Favorite);
         ensure_page_loaded(true);
     }
@@ -3476,6 +3598,11 @@ void MenuUi::nav_back() {
     ++hover_page_revision_;
     if (text_input_active_) {
         cancel_text_input();
+        emit_feedback(MenuSoundEvent::Back);
+        return;
+    }
+    if (confirm_action_) {
+        confirm_action_ = nullptr;
         emit_feedback(MenuSoundEvent::Back);
         return;
     }
@@ -3931,9 +4058,10 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
                 // Determine right-hand reserved width so label never overlaps right control.
                 float right_reserve = 12.0f * ui_scale + scroll_reserve;
-                // A dot marks a toggle that is switched on at every start.
-                const bool default_on = can_pin_row(row) && startup_is_pinned_ && startup_is_pinned_(row.id);
-                const float default_dot_w = default_on ? 11.0f * text_scale : 0.0f;
+                const std::optional<StartState> row_start =
+                    has_start_state(row) ? std::optional(start_state_of_(row.id)) : std::nullopt;
+                const bool start_mark = row_start && start_state_has_mark(row.id, *row_start);
+                const float start_mark_w = start_mark ? 11.0f * text_scale : 0.0f;
                 std::string value_str;
                 switch (row.kind) {
                     case RowKind::Submenu:
@@ -3943,7 +4071,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                         }
                         break;
                     case RowKind::Toggle:
-                        right_reserve = 52.0f * text_scale + default_dot_w + scroll_reserve;
+                        right_reserve = 52.0f * text_scale + start_mark_w + scroll_reserve;
                         if (!row.right_text.empty()) {
                             right_reserve += measure_utf8_text(f_body, body_size * 0.86f, row.right_text.c_str(), 0.0f, fb).x + 10.0f * ui_scale;
                         }
@@ -3963,7 +4091,8 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                         } else {
                             value_str = row.right_text;
                         }
-                        right_reserve = measure_utf8_text(f_body, body_size, value_str.c_str(), 0.0f, fb).x + 36.0f * ui_scale + scroll_reserve;
+                        right_reserve = measure_utf8_text(f_body, body_size, value_str.c_str(), 0.0f, fb).x + 36.0f * ui_scale +
+                                        (row.start_mark ? 11.0f * text_scale : 0.0f) + scroll_reserve;
                         break;
                     }
                     case RowKind::Action:
@@ -4025,16 +4154,16 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     }
                     case RowKind::Toggle: {
                         const float pill_w_est = std::clamp(body_size * 2.55f, 38.0f * text_scale, 48.0f * text_scale);
-                        if (default_on) {
-                            dl->AddCircleFilled(ImVec2(right_edge - pill_w_est - 6.0f * text_scale, rcy), 3.0f * text_scale,
-                                                is_sel ? pal.accent_sel : pal.accent);
+                        if (start_mark) {
+                            draw_start_state_mark(dl, ImVec2(right_edge - pill_w_est - 6.0f * text_scale, rcy), *row_start,
+                                                  start_state_color(pal, *row_start, is_sel), text_scale);
                         }
                         if (!row.right_text.empty()) {
                             const float rsz_font = body_size * 0.86f;
                             const ImVec2 rsz = measure_utf8_text(f_body, rsz_font, row.right_text.c_str(), 0.0f, fb);
                             const ImU32 rcol = is_sel ? IM_COL32(42, 52, 68, 225) : IM_COL32(158, 174, 198, 215);
                             draw_utf8_text(dl, f_body, rsz_font,
-                                           ImVec2(snap_px(right_edge - pill_w_est - default_dot_w - 8.0f * ui_scale - rsz.x),
+                                           ImVec2(snap_px(right_edge - pill_w_est - start_mark_w - 8.0f * ui_scale - rsz.x),
                                                   snap_px(rcy - rsz.y * 0.5f)),
                                            rcol, row.right_text.c_str(), 0.0f, fb);
                         }
@@ -4044,6 +4173,11 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     case RowKind::IntSlider:
                     case RowKind::FloatSlider:
                     case RowKind::Choice:
+                        if (row.start_mark) {
+                            const float value_w = measure_utf8_text(row_font, body_size, value_str.c_str(), 0.0f, fb).x;
+                            draw_start_state_mark(dl, ImVec2(right_edge - value_w - 32.0f * ui_scale - 3.0f * text_scale, rcy), *row.start_mark,
+                                                  start_state_color(pal, *row.start_mark, is_sel), text_scale);
+                        }
                         draw_slider_value(dl, row_font, body_size, right_edge, rcy, value_str, is_sel, pal, fb);
                         break;
                     case RowKind::Action:
@@ -4162,9 +4296,8 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         if (const MenuRow* sel = selected_row()) {
             desc_text = sel->description;
         }
-        if (const std::string pin_hint = startup_pin_hint(); !pin_hint.empty()) {
-            desc_text += (desc_text.empty() ? "" : "\n") + pin_hint;
-        }
+        const std::optional<StartStateHint> start_hint = start_state_hint();
+        const bool has_box_text = !desc_text.empty() || start_hint;
         std::string desc_scratch;
         const char* desc_cstr = desc_text.empty() ? "" : resolve_display_text(desc_text, f_body, desc_scratch);
         constexpr int kLargePageHintMinRows = 24;
@@ -4184,8 +4317,13 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
         const float top_pad = snap_px(9.0f * ui_scale);
         const float bot_pad = snap_px(7.0f * ui_scale);
-        const float mid_gap = desc_text.empty() ? 0.0f : snap_px(7.0f * ui_scale);
-        const float desc_h = snap_px(top_pad + desc_sz.y + mid_gap + (desc_text.empty() ? 0.0f : snap_px(6.0f * ui_scale)) + hint_sz.y + bot_pad);
+        const float mid_gap = has_box_text ? snap_px(7.0f * ui_scale) : 0.0f;
+        const float start_gap = desc_text.empty() ? 0.0f : snap_px(7.0f * ui_scale);
+        const float start_line_h = start_hint
+            ? snap_px(measure_utf8_text(f_bold, desc_font_size, start_hint->state_name.c_str(), 0.0f, fb).y)
+            : 0.0f;
+        const float start_h = start_hint ? start_gap + start_line_h : 0.0f;
+        const float desc_h = snap_px(top_pad + desc_sz.y + start_h + mid_gap + (has_box_text ? snap_px(6.0f * ui_scale) : 0.0f) + hint_sz.y + bot_pad);
 
         draw_drop_shadow(dl, ImVec2(menu_x, desc_y), ImVec2(menu_x + menu_w, desc_y + desc_h));
         dl->AddRectFilledMultiColor(
@@ -4204,10 +4342,44 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             pal.accent);
 
         float cur_y = desc_y + top_pad;
-        if (!desc_text.empty()) {
-            draw_utf8_text(dl, f_body, desc_font_size, ImVec2(menu_x + pad_x, snap_px(cur_y)),
-                           IM_COL32(226, 233, 244, 242), desc_cstr, wrap_w, fb);
-            cur_y += desc_sz.y + mid_gap;
+        const auto draw_desc = [&] {
+            if (!desc_text.empty()) {
+                draw_utf8_text(dl, f_body, desc_font_size, ImVec2(menu_x + pad_x, snap_px(cur_y)),
+                               IM_COL32(226, 233, 244, 242), desc_cstr, wrap_w, fb);
+                cur_y += desc_sz.y;
+            }
+        };
+        const auto draw_start = [&] {
+            const float gap = 5.0f * ui_scale;
+            // A narrow menu with a large font gets a smaller line.
+            const float text_w = measure_utf8_text(f_body, desc_font_size, start_hint->text.c_str(), 0.0f, fb).x +
+                                 measure_utf8_text(f_bold, desc_font_size, start_hint->state_name.c_str(), 0.0f, fb).x;
+            const float size = desc_font_size * std::min(1.0f, (wrap_w - gap) / std::max(1.0f, text_w));
+            const float y = snap_px(cur_y);
+            float x = menu_x + pad_x;
+            const auto text = [&](ImFont* font, const std::string& s, ImU32 col) {
+                const ImVec2 sz = measure_utf8_text(font, size, s.c_str(), 0.0f, fb);
+                draw_utf8_text(dl, font, size, ImVec2(snap_px(x), snap_px(y + (start_line_h - sz.y) * 0.5f)), col,
+                               s.c_str(), 0.0f, fb);
+                x += sz.x + gap;
+            };
+            text(f_body, start_hint->text, IM_COL32(170, 184, 206, 225));
+            text(f_bold, start_hint->state_name, start_state_color(pal, start_hint->state, false));
+            cur_y += start_line_h;
+        };
+        // A long page at a large scale can push the end of the box off screen: this line first then.
+        const bool start_first = start_hint && desc_y + desc_h > screen_h;
+        if (start_first) {
+            draw_start();
+            cur_y += start_gap;
+        }
+        draw_desc();
+        if (start_hint && !start_first) {
+            cur_y += start_gap;
+            draw_start();
+        }
+        if (has_box_text) {
+            cur_y += mid_gap;
             dl->AddLine(
                 ImVec2(menu_x + pad_x, snap_px(cur_y)),
                 ImVec2(menu_x + menu_w - pad_x, snap_px(cur_y)),
@@ -4217,6 +4389,13 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
         draw_utf8_text(dl, f_body, hint_font_size, ImVec2(menu_x + pad_x, snap_px(cur_y)),
                        IM_COL32(148, 163, 184, 215), hint_str, wrap_w, fb);
+
+        if (confirm_action_) {
+            dl->AddRectFilled(ImVec2(menu_x, menu_y), ImVec2(menu_x + menu_w, desc_y + desc_h), IM_COL32(0, 0, 0, 150));
+            const float inset = snap_px(8.0f * ui_scale);
+            draw_confirm(dl, f_body, f_bold, desc_font_size, menu_x + inset, menu_y + inset,
+                         menu_w - 2.0f * inset, ui_scale, fb);
+        }
 
         const float exact_h = std::clamp((desc_y + desc_h) - menu_y, 16.0f, std::max(16.0f, screen_h - menu_y));
         const float exact_w = std::clamp(menu_w, 16.0f, std::max(16.0f, screen_w - menu_x));

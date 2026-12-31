@@ -408,8 +408,58 @@ if(VISE_BUILD_HOSTS AND TARGET vise_offline_core)
         COMMAND vise_menu_overlay_tests
     )
 
+    add_executable(vise_menu_overlay_backend_tests
+        tests/overlay_backend_tests.cpp
+        src/menu_i18n.cpp
+        src/menu_overlay.cpp
+        src/menu_ui.cpp
+        src/overlay_d3d11.cpp
+        src/overlay_dx12.cpp
+    )
+    # A vodka*.exe counts as a frame generation host without any DLL beside it.
+    set_target_properties(vise_menu_overlay_backend_tests PROPERTIES
+        OUTPUT_NAME "vodka-menu-overlay-backend-tests"
+    )
+    target_compile_definitions(vise_menu_overlay_backend_tests PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+    )
+    target_link_libraries(vise_menu_overlay_backend_tests PRIVATE
+        vise::sdk
+        vise::dx12_overlay
+        vise_menu_dx11_backend
+        vise_menu_pictures
+        d3d11
+        d3d12
+        dxgi
+        dwmapi
+        user32
+        gdi32
+    )
+    target_compile_features(vise_menu_overlay_backend_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_menu_overlay_backend_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_menu_overlay_backend_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(
+        NAME vise.offline.menu_overlay_backend
+        COMMAND vise_menu_overlay_backend_tests
+    )
+    set_tests_properties(vise.offline.menu_overlay_backend PROPERTIES TIMEOUT 120)
+
     target_link_libraries(vise_menu_overlay_tests PRIVATE vise_menu_pictures)
     target_link_libraries(vise_menu_ui_tests PRIVATE vise_menu_pictures)
+
+    # tests/staged_core.hpp loads a copy of vise_core.dll from a temporary folder.
+    foreach(target IN ITEMS vise_menu_overlay_tests vise_menu_ui_tests)
+        target_compile_definitions(${target} PRIVATE
+            VISE_MENU_TEST_CORE_DLL="$<TARGET_FILE:vise_core_dll>"
+        )
+        add_dependencies(${target} vise_core_dll)
+    endforeach()
 
     add_executable(vise_menu_picture_tests tests/native_pictures.cpp)
     target_include_directories(vise_menu_picture_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

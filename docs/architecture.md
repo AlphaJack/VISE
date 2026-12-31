@@ -11,7 +11,7 @@ runner
                  ├─ plugins/*.asi          native mods, C ABI 1.7 (append-only from 1.0)
                  ├─ plugins/luau.asi       first-party, same ABI
                  │    └─ scripts/*.luau
-                 ├─ ViceHook.dll           v0.10.1 bridge, 77 exports, getHookVersion 0x000A01
+                 ├─ ViceHook.dll           v0.38.1 bridge, 363 exports, getHookVersion 0x002601
                  └─ ScriptHook-VI bridge   shvi_plugin_load, shvi_api ABI 1.14
 ```
 
@@ -31,7 +31,7 @@ Native mods are `.asi` files (`.so` on Linux) that export `vise_plugin_init`. Th
 
 The Luau runtime is itself an `.asi` (`plugins/luau.asi` / `libvise-luau.so`). Script authors get `vise.log`, `vise.on_tick`, `vise.wait`, `vise.native`, `vise.gameui`, and `vise.ui`, with file-watch reload and errors contained to the script. Scripts live in `scripts/*.luau`.
 
-ViceHook plugins import `ViceHook.dll`. VISE's clean-room bridge (ViceHook v0.10.1, 77 exports, `getHookVersion` = `0x000A01`) is preloaded and bound before `plugins/` is scanned. See [compat-layer.md](compat-layer.md).
+ViceHook plugins import `ViceHook.dll`. VISE's clean-room bridge (ViceHook v0.38.1, 363 exports, `getHookVersion` = `0x002601`) is preloaded and bound before `plugins/` is scanned. Keyboard and pad snapshots follow plugin requests. The script tick disables player control during keyboard or pad navigation blocks and restores it on release. See [compat-layer.md](compat-layer.md).
 
 ## Profiles
 

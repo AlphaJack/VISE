@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dx12_hook_policy.hpp"
 #include "menu_ui.hpp"
 #include "preview_cache.hpp"
 
@@ -35,12 +36,14 @@ public:
     OverlayDx12& operator=(OverlayDx12&&) = delete;
 
     // `on_quick_waypoint` kept for call-site compatibility (polled on the script
-    // thread by the trainer, as with the D3D11 overlay).
+    // thread by the trainer, as with the D3D11 overlay). `on_install_failed` runs
+    // on the installer thread with the HRESULT bits of the failed install.
     bool start(MenuUi* ui,
+               Dx12HookPolicy policy,
                std::function<HudState()> hud_provider,
                std::function<void()> on_quick_waypoint = {},
                std::function<void()> on_worker_exit = {},
-               std::function<void()> on_install_failed = {});
+               std::function<void(std::uint32_t)> on_install_failed = {});
     void stop();
 
     [[nodiscard]] bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }

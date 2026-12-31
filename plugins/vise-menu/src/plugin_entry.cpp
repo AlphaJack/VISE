@@ -47,6 +47,8 @@ struct PluginRuntime {
     const vise_host_api_v1* host = nullptr;
     vise_handle_t tick_handle{};
     vise_handle_t open_event{};
+    vise_handle_t package_skip_event{};
+    vise_handle_t language_event{};
     bool overlay_started = false;
 
     vise_menu::Trainer trainer;
@@ -63,6 +65,7 @@ struct PluginRuntime {
     vise_menu::RowKeyBindingSet row_bindings_cache;
     std::uint64_t row_bindings_seen_rev = 0u;
     vise_menu::StartupToggleRunner startup_toggles; // Overlay thread only once it runs.
+    vise_menu::SavedToggleReader saved_toggles;    // Overlay thread only.
 
     // Opt-in local control pipe (disabled by default; managed strictly on the overlay thread
     // once the overlay starts, and stopped after overlay.stop() on shutdown).
@@ -152,20 +155,51 @@ void handle_row_key_capture(PluginRuntime& rt) {
     }
 }
 
-// Switches the pinned rows on, once per launch, when the script thread is live.
-void apply_startup_toggles(PluginRuntime& rt, const vise_menu::HudState& hud) {
-    if (rt.startup_toggles.done()) {
-        return;
+// Uses the current start state of the row: the player may have changed it while it waited.
+vise_menu::StartupApply apply_start_state(PluginRuntime& rt, const std::string& row_id, bool may_send) {
+    using vise_menu::StartupApply;
+    const auto t = rt.trainer.startup_toggle(row_id);
+    const bool extension = vise_menu::is_extension_row(row_id);
+    if (!t) {
+        return StartupApply::Done;
     }
+    if (!extension && t->wanted() == (vise_menu::default_start_state(row_id) == vise_menu::StartState::On)) {
+        return StartupApply::Done; // A fresh menu has this value. If it differs now, the player changed it.
+    }
+    bool live = false;
+    if (rt.trainer.get_row_toggle_state(row_id, live) != VISE_OK) {
+        return StartupApply::Missing;
+    }
+    if (live == t->wanted()) {
+        return StartupApply::Done;
+    }
+    if (!may_send) {
+        return StartupApply::Sent;
+    }
+    if (rt.ui.set_toggle_row_by_id(row_id, t->wanted()).status != vise_menu::RowRunOutcome::Status::Ran) {
+        return StartupApply::Missing;
+    }
+    return extension ? StartupApply::Sent : StartupApply::Done;
+}
+
+// Sets the rows with a start state once per launch, when the script thread is live, and
+// then keeps the stored value of the SAVE rows up to date.
+void apply_startup_toggles(PluginRuntime& rt, const vise_menu::HudState& hud) {
     const bool ready = hud.natives_ready && hud.script_tick_status == vise_menu::ScriptTickStatus::Live;
     const double now = std::chrono::duration<double>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    const auto missing = rt.startup_toggles.poll(ready, now, [&rt](const std::string& row_id) {
-        // Idempotent: a toggle that is already on is left alone.
-        return rt.ui.set_toggle_row_by_id(row_id, true).status == vise_menu::RowRunOutcome::Status::Ran;
+    const auto missing = rt.startup_toggles.poll(ready, now, [&rt](const vise_menu::StartupToggle& queued, bool may_send) {
+        return apply_start_state(rt, queued.row_id, may_send);
     });
+    rt.saved_toggles.poll(ready, now, [&rt] { return rt.trainer.saved_toggle_rows(); },
+                          [&rt](const std::string& row_id) {
+                              if (!rt.startup_toggles.is_pending(row_id) &&
+                                  !rt.trainer.read_saved_toggle(row_id) && vise_menu::is_extension_row(row_id)) {
+                                  rt.startup_toggles.wait_for({row_id, {}});
+                              }
+                          });
     if (!missing.empty()) {
-        rt.ui.push_toast("ON by default toggle unavailable: " +
+        rt.ui.push_toast("Start setting unavailable: " +
                          vise_menu::describe_missing_startup_toggles(
                              missing, [](const std::string& s) { return vise_menu::tr(s); }));
     }
@@ -232,6 +266,103 @@ void VISE_CALL on_open_request(void* user, vise_str_view_t, vise_str_view_t) {
     }
 }
 
+void VISE_CALL on_package_skipped(void* user, vise_str_view_t, vise_str_view_t payload_json) {
+    auto* rt = static_cast<PluginRuntime*>(user);
+    if (rt == nullptr) {
+        return;
+    }
+    std::string msg = "A Luau package was skipped — check vise.log";
+    if (payload_json.data != nullptr && payload_json.len > 0u) {
+        const std::string_view sv(payload_json.data, payload_json.len);
+        const std::string_view key = "\"message\":\"";
+        const auto pos = sv.find(key);
+        if (pos != std::string_view::npos) {
+            std::string extracted;
+            for (std::size_t i = pos + key.size(); i < sv.size(); ++i) {
+                if (sv[i] == '\\' && i + 1u < sv.size()) {
+                    extracted.push_back(sv[++i]);
+                } else if (sv[i] == '"') {
+                    break;
+                } else {
+                    extracted.push_back(sv[i]);
+                }
+            }
+            if (!extracted.empty()) {
+                msg = std::move(extracted);
+            }
+        }
+    }
+    try {
+        std::lock_guard<std::mutex> lk(rt->ui_bridge_mutex);
+        if (rt->pending_toasts.size() >= 8u) {
+            rt->pending_toasts.pop_front();
+        }
+        rt->pending_toasts.push_back(std::move(msg));
+        vise_menu::global_overlay_input_state().set_fast_hud_poll(true);
+    } catch (...) {
+    }
+}
+
+std::string parse_language_event_payload(std::string_view raw) {
+    auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!raw.empty() && is_ws(raw.front())) {
+        raw.remove_prefix(1u);
+    }
+    while (!raw.empty() && is_ws(raw.back())) {
+        raw.remove_suffix(1u);
+    }
+    if (raw.empty()) {
+        return {};
+    }
+    if (raw.front() == '"') {
+        if (raw.size() < 2u || raw.back() != '"') {
+            return {};
+        }
+        std::string out;
+        out.reserve(raw.size() - 2u);
+        for (std::size_t i = 1u; i + 1u < raw.size(); ++i) {
+            const char c = raw[i];
+            if (c == '\\') {
+                if (i + 2u >= raw.size()) {
+                    return {};
+                }
+                const char esc = raw[++i];
+                if (esc == '"' || esc == '\\' || esc == '/') {
+                    out.push_back(esc);
+                } else {
+                    return {};
+                }
+            } else if (c == '"') {
+                return {};
+            } else {
+                out.push_back(c);
+            }
+        }
+        return out;
+    }
+    if (raw == "null" || raw == "true" || raw == "false" || raw.front() == '{' || raw.front() == '[') {
+        return {};
+    }
+    return std::string(raw);
+}
+
+void VISE_CALL on_language_event(void* user, vise_str_view_t, vise_str_view_t payload_json) {
+    auto* rt = static_cast<PluginRuntime*>(user);
+    if (rt == nullptr || payload_json.data == nullptr || payload_json.len == 0u) {
+        return;
+    }
+    try {
+        const std::string code = parse_language_event_payload(
+            std::string_view(payload_json.data, payload_json.len));
+        if (!code.empty()) {
+            (void)rt->trainer.apply_external_language(code);
+        }
+    } catch (...) {
+    }
+}
+
 void VISE_CALL on_script_tick(void* user, double dt_seconds) {
     auto* rt = static_cast<PluginRuntime*>(user);
     if (rt == nullptr) {
@@ -273,14 +404,21 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             return raw->trainer.build_page(menu_id);
         });
 
-        rt->ui.set_startup_pin_handler([raw = rt.get()](const vise_menu::StartupToggle& row) {
-            raw->trainer.toggle_startup_pin(row);
+        rt->ui.set_start_state_handler([raw = rt.get()](const vise_menu::StartupToggle& row) {
+            raw->trainer.cycle_start_state(row);
         }, [raw = rt.get()](std::string_view row_id) {
-            return raw->trainer.is_startup_pinned(row_id);
+            return raw->trainer.start_state(row_id);
+        });
+
+        rt->trainer.set_confirm_sink([raw = rt.get()](std::string title, std::string text, std::string accept_label,
+                                                      std::function<void()> on_confirm) {
+            raw->ui.ask_confirm(std::move(title), std::move(text), std::move(accept_label),
+                                std::move(on_confirm), true); // Overlay thread.
         });
 
         rt->ui.set_action_observer([raw = rt.get()] {
             raw->trainer.warn_if_waiting_for_script();
+            raw->saved_toggles.action_ran();
         });
 
         rt->trainer.set_toast_sink([raw = rt.get()](std::string msg) {
@@ -305,6 +443,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             rt->trainer.detach_host();
             return tick_status;
         }
+
+        (void)api.subscribe_event("vise.language", &on_language_event, rt.get(), &rt->language_event);
 
         // Only start the overlay when live game natives are available.
         // Offline hosts (such as vise_menu_offline_smoke) suppress the overlay cleanly.
@@ -381,7 +521,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                         return vise_menu::execute_control_pipe_request(
                             req, raw->ui, raw->trainer, hud, pipe_running, pipe_name);
                     });
-                bool keep_fast = pipe_running || !raw->startup_toggles.done() ||
+                bool keep_fast = pipe_running ||
                     (raw->row_bindings_cache.enabled && !raw->row_bindings_cache.items.empty());
                 if (!keep_fast) {
                     std::lock_guard<std::mutex> lk(raw->ui_bridge_mutex);
@@ -414,6 +554,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
                                                     std::move(on_overlay_exit), host);
             if (rt->overlay_started) {
                 (void)api.subscribe_event("vise.menu.open", &on_open_request, rt.get(), &rt->open_event);
+                (void)api.subscribe_event("vise.luau.package_skipped", &on_package_skipped, rt.get(),
+                                          &rt->package_skip_event);
                 std::string reason_suffix;
                 if (const char* reason = rt->overlay.backend_reason(); reason != nullptr && reason[0] != '\0') {
                     reason_suffix = std::string(" [") + reason + "]";
@@ -488,6 +630,14 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
             if (vise_handle_valid(rt->open_event)) {
                 (void)api.unsubscribe_event(rt->open_event);
             }
+            if (vise_handle_valid(rt->package_skip_event)) {
+                (void)api.unsubscribe_event(rt->package_skip_event);
+                rt->package_skip_event = {};
+            }
+            if (vise_handle_valid(rt->language_event)) {
+                (void)api.unsubscribe_event(rt->language_event);
+                rt->language_event = {};
+            }
             if (vise_handle_valid(rt->tick_handle)) {
                 api.unregister_tick(rt->tick_handle);
                 rt->tick_handle = {};
@@ -530,6 +680,12 @@ extern "C" {
 
 VISE_PLUGIN_EXPORT bool VISE_CALL vise_menu_dx12_install_pending() noexcept {
     return g_runtime && g_runtime->overlay.dx12_install_pending();
+}
+
+// vise_core asks once every plugin is loaded. True when VISE_MENU_OVERLAY=dx12 put the menu
+// on the shared DX12 functions: vise_core then keeps its own hook next to frame generation.
+VISE_PLUGIN_EXPORT bool VISE_CALL vise_menu_dx12_required() noexcept {
+    return g_runtime && g_runtime->overlay.dx12_required();
 }
 
 VISE_PLUGIN_EXPORT const vise_menu_ext_v1* VISE_CALL vise_menu_get_ext_v1(void) {

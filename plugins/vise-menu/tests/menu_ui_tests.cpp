@@ -18,7 +18,9 @@
 #include "../src/vehicle_catalog.hpp"
 #include "../src/vehicle_favorites.hpp"
 #include "../src/world_poi_catalog.hpp"
+#include "staged_core.hpp"
 
+#include <vise/update_reminder.hpp>
 #include <vise_story.hpp>
 
 #include <imgui.h>
@@ -38,6 +40,7 @@
 #include <unordered_set>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -5420,6 +5423,18 @@ void test_interactive_catalog_search_filter() {
     ui.nav_select();
     CHECK(ui.is_filter_active());
 
+    // Mixed-layout input and backspace must work on whole Unicode characters.
+    ui.filter_push_utf8("Ёж");
+    ui.filter_push_utf8("F");
+    CHECK(ui.filter_text() == "ЁжF");
+    ui.filter_backspace();
+    CHECK(ui.filter_text() == "Ёж");
+    ui.filter_backspace();
+    CHECK(ui.filter_text() == "Ё");
+    ui.filter_backspace();
+    CHECK(ui.filter_text().empty());
+    CHECK(ui.is_filter_active());
+
     // Case-insensitive typing filters by label and right_text/description.
     ui.filter_push_char('C');
     ui.filter_push_char('h');
@@ -8323,6 +8338,12 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         ui.filter_backspace();
         ui.filter_push_char('A');
         CHECK(ui.text_input_text() == "0x2C99A");
+        // Multi-byte UTF-8 text prompts pop one whole codepoint on backspace.
+        ui.filter_push_utf8("\xD0\x81\xD0\xB6"); // "Ёж"
+        ui.filter_backspace();
+        CHECK(ui.text_input_text() == "0x2C99A\xD0\x81");
+        ui.filter_backspace();
+        CHECK(ui.text_input_text() == "0x2C99A");
 
         // Headless ImGui render while text input prompt bar is active.
         IMGUI_CHECKVERSION();
@@ -8987,9 +9008,9 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
             trainer.set_ped_show_all_models(false);
         }
 
-        // Verify Settings -> Persist Core Gameplay Toggles row & backward-compatible JSON round-trip.
+        // Verify Settings -> At Start row & backward-compatible JSON round-trip.
         const MenuPage set_page = trainer.build_page("settings");
-        CHECK(find_row(set_page, "Persist Core Gameplay Toggles") != nullptr);
+        CHECK(find_row(set_page, "At Start") != nullptr);
 
         // 4b. Verify task-spawner diagnostic reasons, transient retry classification, and offline ped morph abort.
         {
@@ -9105,13 +9126,11 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         CHECK(MenuSettingsStore::parse_json(
             R"({"schema_version":1,"settings":{"theme":1},"trainer":{"auto_save":false},"bookmarks":[]})",
             old_profile));
-        CHECK(old_profile.prefs.save_toggles == true);
         CHECK(old_profile.prefs.save_protection);
         CHECK(old_profile.prefs.godmode == false);
         CHECK(old_profile.prefs.never_wanted == false);
 
         MenuProfileData saved{};
-        saved.prefs.save_toggles = true;
         saved.prefs.save_protection = false;
         saved.prefs.godmode = true;
         saved.prefs.never_wanted = true;
@@ -9124,7 +9143,7 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         const std::string json = store.serialize_json();
         MenuProfileData reloaded{};
         CHECK(MenuSettingsStore::parse_json(json, reloaded));
-        CHECK(reloaded.prefs.save_toggles == true);
+        CHECK(json.find("save_toggles") == std::string::npos); // replaced by "start_states"
         CHECK(!reloaded.prefs.save_protection);
         CHECK(reloaded.prefs.godmode == true);
         CHECK(reloaded.prefs.never_wanted == true);
@@ -13896,7 +13915,7 @@ void test_handling_submenu_and_i18n_ui_rendering() {
             "world_zones", "world_audio", "world_weather", "world_water", "world_fx",
             "world_pop", "world_time", "luau_scripts", "luau_examples", "extensions",
             "misc", "misc_diagnostics", "loadouts", "loadouts_delete", "settings",
-            "settings_diagnostics", "settings_perf", "obj_spawner", "obj_verified", "obj_live",
+            "settings_start", "settings_diagnostics", "settings_perf", "obj_spawner", "obj_verified", "obj_live",
             "obj_manage", "wardrobe_models", "model_changer", "model_quick_picks", "model_all",
             "model_nearby", "model_verified", "model_live", "wardrobe_customizer", "wardrobe_clothing",
             "wardrobe_hair_body", "wardrobe_all", "wardrobe_catalog", "wardrobe_strip",
@@ -14336,7 +14355,7 @@ void test_handling_submenu_and_i18n_ui_rendering() {
 void test_row_key_bindings_menu_ui() {
     using namespace vise_menu;
 
-    // --- Secondary on a toggle pins it; the row's own secondary action wins ---
+    // --- Secondary on a toggle picks its start state; the row's own secondary action wins ---
     for (const bool own_action : {false, true}) {
         int own_runs = 0;
         int flips = 0;
@@ -14355,23 +14374,141 @@ void test_row_key_bindings_menu_ui() {
             p.rows.push_back(t);
             return p;
         });
-        CHECK(ui.startup_pin_hint().empty()); // no handler installed
-        ui.set_startup_pin_handler([&](const StartupToggle& t) { pins.push_back(t.row_id); },
-                                   [&](std::string_view id) { return !pins.empty() && pins.back() == id; });
+        CHECK(!ui.start_state_hint()); // no handler installed
+        StartState state = StartState::Off;
+        ui.set_start_state_handler([&](const StartupToggle& t) { pins.push_back(t.row_id); },
+                                   [&](std::string_view) { return state; });
         MenuSettings cfg = ui.settings();
         cfg.gamepad_enabled = true;
         ui.set_settings(cfg);
-        CHECK(ui.startup_pin_hint() == (own_action ? "" : "F7 / X: Default ON / OFF"));
-        ui.set_active_gamepad_kind(GamepadKind::DualSense);
-        CHECK(ui.startup_pin_hint() == (own_action ? "" : "F7 / Square: Default ON / OFF"));
-        cfg.gamepad_enabled = false;
-        ui.set_settings(cfg);
+        CHECK(ui.start_state_hint().has_value() == !own_action);
+        if (!own_action) {
+            CHECK(ui.start_state_hint()->text == "F7 / X: Change start mode | Now:" && ui.start_state_hint()->state_name == "OFF");
+            state = StartState::Save;
+            CHECK(ui.start_state_hint()->state_name == "SAVE" && ui.start_state_hint()->state == StartState::Save);
+            ui.set_active_gamepad_kind(GamepadKind::DualSense);
+            CHECK(ui.start_state_hint()->text.starts_with("F7 / Square: "));
+            cfg.gamepad_enabled = false;
+            ui.set_settings(cfg);
+            CHECK(ui.start_state_hint()->text.starts_with("F7: "));
+        }
         ui.nav_secondary();
-        CHECK(ui.startup_pin_hint() == (own_action ? "" : "F7: Default ON / OFF"));
         CHECK(flips == 0);
         CHECK(own_runs == (own_action ? 1 : 0));
         CHECK(pins.size() == (own_action ? 0u : 1u));
         CHECK(own_action || pins[0] == "main/super_jump");
+    }
+
+    // --- The confirm window: Cancel first, no navigation behind it, Back and closing cancel ---
+    {
+        MenuUi ui{};
+        int runs = 0;
+        ui.set_page_builder([](const std::string& id) {
+            MenuPage p{};
+            p.id = id;
+            for (const char* label : {"One", "Two"}) {
+                MenuRow r{};
+                r.kind = RowKind::Toggle;
+                r.label = label;
+                p.rows.push_back(std::move(r));
+            }
+            return p;
+        });
+        const auto ask = [&] { ui.ask_confirm("Noclip", "Text", "Yes", [&] { ++runs; }); };
+        ui.set_open(true);
+        ask();
+        ui.nav_select(); // Cancel
+        CHECK(!ui.is_confirm_open() && runs == 0);
+        ask();
+        const int selected = ui.selected_index();
+        ui.nav_down();
+        ui.nav_down();
+        CHECK(ui.selected_index() == selected);
+        ui.nav_select();
+        CHECK(!ui.is_confirm_open() && runs == 1);
+        ask();
+        ui.nav_down();
+        ui.nav_back();
+        CHECK(!ui.is_confirm_open() && ui.is_open() && runs == 1);
+        ui.set_filter_text("One");
+        ask();
+        CHECK(!ui.is_filter_active());
+        ui.clear_filter(); // Esc closes the window, not the search
+        CHECK(!ui.is_confirm_open() && ui.filter_text() == "One" && runs == 1);
+        ask();
+        ui.set_open(false);
+        CHECK(!ui.is_confirm_open() && runs == 1);
+    }
+
+    // --- The row tables match the real menu: every toggle that is on in a fresh menu is listed ---
+    {
+        Trainer trainer{};
+        std::set<std::string> visited;
+        std::set<std::string> toggles;
+        std::set<std::string> on;
+        std::vector<std::string> ids = {"main"};
+        for (std::size_t i = 0u; i < ids.size() && i < 5000u; ++i) {
+            const std::string id = ids[i];
+            if (!visited.insert(id).second) {
+                continue;
+            }
+            MenuPage page = trainer.build_page(id);
+            assign_menu_row_ids(page, id);
+            for (const auto& row : page.rows) {
+                if (row.kind == RowKind::Submenu) {
+                    ids.push_back(row.target_menu);
+                } else if (row.kind == RowKind::Toggle && page.bindable && is_startup_row_allowed(row.id)) {
+                    toggles.insert(row.id);
+                    if (row.bool_val) {
+                        on.insert(row.id);
+                    }
+                }
+            }
+        }
+        for (const auto& id : on) {
+            if (default_start_state(id) != StartState::On) {
+                std::fprintf(stderr, "Missing in kOnAtStartRows: %s\n", id.c_str());
+                CHECK(false);
+            }
+        }
+        for (const std::string_view id : kOnAtStartRows) {
+            CHECK(on.count(std::string(id)) == 1u);
+        }
+        for (const RememberedRow& r : kRememberedRows) {
+            CHECK(toggles.count(std::string(r.row_id)) == 1u);
+        }
+
+        // Rows with the same name on two pages share a start state when they are the same toggle.
+        std::map<std::string, std::vector<std::string>> by_name;
+        for (const auto& id : toggles) {
+            by_name[id.substr(id.rfind('/') + 1u)].push_back(id);
+        }
+        const auto value = [&](const std::string& id) {
+            bool v = false;
+            CHECK(trainer.get_row_toggle_state(id, v) == VISE_OK);
+            return v;
+        };
+        const auto flip = [&](const std::string& id) {
+            MenuPage page = trainer.build_page(std::string(row_id_page(id)));
+            assign_menu_row_ids(page, row_id_page(id));
+            for (const auto& row : page.rows) {
+                if (row.id == id && row.on_toggle) {
+                    row.on_toggle(!row.bool_val);
+                }
+            }
+        };
+        for (const auto& [name, rows] : by_name) {
+            for (std::size_t i = 1u; i < rows.size(); ++i) {
+                const bool before = value(rows[i]);
+                flip(rows[0]);
+                const bool same = value(rows[i]) != before;
+                flip(rows[0]);
+                if (same != (shared_start_row(rows[0]) == shared_start_row(rows[i]))) {
+                    std::fprintf(stderr, "kSharedToggleRows is wrong for: %s %s same=%d\n", rows[0].c_str(), rows[i].c_str(), same);
+                    CHECK(false);
+                }
+            }
+        }
     }
 
     // --- Blocked rows are real toggles (a renamed label is noticed) and cannot be pinned ---
@@ -14396,17 +14533,18 @@ void test_row_key_bindings_menu_ui() {
             p.rows.push_back(make_submenu("Settings", "settings"));
             return p;
         });
-        ui.set_startup_pin_handler([&](const StartupToggle&) { ++pins; });
-        CHECK(!ui.startup_pin_hint().empty());
+        ui.set_start_state_handler([&](const StartupToggle&) { ++pins; },
+                                   [](std::string_view) { return StartState::Off; });
+        CHECK(ui.start_state_hint().has_value());
         ui.nav_down();
-        CHECK(ui.startup_pin_hint().empty()); // not a toggle
+        CHECK(!ui.start_state_hint()); // not a toggle
         ui.nav_select();
-        CHECK(ui.current_menu_id() == "settings" && ui.startup_pin_hint().empty());
+        CHECK(ui.current_menu_id() == "settings" && !ui.start_state_hint());
         ui.nav_secondary();
         CHECK(pins == 0);
     }
 
-    // --- The ON by default dot is drawn only while the row is pinned -----------------
+    // --- Marks: none for a default OFF, a dot for ON and SAVE -----------------
     {
         IMGUI_CHECKVERSION();
         ImGuiContext* ctx = ImGui::CreateContext();
@@ -14418,7 +14556,7 @@ void test_row_key_bindings_menu_ui() {
         int fw = 0;
         int fh = 0;
         io.Fonts->GetTexDataAsRGBA32(&pixels, &fw, &fh);
-        bool pinned = false;
+        StartState state = StartState::Off;
         MenuUi ui{};
         ui.set_page_builder([](const std::string& id) {
             MenuPage p{};
@@ -14427,9 +14565,14 @@ void test_row_key_bindings_menu_ui() {
             t.kind = RowKind::Toggle;
             t.label = "Super Jump";
             p.rows.push_back(t);
+            t.label = "Noclip";
+            p.rows.push_back(t);
             return p;
         });
-        ui.set_startup_pin_handler([](const StartupToggle&) {}, [&](std::string_view) { return pinned; });
+        // Only the second row changes state, so the line of the selected first row stays the same.
+        ui.set_start_state_handler([](const StartupToggle&) {}, [&](std::string_view id) {
+            return id.ends_with("/noclip") ? state : StartState::Off;
+        });
         ui.set_open(true);
         const auto vertices = [&] {
             ImGui::NewFrame();
@@ -14439,31 +14582,160 @@ void test_row_key_bindings_menu_ui() {
             ImGui::EndFrame();
             return count;
         };
+        const int off = vertices();
+        CHECK(off > 0 && vertices() == off);
+        state = StartState::On;
+        const int on = vertices();
+        CHECK(on > off);
+        state = StartState::Save;
+        CHECK(vertices() == on);
+        state = StartState::Off;
+        CHECK(vertices() == off);
+        // Only a warning gets the "!".
+        ui.ask_confirm("Title", "Text", "Yes", [] {});
         const int plain = vertices();
-        CHECK(plain > 0 && vertices() == plain);
-        pinned = true;
-        CHECK(vertices() > plain);
-        pinned = false;
-        CHECK(vertices() == plain);
+        ui.ask_confirm("Title", "Text", "Yes", [] {}, true);
+        CHECK(plain > off && vertices() > plain);
         ImGui::DestroyContext(ctx);
     }
 
-    // --- Settings: Save / Load / Reset stay under PERSISTENCE, the pins come last ---
+    // --- Trainer: the cycle, Settings -> At Start, SAVE, and what the overlay applies ---
     {
-        Trainer trainer{};
-        trainer.toggle_startup_pin({"self/super_jump", "Super Jump"});
-        CHECK(trainer.is_startup_pinned("self/super_jump"));
-        const MenuPage page = trainer.build_page("settings");
-        std::string section;
-        std::string reset_section;
-        for (const auto& row : page.rows) {
-            if (row.kind == RowKind::SectionHeader) { section = row.label; }
-            if (row.label == "Reset Settings to Defaults") { reset_section = section; }
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / L"vise_start_states_test";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        const std::filesystem::path file = dir / L"vise-menu-settings.json";
+        const StartupToggle hud{"misc/hide_hud", "Hide HUD"};
+        const StartupToggle god{"self/god_mode", "God Mode"};
+        const auto press = [](Trainer& t, const std::string& id, bool value) {
+            MenuPage page = t.build_page(std::string(row_id_page(id)));
+            assign_menu_row_ids(page, row_id_page(id));
+            for (const auto& row : page.rows) {
+                if (row.id == id) { row.on_toggle(value); }
+            }
+        };
+        const auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+            const auto it = std::find_if(page.rows.begin(), page.rows.end(),
+                                         [&](const MenuRow& r) { return r.label == label; });
+            return it != page.rows.end() ? &*it : nullptr;
+        };
+        const auto is_on = [](Trainer& t, const std::string& id) {
+            bool value = false;
+            CHECK(t.get_row_toggle_state(id, value) == VISE_OK);
+            return value;
+        };
+        {
+            Trainer trainer{};
+            trainer.set_settings_file_path(file);
+            (void)trainer.load_settings();
+            CHECK(trainer.start_state(hud.row_id) == StartState::Off);
+            CHECK(trainer.start_state(god.row_id) == StartState::Save);
+            press(trainer, hud.row_id, true);
+            trainer.cycle_start_state(hud);
+            CHECK(trainer.start_state(hud.row_id) == StartState::On);
+            trainer.cycle_start_state(hud);
+            CHECK(trainer.start_state(hud.row_id) == StartState::Save);
+            CHECK(trainer.startup_toggles().size() == 1u && trainer.startup_toggles()[0].wanted());
+            // Changed on another page: reading the row notices it.
+            press(trainer, hud.row_id, false);
+            CHECK(trainer.saved_toggle_rows() == std::vector<std::string>{hud.row_id});
+            trainer.read_saved_toggle(hud.row_id);
+            CHECK(!trainer.startup_toggles()[0].wanted());
+            press(trainer, hud.row_id, true);
+            trainer.read_saved_toggle(hud.row_id);
+            // The same toggle on another page has the same start state.
+            CHECK(trainer.start_state("camera_freecam/hide_hud") == StartState::Save);
+            // A blocked row is refused.
+            trainer.set_start_state({"misc/pause_game", "Pause Game"}, StartState::On);
+            // Noclip has to be confirmed, but only when it is turned on.
+            const StartupToggle noclip{"self/noclip", "Noclip"};
+            trainer.cycle_start_state(noclip);
+            CHECK(trainer.start_state(noclip.row_id) == StartState::Off); // nobody to ask
+            std::vector<std::function<void()>> asked;
+            trainer.set_confirm_sink([&](std::string, std::string, std::string, std::function<void()> ok) { asked.push_back(std::move(ok)); });
+            trainer.cycle_start_state(noclip);
+            CHECK(asked.size() == 1u && trainer.start_state(noclip.row_id) == StartState::Off);
+            asked[0]();
+            CHECK(trainer.start_state(noclip.row_id) == StartState::On);
+            trainer.cycle_start_state(noclip);
+            CHECK(asked.size() == 2u && trainer.start_state(noclip.row_id) == StartState::On);
+            asked[1]();
+            CHECK(trainer.start_state(noclip.row_id) == StartState::Save);
+            trainer.cycle_start_state(noclip);
+            CHECK(asked.size() == 2u && trainer.start_state(noclip.row_id) == StartState::Off);
+            trainer.set_start_state({"camera_freecam/free_cam_photo_mode", "Free Cam / Photo Mode"}, StartState::On);
+            CHECK(asked.size() == 3u && trainer.start_state("camera/freecam") == StartState::Off);
+            // A toggle of a mod asks for every state but LEAVE.
+            const StartupToggle radar{"ext_mod/radar", "Radar"};
+            asked.clear();
+            for (const StartState next : {StartState::Off, StartState::On, StartState::Save}) {
+                const StartState before = trainer.start_state(radar.row_id);
+                trainer.cycle_start_state(radar);
+                CHECK(asked.size() == 1u && trainer.start_state(radar.row_id) == before);
+                asked[0]();
+                CHECK(trainer.start_state(radar.row_id) == next);
+                asked.clear();
+            }
+            trainer.cycle_start_state(radar);
+            CHECK(asked.empty() && trainer.start_state(radar.row_id) == StartState::Leave);
+            CHECK(trainer.startup_toggles().size() == 1u);
+            press(trainer, god.row_id, true);
+            press(trainer, "self/no_ragdoll", true);
+            trainer.set_start_state({"self/no_ragdoll", "No Ragdoll"}, StartState::Off);
+            trainer.set_start_state({"self/never_drown", "Never Drown"}, StartState::On);
+            CHECK(trainer.save_profile());
         }
-        CHECK(reset_section == "PERSISTENCE" && section == "ON BY DEFAULT");
-        CHECK(page.rows.back().label == "Remove ON by default: Super Jump");
-        trainer.toggle_startup_pin({"self/super_jump", "Super Jump"});
-        CHECK(!trainer.is_startup_pinned("self/super_jump"));
+        {
+            Trainer trainer{};
+            trainer.set_settings_file_path(file);
+            (void)trainer.load_settings();
+            CHECK(is_on(trainer, god.row_id));            // SAVE
+            CHECK(!is_on(trainer, "self/no_ragdoll"));    // OFF, although it was left on
+            CHECK(is_on(trainer, "self/never_drown"));    // ON, although it was left off
+            // ON and OFF are for the start: loading the settings again leaves the toggles alone.
+            press(trainer, "self/no_ragdoll", true);
+            press(trainer, "self/never_drown", false);
+            (void)trainer.load_settings();
+            CHECK(is_on(trainer, "self/no_ragdoll") && !is_on(trainer, "self/never_drown"));
+            CHECK(is_on(trainer, god.row_id));
+            // One toggle under two names has one state.
+            for (const auto& [other, shared] : {
+                     std::pair<std::string, std::string>{"camera/hide_game_hud", "misc/hide_hud"},
+                     {"world/hide_radar_minimap", "misc/hide_minimap"},
+                     {"camera/freeze_world_time", "world_time/freeze_time"},
+                     {"camera_freecam/freeze_world_pause_clock", "world_time/freeze_time"}}) {
+                CHECK(shared_start_row(other) == shared);
+                const bool before = is_on(trainer, shared);
+                press(trainer, other, !before);
+                CHECK(is_on(trainer, shared) == !before && is_on(trainer, other) == !before);
+                press(trainer, other, before);
+            }
+            // SAVE of a toggle whose script is not loaded keeps its stored value.
+            const StartupToggle gone{"ext_gone/radar", "Radar"};
+            trainer.set_start_state(gone, StartState::Save, true);
+            CHECK(!trainer.read_saved_toggle(gone.row_id) && trainer.startup_toggle(gone.row_id).has_value());
+            trainer.set_start_state(gone, StartState::Leave);
+            CHECK(!trainer.startup_toggle(gone.row_id).has_value());
+
+            const auto apply = trainer.startup_toggles(); // only the rows load_settings() does not restore
+            CHECK(apply.size() == 1u && apply[0].row_id == hud.row_id && apply[0].wanted());
+
+            const MenuPage settings = trainer.build_page("settings");
+            CHECK(find_row(settings, "At Start") != nullptr);
+            CHECK(find_row(settings, "Persist Core Gameplay Toggles") == nullptr);
+            const MenuPage page = trainer.build_page("settings_start");
+            const MenuRow* row = find_row(page, "Hide HUD");
+            CHECK(row != nullptr && row->choices.size() == 3u && row->choice_index == 2);
+            row->on_choice(0);
+            CHECK(trainer.start_state(hud.row_id) == StartState::Off);
+            const MenuPage again = trainer.build_page("settings_start");
+            CHECK(find_row(again, "Hide HUD") != nullptr); // still listed until the next start
+            find_row(again, "Reset All")->on_activate();
+            CHECK(trainer.startup_toggles().empty());
+            CHECK(trainer.start_state("self/no_ragdoll") == StartState::Save);
+        }
+        std::filesystem::remove_all(dir, ec);
     }
 
     // --- MenuUi: ids, capture, run by id -----------------------------------
@@ -18825,6 +19097,92 @@ void test_dynamic_ext_binds_and_control_pipe_e2e() {
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+void test_trainer_uses_the_ini_vise_core_loaded() {
+    const vise_menu_tests::StagedCore core;
+    CHECK(core.loaded());
+    if (!core.loaded()) {
+        return;
+    }
+    CHECK(vise_menu_tests::write_text(core.ini(), "[vise]\nupdate_reminder = false\nlock_game_input = false\n"));
+    const auto settings = core.root() / L"vise-menu-settings.json";
+    {
+        vise_menu::Trainer trainer{};
+        trainer.set_settings_file_path(settings);
+        CHECK(!trainer.load_settings().lock_game_input); // The profile default is on.
+        CHECK(!trainer.update_reminder_enabled());
+        trainer.set_update_reminder_enabled(true);
+        trainer.reset_settings_to_defaults(); // Turns the input lock back on.
+    }
+    std::string saved = vise_menu_tests::read_text(core.ini());
+    std::erase(saved, ' ');
+    CHECK(saved.find("update_reminder=true") != std::string::npos);
+    CHECK(saved.find("lock_game_input=true") != std::string::npos);
+
+    // No vise.ini yet: it is created where vise_core reads it.
+    std::error_code ec;
+    CHECK(std::filesystem::remove(core.ini(), ec));
+    {
+        vise_menu::Trainer trainer{};
+        trainer.set_settings_file_path(settings);
+        trainer.set_update_reminder_enabled(false);
+    }
+    CHECK(!vise::core::read_update_reminder_enabled(vise_menu_tests::read_text(core.ini())));
+}
+
+void test_external_language_sync() {
+    using namespace vise_menu;
+    auto& i18n = global_menu_i18n();
+    const std::string prev_lang = i18n.language();
+    (void)i18n.set_language("en");
+
+    Trainer trainer;
+    MenuUi ui;
+    int sink_calls = 0;
+    trainer.set_settings_sink([&](const MenuSettings& s) {
+        ++sink_calls;
+        ui.set_settings(s);
+    });
+
+    CHECK(trainer.apply_external_language("zh-CN"));
+    CHECK(i18n.language() == "zh-CN");
+    CHECK(trainer.menu_settings().language == "zh-CN");
+    CHECK(ui.settings().language == "zh-CN");
+    CHECK(sink_calls == 1);
+
+    // Invalid, empty, auto, or unknown inputs must be safely ignored without clobbering active language.
+    CHECK(!trainer.apply_external_language(""));
+    CHECK(!trainer.apply_external_language("   "));
+    CHECK(!trainer.apply_external_language("auto"));
+    CHECK(!trainer.apply_external_language("AUTO"));
+    CHECK(!trainer.apply_external_language("!!!"));
+    CHECK(!trainer.apply_external_language("zh/CN"));
+    CHECK(!trainer.apply_external_language("xx-UNKNOWN"));
+    CHECK(i18n.language() == "zh-CN");
+    CHECK(trainer.menu_settings().language == "zh-CN");
+    CHECK(ui.settings().language == "zh-CN");
+    CHECK(sink_calls == 1);
+
+    // Switch back to English cleanly.
+    CHECK(trainer.apply_external_language("en"));
+    CHECK(i18n.language() == "en");
+    CHECK(trainer.menu_settings().language == "en");
+    CHECK(ui.settings().language == "en");
+    CHECK(sink_calls == 2);
+
+    // Alias normalization (e.g. "zh_cn" -> "zh-CN", "en-US" -> "en") works as well.
+    CHECK(trainer.apply_external_language("zh_cn"));
+    CHECK(i18n.language() == "zh-CN");
+    CHECK(trainer.menu_settings().language == "zh-CN");
+    CHECK(ui.settings().language == "zh-CN");
+    CHECK(trainer.apply_external_language("en-US"));
+    CHECK(i18n.language() == "en");
+    CHECK(trainer.menu_settings().language == "en");
+    CHECK(ui.settings().language == "en");
+
+    trainer.set_settings_sink({});
+    (void)i18n.set_language(prev_lang);
+}
+
 int main() {
     // No PE at this address. The runtime must use Core's patched image directly.
     constexpr uintptr_t host_base = 0x170000000ull;
@@ -18902,6 +19260,8 @@ int main() {
     test_npc_spawner_lifecycle_and_safety();
     test_vehicle_standout_and_live_presets_454();
     test_dynamic_ext_binds_and_control_pipe_e2e();
+    test_trainer_uses_the_ini_vise_core_loaded();
+    test_external_language_sync();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);

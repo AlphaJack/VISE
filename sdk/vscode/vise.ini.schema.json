@@ -140,6 +140,15 @@
           "default": true,
           "description": "Lists plugin pause entries in the VISE Plugins submenu. Set false to give the first two their own row in the Pause Menu."
         },
+        "menu_window": {
+          "type": "string",
+          "enum": ["hidden", "off", "none"],
+          "description": "VISE Menu: hidden keeps the D3D11 menu window hidden until the menu is opened. off and none mean the same. Leave the key out for the default window."
+        },
+        "lock_game_input": {
+          "type": "boolean",
+          "description": "VISE Menu: overrides the saved Lock Game Input setting, which stops gameplay input while the menu is open. Changing the setting in the menu updates this key."
+        },
         "text_label_max_overrides": {
           "type": "integer",
           "minimum": 1,
@@ -185,9 +194,9 @@
         "max_source_bytes": {
           "type": "integer",
           "minimum": 4096,
-          "maximum": 1048576,
-          "default": 262144,
-          "description": "Maximum UTF-8 source size in bytes per .luau script or require() module (clamped to 4 KiB..1 MiB)."
+          "maximum": 4194304,
+          "default": 1048576,
+          "description": "Maximum UTF-8 source size in bytes per .luau script or require() module (clamped to 4 KiB..4 MiB)."
         },
         "max_storage_bytes": {
           "type": "integer",
@@ -227,9 +236,9 @@
         "max_source_bytes": {
           "type": "integer",
           "minimum": 4096,
-          "maximum": 1048576,
-          "default": 262144,
-          "description": "Maximum UTF-8 source size in bytes per .luau script or require() module (clamped to 4 KiB..1 MiB)."
+          "maximum": 4194304,
+          "default": 1048576,
+          "description": "Maximum UTF-8 source size in bytes per .luau script or require() module (clamped to 4 KiB..4 MiB)."
         },
         "max_storage_bytes": {
           "type": "integer",
