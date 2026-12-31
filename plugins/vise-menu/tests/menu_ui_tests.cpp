@@ -5422,6 +5422,18 @@ void test_interactive_catalog_search_filter() {
     ui.nav_select();
     CHECK(ui.is_filter_active());
 
+    // Mixed-layout input and backspace must work on whole Unicode characters.
+    ui.filter_push_utf8("Ёж");
+    ui.filter_push_utf8("F");
+    CHECK(ui.filter_text() == "ЁжF");
+    ui.filter_backspace();
+    CHECK(ui.filter_text() == "Ёж");
+    ui.filter_backspace();
+    CHECK(ui.filter_text() == "Ё");
+    ui.filter_backspace();
+    CHECK(ui.filter_text().empty());
+    CHECK(ui.is_filter_active());
+
     // Case-insensitive typing filters by label and right_text/description.
     ui.filter_push_char('C');
     ui.filter_push_char('h');

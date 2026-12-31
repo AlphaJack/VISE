@@ -2,6 +2,7 @@
 
 #include "hid_gamepad.hpp"
 #include "input_nav.hpp"
+#include "filter_keyboard.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
 #include "menu_ui.hpp"
@@ -444,40 +445,6 @@ XInputPad* g_pad = nullptr;
 std::uint32_t g_pulse_until_ms = 0;
 std::uint16_t g_pulse_left = 0;
 std::uint16_t g_pulse_right = 0;
-
-// Translate a virtual key using the active Windows keyboard layout (supporting
-// Shift, AltGr, CapsLock, '@' / '_', and international layouts), with a US-QWERTY
-// fallback when ToUnicode produces no character.
-char filter_char_for(int vk, bool shift, bool altgr) noexcept {
-    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
-        return static_cast<char>('0' + (vk - VK_NUMPAD0));
-    }
-    BYTE key_state[256]{};
-    if (shift) {
-        key_state[VK_SHIFT] = 0x80u;
-        key_state[VK_LSHIFT] = 0x80u;
-    }
-    if (altgr) {
-        key_state[VK_CONTROL] = 0x80u;
-        key_state[VK_LCONTROL] = 0x80u;
-        key_state[VK_MENU] = 0x80u;
-        key_state[VK_RMENU] = 0x80u;
-    }
-    if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
-        key_state[VK_CAPITAL] = 0x01u;
-    }
-    wchar_t buf[4]{};
-    const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
-    // Flag 0x04 preserves kernel dead-key state on Windows 10 1607+.
-    const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 4, 0x04u);
-    if (n == 1 && buf[0] >= 0x20 && buf[0] <= 0x7E) {
-        return static_cast<char>(buf[0]);
-    }
-    if (n < 0) {
-        return '\0';
-    }
-    return altgr ? '\0' : fallback_filter_char_us(vk, shift);
-}
 
 bool is_process_foreground() noexcept {
     const HWND fg = GetForegroundWindow();
@@ -1026,7 +993,7 @@ void OverlayDx12::render() {
         menu_home_key_is_free(cfg.toggle_vk),
         now_ms,
         [](int vk) noexcept { return key_down(vk); },
-        [](int vk, bool shift, bool altgr) noexcept { return filter_char_for(vk, shift, altgr); });
+        filter_key_text);
 
     if (kbd.any()) {
         g_last_input_was_gamepad = false;
@@ -1053,7 +1020,7 @@ void OverlayDx12::render() {
         }
     }
     for (int i = 0; i < kbd.filter_char_count; ++i) {
-        ui_->filter_push_char(kbd.filter_chars[i]);
+        ui_->filter_push_utf8(kbd.filter_chars[i].view());
     }
 
     // Gamepad: merges dynamic SDL3 (PlayStation DualSense/DualShock/Switch) with XInput (Xbox).

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <string_view>
 
 namespace vise_menu {
 
@@ -445,6 +446,18 @@ inline constexpr int kPrintableFilterVks[] = {
     }
 }
 
+// A Windows key can produce multiple UTF-16 code units. Store one complete
+// UTF-8 result per event so navigation never clips a multibyte character.
+struct FilterKeyText {
+    char bytes[24]{}; // at most 8 UTF-16 code units
+    std::size_t size = 0;
+
+    constexpr FilterKeyText() noexcept = default;
+    constexpr FilterKeyText(char ch) noexcept : bytes{ch}, size(ch ? 1u : 0u) {}
+
+    [[nodiscard]] std::string_view view() const noexcept { return {bytes, size}; }
+};
+
 struct KbdNavActions {
     bool toggle           = false;
     bool begin_filter     = false;
@@ -462,7 +475,7 @@ struct KbdNavActions {
     bool secondary        = false;
     bool filter_backspace = false;
     bool filter_paste     = false;
-    char filter_chars[16]{};
+    FilterKeyText filter_chars[16]{};
     int  filter_char_count = 0;
 
     [[nodiscard]] bool any() const noexcept {
@@ -630,8 +643,8 @@ public:
             if (!ctrl || altgr) {
                 for (int vk : kPrintableFilterVks) {
                     if (filter_keys_[static_cast<std::size_t>(vk)].poll(is_down(vk), now_ms, true)) {
-                        const char ch = map_char(vk, shift, altgr);
-                        if (ch != '\0' && out.filter_char_count < 16) {
+                        const FilterKeyText ch = map_char(vk, shift, altgr);
+                        if (ch.size != 0 && out.filter_char_count < 16) {
                             out.filter_chars[out.filter_char_count++] = ch;
                         }
                     }
