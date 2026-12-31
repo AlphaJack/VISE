@@ -27,6 +27,7 @@ class ExternalHudImagesD3D11
     std::map<uint32_t, Entry> entries_;
     size_t bytes_ = 0;
     uint64_t frame_ = 1;
+    uint64_t swept_ = 0; // the frame that last dropped its unused entries
     vise_core_read_external_hud_image_v1_fn read_ = nullptr;
 
   public:
@@ -80,8 +81,9 @@ class ExternalHudImagesD3D11
                 return 0;
             // Destroyed canvases leave their textures here. Past the live 64 files, atlas and
             // 16 canvases, drop all that this draw list does not use.
-            if (req.required_bytes > limit - (bytes_ - old) ||
-                (it == entries_.end() && entries_.size() >= 64u + 1u + 16u))
+            if (swept_ != frame_ &&
+                (req.required_bytes > limit - (bytes_ - old) ||
+                 (it == entries_.end() && entries_.size() >= 64u + 1u + 16u)))
             {
                 std::erase_if(entries_, [&](const auto &item) {
                     if (item.second.frame == frame_)
@@ -91,9 +93,10 @@ class ExternalHudImagesD3D11
                 });
                 it = entries_.end();
                 old = 0;
-                if (req.required_bytes > limit - bytes_)
-                    return 0;
+                swept_ = frame_;
             }
+            if (req.required_bytes > limit - (bytes_ - old))
+                return 0;
             std::vector<uint8_t> pixels(req.required_bytes);
             req.pixels = pixels.data();
             req.capacity = static_cast<uint32_t>(pixels.size());

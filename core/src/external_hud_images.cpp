@@ -100,7 +100,12 @@ uint32_t external_hud_load_image(const char *path) noexcept
             return 0;
         const size_t bytes = static_cast<size_t>(w) * h * 4u;
         if (bytes > max_bytes - s.bytes)
+        {
+            // Canvases give their memory back, so this file may fit later.
+            if (!s.canvases.empty() || !s.retired.empty() || !s.expiring.empty())
+                s.files.erase(target);
             return 0;
+        }
         ComPtr<IWICFormatConverter> converter;
         if (FAILED(factory->CreateFormatConverter(&converter)) ||
             FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA,

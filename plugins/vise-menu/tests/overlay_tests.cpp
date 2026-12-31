@@ -238,6 +238,16 @@ void test_external_hud_client_and_imgui_render() {
     external_hud_set_asset_roots({asset_dir});
     const uint8_t atlas_pixel[4] = {255,255,255,255};
     CHECK(store_installed_game_atlas(atlas_pixel, 1, 1));
+
+    // An image that finds the store full of canvases loads once they have gone.
+    for (const uint32_t size : {1024u, 128u, 16u, 1u})
+        while (const uint32_t id = external_hud_create_canvas(size, size))
+            external_hud_destroy_canvas(id);
+    CHECK(external_hud_load_image("test.bmp") == 0u);
+    external_hud_begin_canvas_frame();
+    external_hud_begin_canvas_frame();
+    CHECK(external_hud_load_image("test.bmp") != 0u);
+
     ExternalHudCaptureContext cap;
     cap.reset(1920.0f, 1080.0f);
     cap.record_push_clip_rect(10.0f, 10.0f, 600.0f, 400.0f);
