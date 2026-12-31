@@ -3,6 +3,7 @@ add_library(vise_offline_core STATIC
     src/call_hook.cpp
     src/code_locator.cpp
     src/core_config.cpp
+    src/core_language.cpp
     src/dev_bridge.cpp
     src/door_natives.cpp
     src/entity_pools.cpp

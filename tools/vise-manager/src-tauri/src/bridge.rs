@@ -435,10 +435,11 @@ impl ManagerBridge {
     }
 
     fn refresh_installs_sync(&self, preselect: Option<&Path>) {
-        let (env, custom_paths, game_dir, last_runner, current_active) = match self.inner.lock() {
+        let (env, custom_paths, ignored, game_dir, last_runner, current_active) = match self.inner.lock() {
             Ok(st) => (
                 st.env.clone(),
                 st.settings.custom_runners.clone(),
+                st.settings.ignored_runner_keys.clone(),
                 st.settings.game_dir.clone(),
                 st.settings.last_runner.clone(),
                 st.active_id.clone(),
@@ -446,7 +447,7 @@ impl ManagerBridge {
             Err(_) => return,
         };
 
-        let (detected, found) = runners::discover_installs(env.as_ref(), &custom_paths, Path::new(&game_dir));
+        let (detected, found) = runners::detect_visible_runners(env.as_ref(), &custom_paths, Path::new(&game_dir), &ignored);
         let found = found.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         if found != game_dir {
             self.inner.lock().unwrap().settings.game_dir = found;
@@ -930,6 +931,8 @@ impl ManagerBridge {
                     .custom_runners
                     .push(source.to_string_lossy().into_owned());
             }
+            let key = runners::norm_path_key(&install.runner_dir);
+            st.settings.ignored_runner_keys.retain(|k| k != &key);
             st.settings.last_runner = path_str;
         }
         self.save_settings();
@@ -953,8 +956,32 @@ impl ManagerBridge {
         self.add_custom_runner_path(&folder.to_string_lossy())
     }
 
+    pub fn ignore_runner(&self, id: Option<&str>) -> Value {
+        let Some(install) = self.get_install(id).filter(|i| Some(i.id.as_str()) == id) else {
+            return json!({"ok": false, "error": "Runner not found."});
+        };
+        if install.is_custom {
+            return self.remove_custom_runner(Some(&install.id));
+        }
+        let key = runners::norm_path_key(&install.runner_dir);
+        let mut st = self.inner.lock().unwrap();
+        if !st.settings.ignored_runner_keys.contains(&key) {
+            st.settings.ignored_runner_keys.push(key);
+        }
+        drop(st);
+        self.save_settings();
+        self.refresh_runners()
+    }
+
+    pub fn restore_ignored_runner(&self, key: &str) -> Value {
+        self.inner.lock().unwrap().settings.ignored_runner_keys.retain(|k| k != key);
+        self.save_settings();
+        self.refresh_runners()
+    }
+
     pub fn remove_custom_runner(&self, runner_id: Option<&str>) -> Value {
-        let Some(install) = self.get_install(runner_id) else {
+        let Some(install) = self.get_install(runner_id)
+            .filter(|i| runner_id.is_none_or(|id| id == i.id)) else {
             return json!({ "ok": false, "error": "Only custom runner folders can be removed." });
         };
         if !install.is_custom && install.detected_by != "sibling-scan" {
@@ -2503,6 +2530,8 @@ impl ManagerBridge {
             "select_runner" => self.select_runner(str_arg(0).unwrap_or("")),
             "add_custom_runner_path" => self.add_custom_runner_path(str_arg(0).unwrap_or("")),
             "add_custom_runner_dialog" => self.add_custom_runner_dialog(),
+            "ignore_runner" => self.ignore_runner(str_arg(0)),
+            "restore_ignored_runner" => self.restore_ignored_runner(str_arg(0).unwrap_or_default()),
             "remove_custom_runner" => self.remove_custom_runner(str_arg(0)),
             "open_path" => self.open_path(str_arg(0)),
             "open_av_exclusions" => self.open_av_exclusions(),

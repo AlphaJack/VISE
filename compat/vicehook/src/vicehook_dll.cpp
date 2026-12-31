@@ -65,7 +65,12 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x002200u;
+bool gravity_works();
+void gravity_tick();
+void gravityDrop(HMODULE module);
+void gravity_shutdown();
+
+constexpr uint32_t kCompatHookVersion = 0x002601u;
 constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
@@ -205,7 +210,9 @@ struct ViceHookRuntime {
     std::array<bool, 256> key_down_state{};
     std::array<std::atomic<bool>, 256> live_key_snapshot{};
     std::atomic<uint64_t> last_tick_ms{0u};
-    std::atomic<uint64_t> last_key_query_ms{0u};
+    std::array<std::atomic_bool, 256> requested_keys{};
+    std::atomic<bool> requested_keyboard{false};
+    std::atomic<bool> requested_pad{false};
     std::atomic<bool> fg_in_front{false};
     std::atomic<bool> in_view_snapshot{false};
     std::atomic<bool> pad_holds_enabled{true};
@@ -218,7 +225,11 @@ struct ViceHookRuntime {
     // tick must expire through the 500 ms check, not wipe a call that just landed.
     std::atomic<uint64_t> keyboard_block_armed_ms{0u};
     std::array<std::atomic_bool, 256> blocked_keys{};
-    std::array<int, VH_KEY_COUNT> hook_keys{0, VK_SCROLL};
+    std::array<int, VH_KEY_COUNT> hook_keys{VK_OEM_3, VK_SCROLL};
+    std::atomic<uint64_t> pass_until{0};
+    bool automatic_console = true;
+    HKL layout = nullptr;
+    bool control_locked = false;
     bool perf_log = false;
     std::chrono::steady_clock::time_point perf_since{};
     std::chrono::nanoseconds perf_ticks{};
@@ -301,10 +312,8 @@ void refresh_phone_apps_shown(ViceHookRuntime& rt) noexcept;
 void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modules, bool watches_already_unbound = false) noexcept;
 void run_unload_handlers(std::vector<UnloadHandlerRecord>& handlers) noexcept;
 
-void poll_pad_keys(ViceHookRuntime& rt) noexcept
+void poll_pad_keys(ViceHookRuntime& rt, const VhPad& pad) noexcept
 {
-    VhPad pad{};
-    (void)vise::compat::read_vicehook_pad(pad);
     struct PadKey {
         WORD bit;
         DWORD vk;
@@ -414,7 +423,22 @@ bool is_live_game_session() noexcept
     return rt.services.live_game != 0u;
 }
 
-bool ensure_model_loaded_live(const vise_host_api_v1* host, uint64_t model_key) noexcept
+// Hold only requests issued by this bridge. Already resident models belong to the game.
+struct ModelRequest {
+    const vise_host_api_v1* host;
+    uint64_t model = 0;
+    ~ModelRequest()
+    {
+        if (!model) return;
+        vise_native_ctx_v1 release{};
+        release.size = sizeof(release);
+        release.arg_count = 1;
+        release.args[0] = model;
+        host->invoke_native(host->ctx, vise::natives::STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED, &release);
+    }
+};
+
+bool ensure_model_loaded_live(const vise_host_api_v1* host, uint64_t model_key, ModelRequest& request) noexcept
 {
     if (!host || !host->invoke_native || model_key == 0u)
         return false;
@@ -444,7 +468,9 @@ bool ensure_model_loaded_live(const vise_host_api_v1* host, uint64_t model_key) 
     req.size = sizeof(req);
     req.arg_count = 1u;
     req.args[0] = model_key;
-    (void)host->invoke_native(host->ctx, vise::natives::STREAMING::REQUEST_MODEL, &req);
+    if (host->invoke_native(host->ctx, vise::natives::STREAMING::REQUEST_MODEL, &req) != VISE_OK)
+        return false;
+    request.model = model_key;
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
     for (int attempt = 0; attempt < 200; ++attempt) {
@@ -680,6 +706,16 @@ void VISE_CALL bridge_tick(void* /*user*/, double dt_seconds) noexcept
     rt.script_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
     rt.last_tick_ms.store(GetTickCount64(), std::memory_order_release);
     const auto started = std::chrono::steady_clock::now();
+    gravity_tick();
+    const HKL layout = GetKeyboardLayout(0);
+    if (layout != rt.layout) {
+        std::scoped_lock lock(rt.mutex);
+        rt.layout = layout;
+        if (rt.automatic_console) {
+            const int key = getHookKeyDefault(VH_KEY_CONSOLE);
+            rt.hook_keys[0] = key == rt.hook_keys[1] ? 0 : key;
+        }
+    }
     vh_parity_tick(); // Queue phone and outfit events before extended_tick dispatches them.
     extended_tick();
     wave3_tick();
@@ -694,6 +730,19 @@ void VISE_CALL bridge_tick(void* /*user*/, double dt_seconds) noexcept
     for (auto& key : rt.blocked_keys)
         key.store(false, std::memory_order_relaxed);
     const uint32_t owner_block = input_owner_top_block();
+    const bool locked = ((owner_block | prev_block) & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV)) != 0;
+    if (locked || rt.control_locked) {
+        const auto* api = game_host();
+        if (api && api->invoke_native) {
+            vise_native_ctx_v1 control{};
+            control.size = sizeof(control);
+            control.arg_count = 3;
+            control.args[1] = locked ? 0u : 1u;
+            // A menu reasserts the lock each frame. Restore once on the falling edge.
+            const auto status = api->invoke_native(api->ctx, vise::natives::PLAYER::SET_PLAYER_CONTROL, &control);
+            if (status == VISE_OK) rt.control_locked = locked;
+        }
+    }
     if (owner_block != 0u)
         blockGameInput(owner_block);
     // Keep xinput pad suppression continuous while a script, input owner, or
@@ -720,13 +769,15 @@ void VISE_CALL bridge_tick(void* /*user*/, double dt_seconds) noexcept
     // those snapshots current while queried, without polling every device
     // for an otherwise unused bridge.
     bool sample_keys = false;
+    bool sample_pad = false;
     bool need_view = false;
     if (live_hint) {
-        const auto query = rt.last_key_query_ms.load(std::memory_order_acquire);
+        // Handler fallback has its own poll. Only keyIsDown consumers need snapshots.
+        sample_keys = rt.requested_keyboard.exchange(false);
+        sample_pad = rt.requested_pad.exchange(false);
         std::scoped_lock lock(rt.mutex);
-        sample_keys = !rt.scripts.empty() || !rt.key_handlers.empty() || !rt.plugins.empty() ||
-                      (query != 0u && GetTickCount64() - query < 500u);
-        need_view = sample_keys || rt.key_event_count != 0u || !rt.queued_notifications.empty();
+        need_view = !rt.key_handlers.empty() || sample_keys || sample_pad ||
+                    rt.key_event_count != 0u || !rt.queued_notifications.empty();
     }
     const bool in_view = !live_hint || (need_view && gameInView() != FALSE);
     bool fg_in_front = !live_hint;
@@ -737,7 +788,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double dt_seconds) noexcept
                        fg_pid == GetCurrentProcessId());
     }
     rt.fg_in_front.store(fg_in_front, std::memory_order_release);
-    rt.in_view_snapshot.store(in_view && (!live_hint || sample_keys), std::memory_order_release);
+    rt.in_view_snapshot.store(in_view && (!live_hint || sample_pad), std::memory_order_release);
     {
         std::scoped_lock lock(rt.mutex);
         host = rt.host;
@@ -850,18 +901,22 @@ void VISE_CALL bridge_tick(void* /*user*/, double dt_seconds) noexcept
     if (kbd_fallback_mode != KbdFallbackMode::none)
         poll_keyboard_fallback(rt, seen_wndproc, kbd_fallback_mode == KbdFallbackMode::full);
     const auto keyboard_done = std::chrono::steady_clock::now();
+    VhPad pad{};
+    const bool has_pad = (poll_pad || (sample_pad && in_view)) && vise::compat::read_vicehook_pad(pad);
     if (poll_pad)
-        poll_pad_keys(rt);
+        poll_pad_keys(rt, pad);
     // Refresh live per-frame keyIsDown snapshot (keyboard + mouse + gamepad).
     if (sample_keys) {
         for (int vk = 1; vk <= 254; ++vk) {
             if (vk >= VK_GAMEPAD_A && vk <= VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT)
                 continue;
+            if (!rt.requested_keys[static_cast<size_t>(vk)].exchange(false)) continue;
             const bool down = fg_in_front && ((GetAsyncKeyState(vk) & 0x8000) != 0);
             rt.live_key_snapshot[static_cast<size_t>(vk)].store(down, std::memory_order_relaxed);
         }
-        VhPad pad{};
-        const bool has_pad = in_view && vise::compat::read_vicehook_pad(pad);
+
+    }
+    if (sample_pad) {
         const WORD pkeys = has_pad ? static_cast<WORD>((pad.buttons & 0xF3FFu) |
                                                        (pad.leftTrigger > 30 ? 0x0400u : 0u) |
                                                        (pad.rightTrigger > 30 ? 0x0800u : 0u))
@@ -1027,7 +1082,8 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
         }
         if (live && !in_view)
             return;
-        if (vk_code && vk_code == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD])) {
+        if (vk_code && vk_code == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD]) &&
+            GetTickCount64() >= rt.pass_until.load()) {
             reload = down && !was_down && !(modifiers & VISE_KEY_MOD_REPEAT);
         } else {
             try {
@@ -1258,7 +1314,8 @@ int VISE_CALL key_blocked(uint32_t vk)
     if (vk < rt.blocked_keys.size() && game_hides_polled_key(static_cast<int>(vk)))
         return 1;
     std::scoped_lock lock(rt.mutex);
-    return vk && vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD]);
+    return vk && vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_RELOAD]) &&
+           GetTickCount64() >= rt.pass_until.load();
 }
 
 void VISE_CALL before_unload(void* module)
@@ -1286,6 +1343,7 @@ void VISE_CALL before_unload(void* module)
     }
     run_unload_handlers(to_run);
     platform_hooks_cleanup(mod);
+    gravityDrop(mod);
     extended_cleanup(mod);
     wave3_cleanup(mod);
     vh0340_cleanup(mod);
@@ -1350,7 +1408,13 @@ void read_hook_settings(ViceHookRuntime& rt)
     const auto path = rt.self_dir / L"ViceHook.ini";
     const int reload = static_cast<int>(
         GetPrivateProfileIntW(L"keys", kHookKeyNames[VH_KEY_RELOAD], VK_SCROLL, path.c_str()));
-    rt.hook_keys = {0, (valid_hook_key(reload) && reload != VK_OEM_3) ? reload : VK_SCROLL};
+    const int console = static_cast<int>(GetPrivateProfileIntW(L"keys", kHookKeyNames[0], -1, path.c_str()));
+    rt.automatic_console = !valid_hook_key(console);
+    rt.layout = GetKeyboardLayout(0);
+    rt.pass_until = 0;
+    rt.hook_keys[0] = rt.automatic_console ? getHookKeyDefault(0) : console;
+    rt.hook_keys[1] = valid_hook_key(reload) && reload != VK_OEM_3 ? reload : VK_SCROLL;
+    if (rt.hook_keys[0] == rt.hook_keys[1] && rt.hook_keys[1]) rt.hook_keys[0] = 0;
     rt.perf_log = GetPrivateProfileIntW(L"debug", L"perf_log", 0, path.c_str()) != 0;
     rt.pad_holds_enabled.store(GetPrivateProfileIntW(L"input", L"pad_holds", 1, path.c_str()) != 0,
                                std::memory_order_release);
@@ -1574,6 +1638,12 @@ int probe_hook_feature(const char* name) noexcept
 {
     if (!name || name[0] == '\0')
         return -1;
+    if (!std::strcmp(name, "gravitySet") || !std::strcmp(name, "gravityReset") ||
+        !std::strcmp(name, "gravityGet"))
+        return runtime().canonical_name && gravity_works() ? 1 : 0;
+    if (!std::strcmp(name, "getHookKeyName") || !std::strcmp(name, "getHookKeyDefault") ||
+        !std::strcmp(name, "resetHookKeys") || !std::strcmp(name, "passHookKeys"))
+        return runtime().canonical_name ? 1 : 0;
     static constexpr const char* scene_exports[] = {
         "animSceneMake", "animSceneRelease", "animSceneBind", "animSceneStart", "animSceneEnter",
         "animSceneState", "animSceneSet", "animSceneGet", "animSceneList",
@@ -1691,7 +1761,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         return VISE_ERR_ABI_MISMATCH;
 
     static constexpr char kName[] = "vise-compat-vicehook";
-    static constexpr char kVersion[] = "0.34.0-compat";
+    static constexpr char kVersion[] = "0.38.1-compat";
     static constexpr char kAuthor[] = "VISE";
 
     info->size = sizeof(vise_plugin_info_v1);
@@ -1796,6 +1866,7 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     wait_watch_calls_idle();
     cleanup_module_resources(rt, nullptr, true, true);
     platform_hooks_shutdown();
+    gravity_shutdown();
     wave3_cleanup(nullptr);
     vh0340_shutdown();
     vh_parity_shutdown();
@@ -1841,7 +1912,11 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
     for (auto& k : rt.live_key_snapshot)
         k.store(false, std::memory_order_relaxed);
     rt.last_tick_ms.store(0u, std::memory_order_release);
-    rt.last_key_query_ms.store(0u, std::memory_order_release);
+    rt.requested_keyboard = false;
+    rt.requested_pad = false;
+    for (auto& key : rt.requested_keys) key = false;
+    rt.pass_until = 0;
+    rt.control_locked = false;
     rt.raster_retry = {};
     rt.fg_in_front.store(false, std::memory_order_release);
     rt.in_view_snapshot.store(false, std::memory_order_release);
@@ -1865,6 +1940,7 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
 {
     auto& rt = runtime();
     if (!services) {
+        gravity_shutdown();
         vise::compat::drop_scenes(nullptr);
         platform_hooks_shutdown();
         extended_cleanup(nullptr);
@@ -2526,7 +2602,8 @@ VH_API BOOL spawnObject(uint64_t modelKey, Vector3 pos, Object* out)
         return FALSE;
     }
 
-    if (!ensure_model_loaded_live(host, modelKey))
+    ModelRequest request{host};
+    if (!ensure_model_loaded_live(host, modelKey, request))
         return FALSE;
 
     vise_native_ctx_v1 create_call{};
@@ -2600,6 +2677,7 @@ VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle*
         }
 
         const int32_t rc = static_cast<int32_t>(static_cast<uint32_t>(call.returns[0]));
+        // Older offline hosts return a status only. No model was requested here.
         if (rc <= 0)
             return FALSE;
         if (out && call.return_count >= 2u)
@@ -2607,7 +2685,8 @@ VH_API BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Vehicle*
         return TRUE;
     }
 
-    if (!ensure_model_loaded_live(host, modelKey))
+    ModelRequest request{host};
+    if (!ensure_model_loaded_live(host, modelKey, request))
         return FALSE;
 
     int32_t rc = 0;
@@ -2697,17 +2776,16 @@ VH_API BOOL spawnPed(uint64_t modelKey, Vector3 pos, float heading, Ped* out)
 
         if (host->invoke_native(host->ctx, vise::core::ped_spawn_native_hash, &call) != VISE_OK)
             return FALSE;
-        if (call.returns[0] == 0u)
+        if (call.return_count < 2u || !Ped{call.returns[0], call.returns[1]}.valid())
             return FALSE;
-        if (call.return_count >= 2u) {
-            reveal_spawned_ped(host, call.returns[0], call.returns[1]);
-            if (out)
-                *out = Entity{call.returns[0], call.returns[1]};
-        }
+        reveal_spawned_ped(host, call.returns[0], call.returns[1]);
+        if (out)
+            *out = Entity{call.returns[0], call.returns[1]};
         return TRUE;
     }
 
-    if (!ensure_model_loaded_live(host, modelKey))
+    ModelRequest request{host};
+    if (!ensure_model_loaded_live(host, modelKey, request))
         return FALSE;
 
     vise_native_ctx_v1 create_call{};
@@ -3132,7 +3210,7 @@ VH_API int getPatterns(char* out, int cap)
 
 VH_API int getHookBuild(char* out, int cap)
 {
-    return copy_text("0.34.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
+    return copy_text("0.38.1 dev " VISE_VH_REVISION " (VISE)", out, cap);
 }
 
 VH_API void pluginsReload(void)
@@ -3169,6 +3247,58 @@ VH_API int getPluginInfo(int index, char* name, int cap, uint32_t* error)
     return copy_text(plugin.first, name, cap);
 }
 
+VH_API int getHookKeyDefault(int which)
+{
+    if (which == VH_KEY_RELOAD) return VK_SCROLL;
+    if (which != VH_KEY_CONSOLE) return -1;
+    const UINT vk = MapVirtualKeyExW(0x29, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0));
+    return vk && vk < 256 ? static_cast<int>(vk) : VK_OEM_3;
+}
+
+VH_API int getHookKeyName(int which, char* out, int cap)
+{
+    const int vk = getHookKey(which);
+    if (vk < 0) return copy_text("", out, cap);
+    if (!vk) return copy_text("none", out, cap);
+    if (vk == VK_SCROLL) return copy_text("Scroll Lock", out, cap);
+    if (vk == VK_INSERT) return copy_text("Insert", out, cap);
+    if (vk == getHookKeyDefault(VH_KEY_CONSOLE) || vk == VK_OEM_3) {
+        const wchar_t symbol = static_cast<wchar_t>(MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0xffff);
+        char encoded[4]{};
+        const int len = WideCharToMultiByte(CP_UTF8, 0, &symbol, 1, encoded, 4, nullptr, nullptr);
+        if (symbol > 32 && len > 0) return copy_text({encoded, static_cast<size_t>(len)}, out, cap);
+    }
+    wchar_t label[128]{};
+    const UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+    const LONG param = static_cast<LONG>(((scan & 255u) << 16) | (scan > 255 ? 1u << 24 : 0u));
+    if (!GetKeyNameTextW(param, label, 128)) swprintf_s(label, L"VK %d", vk);
+    char utf8[512]{};
+    WideCharToMultiByte(CP_UTF8, 0, label, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    return copy_text(utf8, out, cap);
+}
+
+VH_API BOOL resetHookKeys(void)
+{
+    auto& rt = runtime();
+    if (rt.script_thread_id != GetCurrentThreadId() || g_in_on_load || g_in_native_watcher) return FALSE;
+    std::scoped_lock lock(rt.mutex);
+    rt.automatic_console = true;
+    rt.hook_keys = {getHookKeyDefault(0), VK_SCROLL};
+    for (int key : rt.hook_keys)
+        if (GetAsyncKeyState(key) & 0x8000) rt.key_down_state[key] = true;
+    try {
+        const auto path = rt.self_dir / L"ViceHook.ini";
+        for (auto name : kHookKeyNames)
+            WritePrivateProfileStringW(L"keys", name, nullptr, path.c_str());
+    } catch (...) {}
+    return TRUE;
+}
+
+VH_API void passHookKeys(int ms)
+{
+    runtime().pass_until = ms > 0 ? GetTickCount64() + static_cast<unsigned>(std::min(ms, 1000)) : 0;
+}
+
 VH_API int getHookKey(int which)
 {
     if (which < 0 || which >= VH_KEY_COUNT)
@@ -3182,9 +3312,7 @@ VH_API BOOL setHookKey(int which, int vk)
 {
     if (which < 0 || which >= VH_KEY_COUNT || !valid_hook_key(vk))
         return FALSE;
-    if (which == VH_KEY_CONSOLE)
-        return vk == 0 ? TRUE : FALSE;
-    if (vk == VK_OEM_3)
+    if (which == VH_KEY_RELOAD && vk == VK_OEM_3)
         return FALSE;
     auto& rt = runtime();
     std::scoped_lock lock(rt.mutex);
@@ -3195,6 +3323,7 @@ VH_API BOOL setHookKey(int which, int vk)
         if (!WritePrivateProfileStringW(L"keys", kHookKeyNames[which], std::to_wstring(vk).c_str(),
                                         ini.c_str()))
             return FALSE;
+        if (which == VH_KEY_CONSOLE) rt.automatic_console = false;
         rt.hook_keys[which] = vk;
         return TRUE;
     } catch (...) {
@@ -4068,7 +4197,7 @@ void cleanup_module_resources(ViceHookRuntime& rt, HMODULE module, bool all_modu
 
 } // namespace
 
-// --- ViceHook v0.10.0 / v0.10.1 Public C ABI Exports ---
+// --- ViceHook v0.10.0 / v0.38.1 Public C ABI Exports ---
 
 VH_API int keyToText(DWORD vk, char* out, int cap)
 {
@@ -4935,6 +5064,7 @@ VH_API int getFlowActiveNodes(uint32_t* out, int cap)
     return static_cast<int>(total);
 }
 
+#include "vh_gravity.cpp"
 #include "vh_0170.inc"
 #include "vh_wave3.inc"
 #include "vh_0340.inc"

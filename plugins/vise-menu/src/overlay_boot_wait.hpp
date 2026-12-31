@@ -9,6 +9,7 @@
 #include <vise/core_config.hpp>
 #include <vise/core_runtime.h>
 #include <vise/overlay_boot_gate.hpp>
+#include <vise/vise_ini_path.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -38,30 +39,25 @@ struct OverlayBootWait {
         out.policy.defer_until_ready = true;
         out.policy.init_delay_ms = vise::core::overlay_init_delay_default_ms;
         try {
-            wchar_t exe_buf[MAX_PATH]{};
-            const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-            if (exe_len > 0u && exe_len < MAX_PATH) {
-                const std::filesystem::path ini =
-                    std::filesystem::path(exe_buf).parent_path() / L"vise.ini";
-                std::error_code ec;
-                if (std::filesystem::is_regular_file(ini, ec) && !ec) {
-                    std::ifstream input(ini, std::ios::binary);
-                    if (input) {
-                        std::string text;
-                        text.reserve(4096u);
-                        char buffer[4096];
-                        while (input) {
-                            input.read(buffer, static_cast<std::streamsize>(sizeof(buffer)));
-                            const std::streamsize got = input.gcount();
-                            if (got > 0)
-                                text.append(buffer, static_cast<std::size_t>(got));
-                            if (text.size() >= (256u * 1024u))
-                                break;
-                        }
-                        const auto parsed = vise::core::parse_core_config(text);
-                        out.policy.defer_until_ready = parsed.config.overlay_defer_until_ready;
-                        out.policy.init_delay_ms = parsed.config.overlay_init_delay_ms;
+            const std::filesystem::path ini = vise::core::find_vise_ini_path();
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(ini, ec) && !ec) {
+                std::ifstream input(ini, std::ios::binary);
+                if (input) {
+                    std::string text;
+                    text.reserve(4096u);
+                    char buffer[4096];
+                    while (input) {
+                        input.read(buffer, static_cast<std::streamsize>(sizeof(buffer)));
+                        const std::streamsize got = input.gcount();
+                        if (got > 0)
+                            text.append(buffer, static_cast<std::size_t>(got));
+                        if (text.size() >= (256u * 1024u))
+                            break;
                     }
+                    const auto parsed = vise::core::parse_core_config(text);
+                    out.policy.defer_until_ready = parsed.config.overlay_defer_until_ready;
+                    out.policy.init_delay_ms = parsed.config.overlay_init_delay_ms;
                 }
             }
             if (HMODULE core = GetModuleHandleW(L"vise_core.dll")) {

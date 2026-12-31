@@ -82,7 +82,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "plugins_dir": "plugins",
     "scripts_dir": "scripts",
     "max_scripts": 64,
-    "max_source_bytes": 256 * 1024,
+    "max_source_bytes": 1024 * 1024,
     "max_storage_bytes": 64 * 1024,
     "max_memory_bytes": 16 * 1024 * 1024,
 }
@@ -90,12 +90,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
 VALID_GAME_TICKS = frozenset({"frame", "fixed"})
 VALID_FRAME_GEN_MODES = frozenset({"auto", "automatic", "safe", "off"})
-LUAU_MAX_SCRIPT_BYTES = 256 * 1024
+VALID_MENU_WINDOW_VALUES = frozenset({"hidden", "off", "none"})
+LUAU_MAX_SCRIPT_BYTES = 1024 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
 LUAU_MAX_SCRIPTS_UPPER = 256
 LUAU_MIN_SOURCE_BYTES = 4 * 1024
-LUAU_MAX_SOURCE_BYTES_UPPER = 1024 * 1024
+LUAU_MAX_SOURCE_BYTES_UPPER = 4 * 1024 * 1024
 LUAU_MIN_STORAGE_BYTES = 4 * 1024
 LUAU_MAX_STORAGE_BYTES_UPPER = 1024 * 1024
 LUAU_MIN_MEMORY_BYTES = 8 * 1024 * 1024
@@ -145,6 +146,8 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "game_ui_phone",
     "game_ui_text",
     "pause_plugins_submenu",
+    "menu_window",
+    "lock_game_input",
     *TEXT_LABEL_LIMIT_BOUNDS,
     "profiles_dir",
     "plugins_dir",
@@ -619,6 +622,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
 
     seen_keys: Dict[str, Tuple[int, str]] = {}
     active_section = "vise"  # Keys before any header belong to [vise], as in core_config.cpp.
+    header_seen = False
     lines = text.split("\n")
     for line_no, raw_line in enumerate(lines, start=1):
         line = _strip_inline_comment(raw_line)
@@ -638,8 +642,10 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             if line == "[tracer]":
                 # core_dll.cpp reads this section itself (exact spelling only).
                 active_section = "tracer"
+                header_seen = True
             elif _ascii_lower(section) in ("vise", "luau", "dev_bridge"):
                 active_section = _ascii_lower(section)
+                header_seen = True
             else:
                 _add_error(
                     "unknown_section",
@@ -699,6 +705,15 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
         # Same alias as core_config.cpp. Last assignment wins on enable_overlay.
         if key == "overlay_enabled":
             key = "enable_overlay"
+        if key == "lock_game_input" and active_section == "vise" and not header_seen:
+            # VISE Menu reads this key through the Win32 profile API, which has no implicit section.
+            _add_error(
+                "missing_section",
+                line_no,
+                "lock_game_input has no effect without a [vise] header above it",
+                "Add a '[vise]' line above lock_game_input in vise.ini.",
+                key=key,
+            )
         if active_section == "luau" and (
             key not in LUAU_SECTION_KEYS or (key == "mods_key" and not _is_mods_toggle(value))
         ):
@@ -816,6 +831,18 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config["frame_gen_compat"] = "auto" if lower == "automatic" else lower
+        elif key == "menu_window":
+            lower = value.lower()
+            if lower not in VALID_MENU_WINDOW_VALUES:
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid menu_window '{value}' (must be hidden, off, or none)",
+                    "Set menu_window in vise.ini to hidden, or remove the line to keep the default window.",
+                    key=key,
+                )
+            else:
+                result.config["menu_window"] = lower
         elif key in (
             "enable_luau_watch",
             "enable_plugin_watch",
@@ -829,6 +856,7 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             "game_ui_phone",
             "game_ui_text",
             "pause_plugins_submenu",
+            "lock_game_input",
         ):
             lower = value.lower()
             if lower in ("true", "1"):
@@ -2087,6 +2115,7 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
                 for plugin_rel, sub in (
                     ("plugins/vise-menu.asi", Path("plugins/vise-menu") / cfg / "vise-menu.asi"),
                     ("plugins/vise-vfs.asi", Path("plugins/vise-vfs") / cfg / "vise-vfs.asi"),
+                    ("plugins/vise_table_merge.dll", Path("plugins/vise-vfs") / cfg / "vise_table_merge.dll"),
                     ("plugins/vise-mnk.asi", Path("plugins/vise-mnk") / cfg / "vise-mnk.asi"),
                     ("plugins/vise-textures.asi", Path("plugins/vise-textures") / cfg / "vise-textures.asi"),
                     ("plugins/vise-luau.asi", Path("plugins/luau") / cfg / "vise-luau.asi"),
@@ -6742,7 +6771,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     ),
                     (
                         f"Trim module below {effective_max_source_bytes:,} bytes or raise "
-                        "max_source_bytes in vise.ini (up to 1048576)."
+                        "max_source_bytes in vise.ini (up to 4194304)."
                     ),
                 )
             if mod["syntax_errors"]:
@@ -11160,7 +11189,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="Source size limit to check against: the max_source_bytes value from vise.ini (default: 262144).",
+        help="Source size limit to check against: the max_source_bytes value from vise.ini (default: 1048576).",
     )
     p_validate.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_validate.set_defaults(func=cmd_validate)

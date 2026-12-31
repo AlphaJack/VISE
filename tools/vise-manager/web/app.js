@@ -955,7 +955,6 @@
         <button type="button" class="hero-util-link" id="hero-notes-btn" ${!rel ? "disabled" : ""}>Release Notes</button>
         <button type="button" class="hero-util-link" id="hero-reinstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Reinstall</button>
         <button type="button" class="hero-util-link danger" id="hero-uninstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>Uninstall</button>
-        ${active.is_custom ? `<button type="button" class="hero-util-link danger" id="hero-remove-btn">Remove Folder</button>` : ""}
       </div>
     `;
 
@@ -1011,18 +1010,6 @@
     $("#hero-notes-btn").onclick = showReleaseNotes;
     $("#hero-reinstall-btn").onclick = () => runUpdate(active.id, true);
     $("#hero-uninstall-btn").onclick = () => confirmUninstall(active);
-    const rmBtn = $("#hero-remove-btn");
-    if (rmBtn) {
-      rmBtn.onclick = async () => {
-        const res = await callApi("remove_custom_runner", active.id);
-        if (res.ok) {
-          state.data = res.state;
-          renderGlobal();
-          showToast("Removed custom folder", "info");
-        }
-      };
-    }
-
     // Right Panel: Installations list (GTA VI stark white active bar)
     $("#install-menu").innerHTML = data.installs
       .map((inst) => {
@@ -1036,7 +1023,7 @@
           verCls = "warn";
         }
         return `
-          <button type="button" class="install-item ${isSel ? "selected" : ""}" data-select-runner="${esc(inst.id)}" role="option" aria-selected="${isSel}">
+          <div style="display:flex;align-items:center"><button type="button" style="flex:1;min-width:0" class="install-item ${isSel ? "selected" : ""}" data-select-runner="${esc(inst.id)}" role="option" aria-selected="${isSel}">
             <div class="inst-left">
               <div class="inst-name">${esc(inst.title)}</div>
               <div class="inst-launcher">${esc(inst.launcher)}${inst.is_default ? " · Default" : ""}</div>
@@ -1045,7 +1032,9 @@
               <span class="inst-ver ${verCls}">${esc(verLabel)}</span>
               <span class="status-dot ${dotTone(inst.status)}"></span>
             </div>
-          </button>`;
+          </button>
+          <button type="button" class="hero-util-link danger" data-hide="${esc(inst.id)}"
+            title="${inst.is_custom ? "Remove" : "Hide"} ${esc(inst.title)} from Manager" ${data.busy ? "disabled" : ""}>${inst.is_custom ? "Remove" : "Hide"}</button></div>`;
       })
       .join("");
 
@@ -2305,6 +2294,15 @@
     return true;
   }
 
+  async function changeRunnerVisibility(method, key) {
+    const result = await callApi(method, key);
+    if (!result.ok) return showToast(result.error, "error");
+    state.data = result.state;
+    renderGlobal();
+    if (method === "restore_ignored_runner") openPreferencesModal();
+    else if (method === "ignore_runner") showToast("Runner hidden. Restore it in Settings.", "info");
+  }
+
   function openPreferencesModal() {
     const curTheme = (state.data && state.data.settings.theme) || "vice-dusk";
     const autoCheck = state.data ? Boolean(state.data.settings.auto_check_updates) : true;
@@ -2379,6 +2377,12 @@
         </div>
         <button type="button" class="btn-outline btn-xs" id="pref-shortcut-desktop">${hasDesktop ? "Re-create on Desktop" : "Add to Desktop"}</button>
       </div>
+      ${(state.data.settings.ignored_runner_keys || []).map(key => `
+        <div class="cfg-row">
+          <div style="min-width:0"><div class="cfg-title">Hidden runner</div>
+            <div class="cfg-desc" style="overflow-wrap:anywhere">${esc(key)}</div></div>
+          <button type="button" class="btn-outline btn-xs" data-restore="${esc(key)}">Restore</button>
+        </div>`).join("")}
       <div class="cfg-row" style="border-bottom:none">
         <div>
           <div class="cfg-title">Settings folder</div>
@@ -2390,6 +2394,9 @@
       [{ label: "Done", cls: "btn-white", onClick: closeModal }]
     );
 
+    document.querySelectorAll("[data-restore]").forEach(btn => {
+      btn.onclick = () => changeRunnerVisibility("restore_ignored_runner", btn.dataset.restore);
+    });
     $("#pref-game").onclick = browseGameFolder;
     $("#pref-register").onclick = async () => {
       const result = await callApi("register_protocol");
@@ -3329,6 +3336,12 @@
     $("#btn-add-folder").onclick = addCustomRunner;
     $("#btn-update-all").onclick = () => callApi("update_all_runners");
     $("#install-menu").onclick = (e) => {
+      const hide = e.target.closest("[data-hide]");
+      if (hide) {
+        const runner = state.data.installs.find(i => i.id === hide.dataset.hide);
+        if (runner) changeRunnerVisibility(runner.is_custom ? "remove_custom_runner" : "ignore_runner", runner.id);
+        return;
+      }
       const item = e.target.closest("[data-select-runner]");
       if (item) selectRunner(item.dataset.selectRunner);
     };

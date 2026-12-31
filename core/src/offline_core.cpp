@@ -1,4 +1,5 @@
 #include <vise/offline_core.hpp>
+#include <vise/core_language.hpp>
 
 #include <algorithm>
 #include <array>
@@ -950,7 +951,9 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
             if (!bundled && !pause_backend_.add_row_ex &&
                 icon_kind == VISE_PAUSE_ICON_STOCK && icon_index != 5u)
                 return VISE_ERR_NOT_SUPPORTED;
-            const std::string_view title = bundled ? "VISE Plugins" : label;
+            const std::string_view title =
+                bundled ? std::string_view(vise::core::active_pause_ui_strings().pause_entry_plugins)
+                        : label;
             const auto status = pause_backend_.add_row_ex
                 ? pause_backend_.add_row_ex(pause_backend_.user, title,
                       bundled ? static_cast<uint32_t>(VISE_PAUSE_ICON_DEFAULT) : icon_kind,

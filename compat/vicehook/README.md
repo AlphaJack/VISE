@@ -1,9 +1,9 @@
 # ViceHook compatibility ABI
 
-The bridge reports `getHookVersion() == 0x002200` (`0.34.0-compat`) and exports
-356 names. Five are VISE host bindings. The remaining **351** cover **all 351**
-ViceHook SDK functions through `0.34.0` (all 196 SDK functions through 0.20.0,
-plus every 0.21.0 through 0.34.0 addition including catalogs/part values/thumbs,
+The bridge reports `getHookVersion() == 0x002601` (`0.38.1-compat`) and exports
+363 names. Five are VISE host bindings. The remaining **358** cover **all 358**
+ViceHook SDK functions through `0.38.1` (all 196 SDK functions through 0.20.0,
+plus every 0.21.0 through 0.38.1 addition including catalogs/part values/thumbs,
 overlay blur/layers/styled text/game-font text/gradients/clips, screenshots,
 vehicle plates/nearest palette paints/siren traffic/wheels/pedals/handling,
 on-foot camera view mode, weapon stats and ped ammo, DirectStorage texture swaps,
@@ -15,9 +15,23 @@ Use `getHookFeature("<name>")` to check whether a given export's backing game
 hook or native is active on the running build (`1` active, `0` exported but
 backend unavailable on this build, `-1` unknown symbol).
 
-[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 356 without
+[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 363 without
 renumbering any prior ordinal (`@1..@315` preserved; `@316..@356` append the
-final 41 SDK exports). The [0.17.0 list](exports0170.inc) contains 152 names
+0.34 additions). Ordinals 357 through 363 add the following APIs.
+
+- `gravitySet`, `gravityReset` and `gravityGet` require the verified 1.0.2.1 image.
+  On a script fiber, pass your own module and a strength from 1.6 to 9.8.
+  A successful request can wait for car models. The last setter owns the reset.
+  Unloading the holder requests normal gravity. A read of zero means unavailable.
+- `getHookKeyName` and `getHookKeyDefault` report current labels and layout defaults.
+  The bridge uses Scroll Lock (145) for reload and leaves Insert to VISE Menu.
+  Call `resetHookKeys` on the script thread to clear both INI overrides.
+  During binding capture, `passHookKeys` forwards reload to keyboard handlers
+  for up to one second. Pass zero to end capture.
+- Audio features require an available XAudio2 mastering voice. Checking credits
+  require a positive amount. A negative amount fails without invoking the bank native.
+
+The [0.17.0 list](exports0170.inc) contains 152 names
 and the [0.20.0 list](exports0200.inc) adds 44. The later declarations live in
 [`sdk/compat/vicehook/main.h`](../../sdk/compat/vicehook/main.h).
 C11 fixtures check public constants and structure layouts.
@@ -35,18 +49,18 @@ Use named imports for portability. For example, ordinal 20 is `scriptRegister`
 in this bridge and `audioPlayAt` in upstream 0.30.0. VISE rejects ordinal
 imports when delegating because the intended function cannot be verified.
 
-## ViceHook 0.34.0 SDK coverage
+## ViceHook 0.38.1 SDK coverage
 
-The [upstream ABI manifest](https://github.com/0x000NULL/vicehook/blob/v0.34.0/sdk/abi/exports.txt)
-lists **351** SDK functions; **all 351 (100%)** are exported by VISE's bridge
-(`@1..@356` together with the five VISE host bindings). The
-[release DLL](https://github.com/0x000NULL/vicehook/releases/tag/v0.34.0)
+The [upstream ABI manifest](https://github.com/0x000NULL/vicehook/blob/v0.38.1/sdk/abi/exports.txt)
+lists **358** SDK functions; **all 358 (100%)** are exported by VISE's bridge
+(`@1..@363` together with the five VISE host bindings). The
+[release DLL](https://github.com/0x000NULL/vicehook/releases/tag/v0.38.1)
 also exports `vise_menu_get_ext_v1`, a VISE menu integration outside the
-ViceHook SDK. Use the [versioned header](https://github.com/0x000NULL/vicehook/blob/v0.34.0/sdk/inc/main.h)
+ViceHook SDK. Use the [versioned header](https://github.com/0x000NULL/vicehook/blob/v0.38.1/sdk/inc/main.h)
 or [`sdk/compat/vicehook/main.h`](../../sdk/compat/vicehook/main.h) for
 signatures, data layouts and thread requirements.
 
-Runtime availability notes for the final 41 exports (`@316..@356`):
+Runtime availability notes for the 0.34 parity exports (`@316..@356`):
 
 | Surface | Exports | Runtime behavior in VISE |
 | --- | --- | --- |
@@ -66,7 +80,7 @@ Runtime availability notes for the final 41 exports (`@316..@356`):
 The 0.16.0 text-label overrides keep a synchronized local cache and queue changes
 for VISE's text-label natives on the game thread. The cache also retains original
 label text for reads from other threads. Each plugin's overrides are restored on
-reload. Text labels accept up to 511 UTF-8 bytes and 256 simultaneous overrides.
+reload. Text labels accept up to 511 UTF-8 bytes and up to 1,024 plugin overrides. The bridge reserves another 128 rows for its own use.
 
 Prompts use the host game UI table, including an appended control-action entry.
 `game-picture:` resolves pictures with an accessible source in that pipeline;

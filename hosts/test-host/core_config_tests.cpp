@@ -453,6 +453,30 @@ bool test_bad_lines_keep_the_other_settings()
     return true;
 }
 
+bool test_menu_plugin_keys_are_known()
+{
+    // VISE Menu reads these from [vise] itself, with a parser that accepts more spellings.
+    const auto result = parse_core_config("[vise]\nmenu_window = hidden\nlock_game_input = true\ntick_hz = 120\n");
+    CHECK(result.ok);
+    CHECK(result.error.empty());
+    CHECK(result.config.tick_hz == 120u);
+    CHECK(parse_core_config("Menu_Window = OFF\n").ok);
+
+    // The menu finds lock_game_input only under an explicit header. The other settings still load.
+    const auto headerless = parse_core_config("lock_game_input = true\ntick_hz = 120\n");
+    CHECK(!headerless.ok);
+    CHECK(headerless.error.find("line 1: lock_game_input has no effect without a [vise] header") !=
+          std::string::npos);
+    CHECK(headerless.config.tick_hz == 120u);
+    CHECK(parse_core_config("[luau]\nmax_scripts = 8\n[VISE]\nlock_game_input = true\n").ok);
+
+    const auto typo = parse_core_config("[vise]\nmenu_windw = hidden\nlock_game_inputs = true\n");
+    CHECK(!typo.ok);
+    CHECK(typo.error.find("line 2: unknown key 'menu_windw'") != std::string::npos);
+    CHECK(typo.error.find("line 3: unknown key 'lock_game_inputs'") != std::string::npos);
+    return true;
+}
+
 bool test_reject_syntax_and_unknown_entries()
 {
     for (std::string_view bad : {
@@ -712,6 +736,8 @@ int main()
     if (!test_tracer_section_is_left_to_core_dll())
         return 1;
     if (!test_bad_lines_keep_the_other_settings())
+        return 1;
+    if (!test_menu_plugin_keys_are_known())
         return 1;
     if (!test_reject_syntax_and_unknown_entries())
         return 1;

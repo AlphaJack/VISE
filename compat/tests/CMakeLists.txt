@@ -150,7 +150,7 @@ if(WIN32 AND TARGET vise_compat_vicehook)
                               vicehook_keyboard_imports)
         add_test(NAME vise.compat.stress.${scenario}
                  COMMAND vise_compat_stress_tests ${scenario})
-        set_tests_properties(vise.compat.stress.${scenario} PROPERTIES TIMEOUT 15)
+        set_tests_properties(vise.compat.stress.${scenario} PROPERTIES TIMEOUT 15 RESOURCE_LOCK vicehook_shared_ini)
         if(scenario STREQUAL "vicehook_091")
             set_tests_properties(vise.compat.stress.${scenario} PROPERTIES ENVIRONMENT "LOCALAPPDATA=${catalog_root}")
         endif()

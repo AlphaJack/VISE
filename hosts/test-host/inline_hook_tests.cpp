@@ -973,6 +973,17 @@ bool test_win64_e9_chain()
 
     CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READWRITE));
     plant_script_e9(entry, script_tick, stub, true);
+    std::memset(entry + 5, 0xCC, 14u);
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
+    InlineHook tequila;
+    CHECK(tequila.install(entry, fn_to_void_ptr(&detour_add_100), script_tick, script_tick.size(), &error));
+    CHECK(error == "chained over existing E9 detour");
+    g_trampoline = reinterpret_cast<TargetFn>(tequila.trampoline());
+    CHECK(target(3) == 110);
+    CHECK(tequila.uninstall());
+    g_trampoline = nullptr;
+
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READWRITE));
     entry[6] ^= 0xFFu;
     std::memcpy(planted.data(), entry, planted.size());
     CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
@@ -984,7 +995,7 @@ bool test_win64_e9_chain()
     CHECK(std::memcmp(entry, planted.data(), planted.size()) == 0);
 
     CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READWRITE));
-    plant_script_e9(entry, script_tick, entry + 1u, true);
+    plant_script_e9(entry, script_tick, entry + 12u, true);
     std::memcpy(planted.data(), entry, planted.size());
     CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
     InlineHook inside;

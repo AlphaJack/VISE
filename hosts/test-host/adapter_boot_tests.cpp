@@ -54,7 +54,9 @@ constexpr std::string_view staged_config_ini =
     "poll_interval_ms = 10\n"
     "log_level = info\n"
     "enable_luau_watch = true\n"
-    "enable_overlay = false\n";
+    "enable_overlay = false\n"
+    "menu_window = hidden\n"
+    "lock_game_input = true\n";
 #ifdef VISE_HAS_LUAU_FIXTURE
 constexpr std::string_view boot_tick_luau =
     "local ticks = 0\n"
@@ -760,6 +762,12 @@ int test_proxy_adapter_boot(const ScopedVirtualImage& image)
         !contains(log_contents, "loaded plain ASI '02-missing.asi'")) {
         std::fprintf(stderr, "vise.log contents:\n%s\n", log_contents.c_str());
         return fail("vise.log did not contain expected match, plugin load, tick, and diagnostic entries");
+    }
+
+    // The staged vise.ini also holds the keys of VISE Menu.
+    if (!contains(log_contents, "loaded config from 'vise.ini'") || contains(log_contents, "unknown key")) {
+        std::fprintf(stderr, "vise.log contents:\n%s\n", log_contents.c_str());
+        return fail("vise_core.dll did not accept every key of the staged vise.ini");
     }
 
     const std::size_t hello_tick_logs = count_occurrences(log_contents, "hello-asi tick");

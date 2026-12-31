@@ -321,6 +321,20 @@ void test_entity_previews() {
     tick(0.016); // attempt 3: succeeds -> Creating
     tick(0.016); // poll completes -> Visible
     CHECK(mock.submissions == 8 && mock.entity_exists && mock.submitted == retry_car.target);
+    preview.select(inv, {});
+    preview.select(inv, kWeapon);
+    tick(0.0);
+    tick(0.181);
+    tick(0.010);
+    CHECK(mock.entity_exists);
+    preview.select(inv, {});
+    CHECK(!mock.entity_exists);
+    for (int i = 0; i < 60; ++i) {
+        preview.select(inv, {});
+        tick(0.250);
+    }
+    CHECK(mock.submissions == 9);
+
     preview.shutdown(inv);
 
     const auto abi = scarlett::make_weapon_object_task_call(kCoilShocker, {1, 2, 3}, 0.5f, 42u);

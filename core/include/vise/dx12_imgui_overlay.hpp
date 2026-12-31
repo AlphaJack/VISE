@@ -445,6 +445,11 @@ struct Dx12OverlayStatus {
 struct Dx12ImGuiStats {
     uint64_t frames_rendered = 0u;
     uint64_t present_calls = 0u;
+    // Presents on the bound swap chain that the overlay drew into, or could have
+    // drawn into and had nothing to draw for. present_calls also counts presents
+    // on other swap chains and on a window without a client area. Reads 0 from
+    // the moment the output window is destroyed until the overlay has a window again.
+    uint64_t presents_serviced = 0u;
     uint64_t execute_lists_calls = 0u;
     uint32_t width = 0u;
     uint32_t height = 0u;
@@ -477,6 +482,7 @@ class Dx12ImGuiOverlay {
 public:
     static constexpr uint32_t max_buffers = Dx12OverlayHost::max_buffers;
     static constexpr uint32_t frame_ring_size = 8u;
+    static_assert(frame_ring_size <= 8u, "Limit full-size canvas uploads to eight per canvas");
     static_assert(frame_ring_size <= max_buffers, "frame_ring_size must fit within max_buffers");
     static constexpr uint32_t srv_heap_capacity = 1024u;
     static constexpr std::size_t present_vtable_slot = Dx12SwapChainHook::present_vtable_slot;
@@ -498,7 +504,7 @@ public:
         bool enable_insert_toggle = true;
         bool enable_f2_toggle = true;
         bool use_default_window = true;
-        // Used when vise.ini is absent. A vise.ini next to the host wins.
+        // Used when vise.ini is absent. A vise.ini in the VISE root wins.
         FrameGenCompatMode frame_gen_compat = FrameGenCompatMode::automatic;
         // True when an in-process DX12 overlay consumer (e.g. ViceHook/Kerosene
         // or a native HUD callback) is active so `auto` mode keeps it visible.
@@ -757,6 +763,8 @@ private:
                                 ID3D12CommandQueue* command_queue) noexcept;
     HRESULT create_render_targets(uint32_t new_buffer_count) noexcept;
     HRESULT recreate_render_targets() noexcept;
+    // The client area of the output window; `minimized` when there is no window.
+    Dx12ClientSize output_client_size() const noexcept;
     bool should_render_frame() const noexcept;
     HRESULT ensure_frame_command_list_open() noexcept;
     HRESULT render_imgui_frame() noexcept;
@@ -918,6 +926,7 @@ private:
     HWND hwnd_ = nullptr;
     WNDPROC original_wndproc_ = nullptr;
     std::atomic<bool> wndproc_hooked_{false};
+    std::atomic<bool> output_window_destroyed_{false};
 
     CRITICAL_SECTION imgui_lock_{};
     mutable std::mutex config_mutex_{};
@@ -1005,6 +1014,7 @@ private:
 
     std::atomic<uint64_t> frames_rendered_{0u};
     std::atomic<uint64_t> present_calls_{0u};
+    std::atomic<uint64_t> presents_serviced_{0u};
     std::atomic<uint64_t> execute_lists_calls_{0u};
     std::atomic<uint32_t> width_{0u};
     std::atomic<uint32_t> height_{0u};

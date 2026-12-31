@@ -47,7 +47,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 EXPECTED_NATIVE_MAP_SCHEMA = "vise.native_map.v1"
 EXPECTED_PATCHES_SCHEMA = "vise.vi-natives-abi-audit.v1"
-VISE_LUAU_MAX_SOURCE_BYTES = 256 * 1024  # 262,144 bytes
+VISE_LUAU_MAX_SOURCE_BYTES = 1024 * 1024  # 1,048,576 bytes
 
 HEX64_RE = re.compile(r"^0x[0-9A-Fa-f]{16}$")
 HEX_RVA_RE = re.compile(r"^0x[0-9A-Fa-f]{1,8}$")

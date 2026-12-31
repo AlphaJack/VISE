@@ -561,7 +561,7 @@ void v010_script()
 {
     auto& fx = *g_fx;
     if (run_fiber_checks(fx) != 0) {
-        fx.failure = "v0.10.1 script fiber checks failed";
+        fx.failure = "v0.38.1 script fiber checks failed";
         return;
     }
     fx.stage = 1;
@@ -699,7 +699,7 @@ int test_vicehook_010()
         const auto addr = GetProcAddress(dll, v010_exports[i]);
         CHECK(addr != nullptr && addr == GetProcAddress(dll, MAKEINTRESOURCEA(ordinal)));
     }
-    CHECK(getHookVersion() == 0x002200u);
+    CHECK(getHookVersion() == 0x002601u);
 
     // 2. keyToText edge cases (any thread, no host required).
     {

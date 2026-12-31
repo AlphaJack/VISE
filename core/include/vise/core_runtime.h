@@ -218,6 +218,24 @@ typedef int (VISE_CALL *vise_core_poll_external_hud_v1_fn)(vise_external_hud_pol
  * Returns 1 on valid call (inspect out_active / out_cmd_count), 0 on invalid arg. */
 VISE_CORE_API int VISE_CALL vise_core_poll_external_hud_v1(vise_external_hud_poll_v1_t* io_poll);
 
+/* Copies the active resolved BCP-47 language code (e.g. "zh-CN", "en") into
+ * out_code (NUL-terminated) up to cap bytes. Returns the byte length written
+ * (excluding the NUL terminator), or 0 on invalid arguments or insufficient
+ * buffer capacity. Safe to call from any thread. */
+VISE_CORE_API int VISE_CALL vise_core_get_language_v1(char* out_code, uint32_t cap);
+
+/* Copies the configured language setting ("auto" or an explicit BCP-47 code)
+ * into out_setting (NUL-terminated) up to cap bytes. Returns the byte length
+ * written (excluding the NUL terminator), or 0 on invalid arguments or
+ * insufficient buffer capacity. Safe to call from any thread. */
+VISE_CORE_API int VISE_CALL vise_core_get_language_setting_v1(char* out_setting, uint32_t cap);
+
+/* Updates the configured language setting ("auto" or an explicit language code).
+ * If the effective resolved language changes, broadcasts a "vise.language" event
+ * to plugins on the active core. Returns 1 on success, 0 on invalid argument.
+ * Safe to call from any thread. */
+VISE_CORE_API int VISE_CALL vise_core_set_language_v1(const char* code);
+
 #ifdef __cplusplus
 }
 #endif

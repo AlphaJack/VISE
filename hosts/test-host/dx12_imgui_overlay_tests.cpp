@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 
 #include <vise/dx12_imgui_overlay.hpp>
+#include <vise/external_hud.hpp>
 #include <vise/overlay_asset_validation.hpp>
 #include <vise/offline_core.hpp>
 #include <vise.hpp>
@@ -1359,6 +1360,8 @@ int run()
         const Dx12ImGuiStats s = overlay.stats();
         if (s.present_calls != 1u || s.imgui_initialized || s.frames_rendered != 0u)
             return fail("overlay initialized prematurely before command queue observation");
+        if (s.presents_serviced != 0u)
+            return fail("a Present that still waits for the command queue counted as serviced");
     }
 
     // Submit a command list on the WARP direct queue so ExecuteCommandLists hook
@@ -1385,6 +1388,8 @@ int run()
             FAILED(s.last_hr)) {
             return fail("unexpected stats after lazy ImGui initialization");
         }
+        if (s.presents_serviced != 1u)
+            return fail("a Present with nothing to draw did not count as serviced");
         if (overlay.window() != window.hwnd)
             return fail("overlay captured unexpected HWND");
     }
@@ -1422,6 +1427,7 @@ int run()
                 draw.draw_rect(draw.ctx, 12.0f, 12.0f, 40.0f, 20.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f);
             }
         });
+        const uint64_t serviced_before_idle = overlay.stats().presents_serviced;
         for (int i = 0; i < 3; ++i) {
             hr = dx12.swap_chain->Present(0u, 0u);
             if (FAILED(hr))
@@ -1431,6 +1437,9 @@ int run()
             return rc;
         if (hud_calls.load() != 3u || overlay.stats().frames_rendered != 0u)
             return fail("idle HUD callback with zero vertices should not submit GPU overlay work");
+        // #701: the external HUD reads this count to tell an idle hook from one that never presents.
+        if (overlay.stats().presents_serviced != serviced_before_idle + 3u)
+            return fail("idle HUD presents did not count as serviced");
 
         hud_draw_rect.store(true, std::memory_order_release);
         hr = dx12.swap_chain->Present(0u, 0u);
@@ -1440,11 +1449,110 @@ int run()
             return rc;
         if (overlay.stats().frames_rendered != 1u)
             return fail("active HUD rect should submit an overlay frame");
+        if (overlay.stats().presents_serviced != serviced_before_idle + 4u)
+            return fail("a drawn HUD frame did not count as a serviced present");
 
         overlay.set_hud_fn({});
         hr = dx12.wait_for_gpu();
         if (FAILED(hr))
             return fail_hr("wait_for_gpu after HUD test", hr);
+    }
+
+    // #574: presents on a swap chain the overlay is not bound to reach the hook,
+    // but they must not count as serviced.
+    {
+        HiddenWindow other_window;
+        other_window.instance = window.instance;
+        other_window.hwnd = CreateWindowExW(
+            0u, kWindowClassName, L"VISE DX12 foreign swap chain", WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT, CW_USEDEFAULT, static_cast<int>(kInitialWidth),
+            static_cast<int>(kInitialHeight), nullptr, nullptr, window.instance, nullptr);
+        if (other_window.hwnd == nullptr)
+            return fail_win32("CreateWindowExW (foreign swap chain)", GetLastError());
+
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        hr = dx12.swap_chain->GetDesc1(&desc);
+        if (FAILED(hr))
+            return fail_hr("GetDesc1 (foreign swap chain)", hr);
+        ComPtr<IDXGISwapChain1> other_chain;
+        hr = dx12.factory->CreateSwapChainForHwnd(
+            dx12.command_queue.Get(), other_window.hwnd, &desc, nullptr, nullptr, &other_chain);
+        if (FAILED(hr))
+            return fail_hr("CreateSwapChainForHwnd (foreign swap chain)", hr);
+
+        const Dx12ImGuiStats before = overlay.stats();
+        hr = other_chain->Present(0u, 0u);
+        if (FAILED(hr))
+            return fail_hr("Present (foreign swap chain)", hr);
+        const Dx12ImGuiStats after = overlay.stats();
+        if (after.present_calls != before.present_calls + 1u)
+            return fail("the Present hook did not see the foreign swap chain");
+        if (after.presents_serviced != before.presents_serviced ||
+            after.frames_rendered != before.frames_rendered)
+            return fail("a Present on a foreign swap chain counted as serviced");
+
+        hr = dx12.wait_for_gpu();
+        if (FAILED(hr))
+            return fail_hr("wait_for_gpu after foreign swap chain", hr);
+    }
+
+    // #701: the watch behind the external HUD reads that count. A healthy hook
+    // with nothing to draw must keep the HUD, however long it stays idle.
+    {
+        const Dx12ImGuiStats before = overlay.stats();
+        vise::core::ExternalHudPresentWatch watch;
+        vise::core::ExternalHudMode mode = vise::core::ExternalHudMode::dx12_active;
+        for (uint32_t poll = 0u; poll < vise::core::kExternalHudIdlePolls + 10u; ++poll) {
+            hr = dx12.swap_chain->Present(0u, 0u);
+            if (FAILED(hr))
+                return fail_hr("Present (idle hook under the external HUD watch)", hr);
+            mode = watch.sample(mode, overlay.stats().presents_serviced);
+            if (mode != vise::core::ExternalHudMode::dx12_active)
+                return fail("an idle hook that services every present lost the HUD to the external overlay");
+        }
+        if (overlay.stats().frames_rendered != before.frames_rendered)
+            return fail("the idle hook drew a frame during the external HUD watch test");
+    }
+
+    // A window without a client area cannot be drawn into. A present on it is
+    // not serviced, so a hook that can never draw still hands the HUD over.
+    {
+        RECT placed{};
+        if (!GetWindowRect(window.hwnd, &placed))
+            return fail_win32("GetWindowRect (empty client)", GetLastError());
+        const LONG_PTR style = GetWindowLongPtrW(window.hwnd, GWL_STYLE);
+        const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        (void)SetWindowLongPtrW(window.hwnd, GWL_STYLE, static_cast<LONG_PTR>(WS_POPUP));
+        if (!SetWindowPos(window.hwnd, nullptr, placed.left, placed.top, 0, 0, flags))
+            return fail_win32("SetWindowPos (empty client)", GetLastError());
+        RECT client{};
+        if (!GetClientRect(window.hwnd, &client) || client.right > client.left || client.bottom > client.top)
+            return fail("the test window kept a client area");
+
+        const Dx12ImGuiStats before = overlay.stats();
+        hr = dx12.swap_chain->Present(0u, 0u);
+        if (FAILED(hr))
+            return fail_hr("Present (empty client)", hr);
+        const Dx12ImGuiStats empty = overlay.stats();
+
+        (void)SetWindowLongPtrW(window.hwnd, GWL_STYLE, style);
+        if (!SetWindowPos(window.hwnd, nullptr, placed.left, placed.top, placed.right - placed.left,
+                          placed.bottom - placed.top, flags))
+            return fail_win32("SetWindowPos (client restored)", GetLastError());
+        hr = dx12.swap_chain->Present(0u, 0u);
+        if (FAILED(hr))
+            return fail_hr("Present (client restored)", hr);
+
+        if (empty.present_calls != before.present_calls + 1u)
+            return fail("the Present hook did not see the present on the empty window");
+        if (empty.presents_serviced != before.presents_serviced)
+            return fail("a Present on a window without a client area counted as serviced");
+        if (overlay.stats().presents_serviced != before.presents_serviced + 1u)
+            return fail("a Present did not count as serviced once the client area was back");
+
+        hr = dx12.wait_for_gpu();
+        if (FAILED(hr))
+            return fail_hr("wait_for_gpu after empty client", hr);
     }
 
     // Press VK_INSERT to show overlay; verify it toggles visible and is consumed.
@@ -1584,11 +1692,14 @@ int run()
     if (overlay.visible() || g_msg_counts.keydown_f2 != 0u)
         return fail("VK_F2 did not hide overlay or leaked to original WndProc");
 
+    const uint64_t serviced_before_hidden = overlay.stats().presents_serviced;
     hr = dx12.swap_chain->Present(0u, 0u);
     if (FAILED(hr))
         return fail_hr("Present (hidden between frames 2 and 3)", hr);
     if (overlay.stats().frames_rendered != 3u || state.c_render_callbacks != 2u)
         return fail("overlay rendered while hidden after VK_F2");
+    if (overlay.stats().presents_serviced != serviced_before_hidden + 1u)
+        return fail("a Present while hidden did not count as serviced");
 
     // Disabling Insert toggle lets VK_INSERT pass straight through without toggling visibility.
     {
@@ -1708,6 +1819,7 @@ int run()
 
             // While the prior submission is still blocked on the GPU, the next
             // Present must skip submitting new work so the GPU can drain.
+            const uint64_t serviced_before_drain = overlay.stats().presents_serviced;
             hr = dx12.swap_chain->Present(0u, 0u);
             if (FAILED(hr))
                 return fail_hr("Present (skipped while draining for font rebuild)", hr);
@@ -1715,6 +1827,8 @@ int run()
                 return fail("overlay submitted a new frame while draining GPU for a pending "
                             "font rebuild");
             }
+            if (overlay.stats().presents_serviced != serviced_before_drain)
+                return fail("a Present that skipped a wanted draw counted as serviced");
 
             hr = blocker_fence->Signal(2u);
             release_blocker.fence = nullptr;
@@ -1767,9 +1881,19 @@ int run()
     const auto entry_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!key_entered.load() && std::chrono::steady_clock::now() < entry_deadline)
         std::this_thread::yield();
+    const uint64_t serviced_with_window = overlay.stats().presents_serviced;
     const auto nested_start = std::chrono::steady_clock::now();
     (void)SendMessageW(window.hwnd, WM_NCDESTROY, kFakeNcDestroy, 0);
     const auto nested_wait = std::chrono::steady_clock::now() - nested_start;
+
+    // The output window is gone and the hook is still installed. It cannot draw any more, so
+    // its earlier presents stop counting and the watch hands the HUD over.
+    const Dx12ImGuiStats window_gone = overlay.stats();
+    vise::core::ExternalHudPresentWatch gone_watch;
+    vise::core::ExternalHudMode gone_mode =
+        gone_watch.sample(vise::core::ExternalHudMode::dx12_active, serviced_with_window);
+    for (uint32_t poll = 0u; poll <= vise::core::kExternalHudIdlePolls; ++poll)
+        gone_mode = gone_watch.sample(gone_mode, overlay.stats().presents_serviced);
 
     // Clean teardown + idempotent second uninstall.
     overlay.uninstall();
@@ -1783,6 +1907,12 @@ int run()
         return fail("WM_NCDESTROY unhook inside the detour waited on its own call");
     if (!key_drained)
         return fail("uninstall() returned while a WndProc call was still in flight");
+    if (serviced_with_window == 0u)
+        return fail("no present was serviced before the output window went away");
+    if (window_gone.wndproc_hooked || window_gone.presents_serviced != 0u)
+        return fail("a hook without an output window still reported serviced presents");
+    if (gone_mode != vise::core::ExternalHudMode::external_active)
+        return fail("the watch kept the HUD on a hook whose output window was destroyed");
 
     if (overlay.installed() || overlay.stats().imgui_initialized || overlay.stats().wndproc_hooked)
         return fail("overlay did not fully tear down after uninstall()");

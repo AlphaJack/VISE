@@ -471,6 +471,41 @@ using CoreGetApiFn = int(VISE_CALL*)(void* out_api, uint32_t api_size);
     return fn;
 #endif
 }
+
+using CoreGetLanguageFn = int(VISE_CALL*)(char* out_code, uint32_t cap);
+
+[[nodiscard]] CoreGetLanguageFn resolve_core_get_language() noexcept
+{
+#ifdef _WIN32
+    HMODULE core = ::GetModuleHandleW(L"vise_core.dll");
+    if (!core)
+        return nullptr;
+    FARPROC proc = ::GetProcAddress(core, "vise_core_get_language_v1");
+    if (!proc)
+        return nullptr;
+    CoreGetLanguageFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(proc));
+    std::memcpy(&fn, &proc, sizeof(fn));
+    return fn;
+#else
+    void* sym = nullptr;
+#ifdef RTLD_DEFAULT
+    sym = ::dlsym(RTLD_DEFAULT, "vise_core_get_language_v1");
+#else
+    void* self = ::dlopen(nullptr, RTLD_LAZY);
+    if (self != nullptr) {
+        sym = ::dlsym(self, "vise_core_get_language_v1");
+        ::dlclose(self);
+    }
+#endif
+    if (!sym)
+        return nullptr;
+    CoreGetLanguageFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(sym));
+    std::memcpy(&fn, &sym, sizeof(fn));
+    return fn;
+#endif
+}
 // 0 is a text_set claim that has not been committed yet. Live scripts start at 1.
 std::atomic<std::uint64_t> g_next_text_owner_id{1u};
 
@@ -2778,6 +2813,7 @@ private:
     static int mm3_64(lua_State*);
     static int version(lua_State*);
     static int platform(lua_State*);
+    static int language(lua_State*);
     static int stats(lua_State*);
     static int perf_stats(lua_State*);
     static int perf_reset(lua_State*);
@@ -3771,7 +3807,7 @@ int Script::install_api(lua_State* vm)
     lua_pushnil(vm);
     lua_setglobal(vm, LUA_OSLIBNAME);
 
-    lua_createtable(vm, 0, 16);
+    lua_createtable(vm, 0, 17);
     lua_pushcfunction(vm, log, "vise.log");
     lua_setfield(vm, -2, "log");
     lua_pushcfunction(vm, register_tick, "vise.on_tick");
@@ -3792,6 +3828,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "version");
     lua_pushcfunction(vm, platform, "vise.platform");
     lua_setfield(vm, -2, "platform");
+    lua_pushcfunction(vm, language, "vise.language");
+    lua_setfield(vm, -2, "language");
     lua_pushcfunction(vm, stats, "vise.stats");
     lua_setfield(vm, -2, "stats");
 
@@ -4709,6 +4747,21 @@ int Script::platform(lua_State* vm)
 {
     constexpr std::string_view name = runtime_platform();
     lua_pushlstring(vm, name.data(), name.size());
+    return 1;
+}
+
+int Script::language(lua_State* vm)
+{
+    char buf[32]{};
+    if (const CoreGetLanguageFn fn = resolve_core_get_language(); fn != nullptr) {
+        const int n = fn(buf, static_cast<uint32_t>(sizeof(buf)));
+        if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+            buf[n] = '\0';
+            lua_pushlstring(vm, buf, static_cast<std::size_t>(n));
+            return 1;
+        }
+    }
+    lua_pushlstring(vm, "en", 2);
     return 1;
 }
 
@@ -10411,6 +10464,7 @@ struct Runtime {
     std::map<std::u8string, bool> oversized_reported;
     std::shared_ptr<DevBridgeState> dev_bridge = std::make_shared<DevBridgeState>();
     std::map<std::u8string, bool> package_oversized_reported;
+    std::string pending_package_skip_notice;
 };
 
 int Script::input_mods_key(lua_State* vm)
@@ -19289,6 +19343,21 @@ void VISE_CALL Runtime::tick(void* userdata, double dt) noexcept
         image_base = image.base_address;
     vise::luau::set_pad_game_image_base(image_base);
     vise::luau::poll_pad_backend();
+    if (!runtime->pending_package_skip_notice.empty()) {
+        std::string json = "{\"message\":\"";
+        for (const unsigned char c : runtime->pending_package_skip_notice) {
+            if (c == '\\' || c == '"') {
+                json.push_back('\\');
+                json.push_back(static_cast<char>(c));
+            } else if (c >= 0x20u) {
+                json.push_back(static_cast<char>(c));
+            }
+        }
+        json += "\"}";
+        runtime->pending_package_skip_notice.clear();
+        (void)runtime->host.emit_event("vise.luau.package_skipped", json,
+                                       VISE_EVENT_EMIT_DEFERRED | VISE_EVENT_EMIT_EXCLUDE_SELF);
+    }
     runtime->tick_locked(dt);
 }
 
@@ -19595,10 +19664,21 @@ static vise_status_t watch_scripts(vise_str_view_t directory, vise_str_view_t ro
         std::optional<vise::luau::PackageWatch> packages;
         std::set<std::u8string> shadowed_flat;
 
+        std::size_t skipped_packages = 0u;
+        std::string first_skip_line;
         if (packages_present) {
             Runtime* raw = runtime.get();
             packages.emplace(packages_dir, limits.max_source_bytes,
-                             [raw](std::string_view line) { raw->host.log(VISE_LOG_WARN, line); });
+                             [raw, &skipped_packages, &first_skip_line](std::string_view line) {
+                                 raw->host.log(VISE_LOG_WARN, line);
+                                 if (line.find(" skipped: ") != std::string_view::npos) {
+                                     ++skipped_packages;
+                                     if (first_skip_line.empty()) {
+                                         first_skip_line.assign(line.data(),
+                                                                std::min<std::size_t>(line.size(), 160u));
+                                     }
+                                 }
+                             });
             for (const auto& package : packages->packages()) {
                 const std::string flat = package.id + ".luau";
                 shadowed_flat.insert(flat_shadow_key(std::u8string_view(
@@ -19635,6 +19715,15 @@ static vise_status_t watch_scripts(vise_str_view_t directory, vise_str_view_t ro
         runtime->queued_storage.set_max_bytes(limits.max_storage_bytes);
         runtime->directory.emplace(std::move(directory_watch));
         runtime->packages = std::move(packages);
+        if (skipped_packages > 0u) {
+            if (skipped_packages == 1u) {
+                runtime->pending_package_skip_notice = first_skip_line + " (see vise.log)";
+            } else {
+                runtime->pending_package_skip_notice =
+                    "Skipped " + std::to_string(skipped_packages) +
+                    " Luau packages (see vise.log): " + first_skip_line;
+            }
+        }
         return VISE_OK;
     } catch (const std::bad_alloc&) {
         return VISE_ERR_OUT_OF_MEMORY;

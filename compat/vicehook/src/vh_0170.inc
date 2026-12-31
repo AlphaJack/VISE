@@ -163,6 +163,10 @@ int extended_feature(const char* name) noexcept
         !std::strcmp(name, "menuPageInfo") || !std::strcmp(name, "menuItemInfo") || !std::strcmp(name, "menuItemUse") ||
         !std::strcmp(name, "menuTakeOpen") || !std::strcmp(name, "patternFind")) return 1;
     struct NativeFeature { const char* name; uint64_t hash; };
+    if (!std::strcmp(name, "audioPlay") || !std::strcmp(name, "audioPlayAt") || !std::strcmp(name, "audioError") ||
+        !std::strcmp(name, "audioStop") || !std::strcmp(name, "audioVolume") || !std::strcmp(name, "audioState") ||
+        !std::strcmp(name, "audioPlaying") || !std::strcmp(name, "audioMove"))
+        return vise::compat::audio_ready() ? 1 : 0;
     static constexpr NativeFeature native_features[] = {
         {"giveItem", 0x5649534547495631ull}, {"hudObjective", 0x564953454F424A31ull},
         {"hudObjectiveClear", 0x564953454F424A30ull}, {"hudHint", 0x56495345484E5431ull},
@@ -175,9 +179,6 @@ int extended_feature(const char* name) noexcept
     if (!std::strcmp(name, "textLabelSet") || !std::strcmp(name, "textLabelClear") || !std::strcmp(name, "textLabelGet"))
         return !is_live_game_session() || nativeExists(vise::core::text_label_set_native_hash) ? 1 : 0;
     if (!std::strcmp(name, "gameImageSet") || !std::strcmp(name, "getGameImage") ||
-        !std::strcmp(name, "audioPlay") || !std::strcmp(name, "audioPlayAt") || !std::strcmp(name, "audioError") ||
-        !std::strcmp(name, "audioStop") || !std::strcmp(name, "audioVolume") || !std::strcmp(name, "audioState") ||
-        !std::strcmp(name, "audioPlaying") || !std::strcmp(name, "audioMove") ||
         !std::strcmp(name, "memRead") || !std::strcmp(name, "memWrite")) return 1;
     if (!std::strcmp(name, "mapMarkerColour"))
         return nativeExists(vise::natives::MAP::BLIP_ADD_MODIFIER) && nativeExists(vise::natives::MAP::BLIP_REMOVE_MODIFIER) ? 1 : 0;
@@ -231,10 +232,12 @@ VH_API BOOL textLabelSet(uint32_t label, const char* text)
     auto& state = extended_state();
     try {
         std::scoped_lock lock(state.mutex);
-        const auto found = state.labels.find(label);
         size_t active = 0;
-        for (const auto& pair : state.labels) if (!pair.second.clearing) ++active;
-        if ((found == state.labels.end() || found->second.clearing) && active >= 256u) return FALSE;
+        for (const auto& [id, row] : state.labels) {
+            if (id != label && !row.clearing && (row.owner == nullptr) == (owner == nullptr))
+                ++active;
+        }
+        if (active >= (owner ? 1024u : 128u)) return FALSE;
         state.labels[label] = {text, owner, true, false};
         return TRUE;
     } catch (...) { return FALSE; }

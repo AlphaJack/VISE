@@ -13,7 +13,8 @@ namespace vise::core {
 //     (a loaded ViceHook .asi such as Kerosene, or a HUD/UI callback registered
 //     during plugin init). Those draw through vise_core's DX12 overlay, so
 //     automatic keeps the shared hook and frame generation stays off. VISE
-//     Menu on its external D3D11 overlay does not set that flag. Set safe to
+//     Menu on its external D3D11 overlay does not set that flag. A menu forced
+//     in process with VISE_MENU_OVERLAY=dx12 does. Set safe to
 //     prefer frame generation over the in-process ViceHook overlay.
 //   safe: never patch those shared vtables, even when a ViceHook overlay
 //     plugin is loaded.

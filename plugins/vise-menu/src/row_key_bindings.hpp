@@ -513,11 +513,11 @@ struct RowKeyBindingSet {
 }
 
 // ---------------------------------------------------------------------------
-// Startup toggles: toggle rows the player pinned (F7, X / Square) to switch ON once
-// per game launch. Only the pin is stored, never a live on/off value.
+// Start states: what happens to a toggle row at every game start. Secondary (F7,
+// X / Square) cycles through them.
 // ---------------------------------------------------------------------------
 
-inline constexpr std::size_t kMaxStartupToggles = 64u;
+inline constexpr std::size_t kMaxStartupToggles = 128u;
 inline constexpr double kStartupToggleDelaySec = 5.0;  // let the player ped settle
 inline constexpr double kStartupToggleRetrySec = 1.0;
 inline constexpr double kStartupToggleGiveUpSec = 60.0; // extension rows may register late
@@ -525,19 +525,183 @@ inline constexpr double kStartupToggleGiveUpSec = 60.0; // extension rows may re
 // previous extension row has always run before the next one is queued.
 inline constexpr double kStartupToggleExtensionGapSec = 2.5;
 
+enum class StartState : std::uint8_t {
+    Leave, // Extension rows only: the script decides.
+    Off,
+    On,
+    Save,  // The way the player left it.
+};
+inline constexpr std::string_view kStartStateNames[] = {"LEAVE", "OFF", "ON", "SAVE"};
+
+[[nodiscard]] inline std::string_view start_state_name(StartState state) noexcept {
+    return kStartStateNames[static_cast<std::size_t>(state)];
+}
+
 struct StartupToggle {
     std::string row_id; // Stable untranslated id, e.g. "self/super_jump".
-    std::string label;  // English label when pinned.
+    std::string label;  // English label when set.
+    StartState state = StartState::On;
+    bool last = false;  // Save only: the last value seen.
+
+    // The value to set at start.
+    [[nodiscard]] bool wanted() const noexcept {
+        return state == StartState::On || (state == StartState::Save && last);
+    }
 };
+
+// Toggles that are SAVE until the player picks something else. Trainer stores their
+// values in the "tuning" preferences and restores them while it loads the settings.
+struct RememberedRow {
+    std::string_view row_id;
+    std::string_view label;
+};
+inline constexpr RememberedRow kRememberedRows[] = {
+    {"self/god_mode", "God Mode"},
+    {"self/infinite_health", "Infinite Health"},
+    {"self/bulletproof", "Bulletproof"},
+    {"self/fireproof", "Fireproof"},
+    {"self/explosionproof", "Explosionproof"},
+    {"self/meleeproof", "Meleeproof"},
+    {"self/no_critical_hits", "No Critical Hits"},
+    {"self/no_ragdoll", "No Ragdoll"},
+    {"self/super_jump", "Super Jump"},
+    {"self/infinite_stamina", "Infinite Stamina"},
+    {"self/sprint_indoors", "Sprint Indoors"},
+    {"self/no_restricted_areas", "No Restricted Areas"},
+    {"self/infinite_focus", "Infinite Focus"},
+    {"self/never_drown", "Never Drown"},
+    {"self/infinite_breath", "Infinite Breath"},
+    {"wanted/never_wanted", "Never Wanted"},
+    {"vehicle/vehicle_god_mode", "Vehicle God Mode"},
+    {"vehicle/seatbelt_no_fly_thru_windscreen", "Seatbelt (No Fly Thru Windscreen)"},
+    {"weapon/infinite_ammo", "Infinite Ammo"},
+};
+
+// Toggles that are already on in a fresh menu, so OFF has to be applied at start.
+inline constexpr std::string_view kOnAtStartRows[] = {
+    "camera/freeze_player_in_freecam",
+    "camera_freecam/freeze_player_in_freecam",
+    "obj_spawner/place_on_ground",
+    "obj_spawner/spawn_frozen",
+    "self_anim_custom/loop_animation",
+    "self_animations/loop_animation",
+    "self_animations/play_enter_transition",
+    "veh_live_presets/unlisted_standout_presets_only",
+    "veh_spawn_opts/auto_warp_into_spawned_vehicle",
+    "veh_spawn_opts/delete_previous_spawned_vehicle",
+    "veh_spawn_opts/unlock_clear_hotwire",
+    "weap_loadouts/clear_existing_slots_before_loadout",
+    "world_pop/random_boats",
+    "world_pop/random_cops",
+    "world_pop/random_trains",
+    "world_pop/spare_story_mission_entities",
+    "world_sandbox_blackhole/game_particle_fx_purple_light",
+    "world_sandbox_blackhole/swallow_non_mission_entities",
+    "world_sandbox_chaos/ignition_keep_player_fireproof",
+    "world_sandbox_chaos/shake_own_vehicle",
+    "world_sandbox_gravity/eject_safe_landing",
+    "world_sandbox_tornado/game_particle_fx_funnel",
+};
+
+[[nodiscard]] inline bool is_extension_row(std::string_view row_id) noexcept {
+    return row_id.starts_with("ext_") || row_id.starts_with("extensions/");
+}
+
+// Toggles that stand on several pages under the same name. All those rows are one toggle,
+// so they share the start state that is stored for the row listed here.
+inline constexpr std::string_view kSharedToggleRows[] = {
+    "bg_spawn_hub/show_unshipped_unavailable_models",
+    "camera/freeze_player_in_freecam",
+    "misc/hide_hud",
+    "self/animal_controls",
+    "self_animations/loop_animation",
+    "self_animations/upper_body_only",
+    "vehicle/tag_spawned_vehicles_on_minimap",
+    "wardrobe_cat_0/show_all_genders",
+    "world/blackout_disable_far_lights",
+    "world/reveal_full_map_hide_fog_of_war",
+    "world/show_bookmark_blips_on_minimap",
+    "world_pop/ghost_town_mode_0x_traffic_peds",
+    "world_sandbox/chain_explosions",
+    "world_sandbox/freeze_gun",
+    "world_sandbox/gravity_gun",
+    "world_sandbox/ignition_touch",
+};
+
+[[nodiscard]] inline std::string_view shared_start_row(std::string_view row_id) noexcept {
+    const std::size_t slash = row_id.find('/');
+    if (slash == std::string_view::npos || is_extension_row(row_id)) {
+        return row_id;
+    }
+    // The same toggle under another name.
+    static constexpr std::pair<std::string_view, std::string_view> kOtherNames[] = {
+        {"camera_freecam/free_cam_photo_mode", "camera/freecam"},
+        {"camera/hide_game_hud", "misc/hide_hud"},
+        {"world/hide_radar_minimap", "misc/hide_minimap"},
+        {"camera/freeze_world_time", "world_time/freeze_time"},
+        {"camera_freecam/freeze_world_pause_clock", "world_time/freeze_time"},
+    };
+    for (const auto& [other, shared] : kOtherNames) {
+        if (row_id == other) {
+            return shared;
+        }
+    }
+    for (const std::string_view shared : kSharedToggleRows) {
+        if (shared.substr(shared.find('/')) == row_id.substr(slash)) {
+            return shared;
+        }
+    }
+    return row_id;
+}
+
+[[nodiscard]] inline bool is_remembered_row(std::string_view row_id) noexcept {
+    return std::any_of(std::begin(kRememberedRows), std::end(kRememberedRows),
+                       [&](const RememberedRow& r) { return r.row_id == row_id; });
+}
+
+// The state of a row the player never changed.
+[[nodiscard]] inline StartState default_start_state(std::string_view row_id) noexcept {
+    if (is_extension_row(row_id)) {
+        return StartState::Leave;
+    }
+    if (is_remembered_row(row_id)) {
+        return StartState::Save;
+    }
+    return std::find(std::begin(kOnAtStartRows), std::end(kOnAtStartRows), row_id) != std::end(kOnAtStartRows)
+        ? StartState::On : StartState::Off;
+}
+
+[[nodiscard]] inline StartState next_start_state(std::string_view row_id, StartState state) noexcept {
+    switch (state) {
+        case StartState::Leave: return StartState::Off;
+        case StartState::Off:   return StartState::On;
+        case StartState::On:    return StartState::Save;
+        case StartState::Save:
+        default:                return is_extension_row(row_id) ? StartState::Leave : StartState::Off;
+    }
+}
 
 inline constexpr std::string_view kStartupBlockedRows[] = {
     // Sent once to the vehicle of that moment.
     "vehicle/engine_on_off", "vehicle/lock_doors", "vehicle/hazard_lights",
     "vehicle/interior_light", "vehicle/handbrake",
-    // Grab a nearby entity or take over the controls.
-    "world_carry/carry_gravity_hold", "self/noclip", "camera/freecam",
-    "camera_freecam/free_cam_photo_mode", "misc/pause_game",
+    // Grabs an entity of that moment.
+    "world_carry/carry_gravity_hold",
+    // Stops the script thread, which applies and reads the start states.
+    "misc/pause_game",
+    // The menu already saves this setting itself.
+    "model_changer/save_protection", "model_quick_picks/save_protection",
+    "wardrobe_models/save_protection",
 };
+
+// Noclip and Freecam take over the controls or the camera, so ON and SAVE ask for
+// confirmation. The menu cannot know what a toggle of a mod does: only LEAVE does not ask.
+[[nodiscard]] inline bool needs_start_confirmation(std::string_view row_id, StartState state) noexcept {
+    if (is_extension_row(row_id)) {
+        return state != StartState::Leave;
+    }
+    return (row_id == "self/noclip" || row_id == "camera/freecam") && state != StartState::Off;
+}
 
 // False for toggles that must not be replayed at launch: the rows above, settings the
 // menu already saves itself, and pages for the current vehicle, the story or script files.
@@ -545,6 +709,7 @@ inline constexpr std::string_view kStartupBlockedRows[] = {
     static constexpr std::string_view kPagePrefixes[] = {
         "settings", "luau_", "self_criminal_profile", "self_training",
         "world_missions", "veh_mods", "veh_extras",
+        "npc_spawned_anim_", "self_anim_zcd_",
     };
     if (!is_valid_row_id(row_id)) {
         return false;
@@ -556,7 +721,8 @@ inline constexpr std::string_view kStartupBlockedRows[] = {
                std::end(kStartupBlockedRows);
 }
 
-// Drops bad ids, blocked rows and duplicates, and caps the list. Never fails.
+// Drops bad ids, blocked rows, duplicates and rows in their default state, and caps the
+// list. A SAVE row that is not remembered by default is kept with its value. Never fails.
 [[nodiscard]] inline std::vector<StartupToggle> sanitize_startup_toggles(std::vector<StartupToggle> items) {
     std::vector<StartupToggle> out;
     std::unordered_set<std::string> rows;
@@ -564,7 +730,12 @@ inline constexpr std::string_view kStartupBlockedRows[] = {
         if (out.size() >= kMaxStartupToggles) {
             break;
         }
+        t.row_id = std::string(shared_start_row(t.row_id));
         if (!is_startup_row_allowed(t.row_id) || !rows.insert(t.row_id).second) {
+            continue;
+        }
+        if (t.state == default_start_state(t.row_id) ||
+            (t.state == StartState::Leave && !is_extension_row(t.row_id))) {
             continue;
         }
         t.label = sanitize_row_binding_label(t.label);
@@ -573,17 +744,42 @@ inline constexpr std::string_view kStartupBlockedRows[] = {
     return out;
 }
 
-// Applies the pinned rows once. `apply(row_id)` returns false while the row
-// does not exist (yet); such rows are retried until kStartupToggleGiveUpSec.
-// Luau rows share custom_menu_cmd.json, which holds one command, so extension rows are
-// applied kStartupToggleExtensionGapSec apart. A row waiting for its turn is never given up on.
+// The outcome of applying one row.
+enum class StartupApply : std::uint8_t {
+    Missing, // Its row does not exist (yet).
+    Sent,    // Handed to its script; the next try checks that it arrived.
+    Done,
+};
+
+// Applies the given rows once. Missing rows are retried until kStartupToggleGiveUpSec and
+// then reported. Extension rows stay after that: their script may still load, and until it
+// does nothing else may store a value for them.
+// Luau rows share custom_menu_cmd.json, which holds one command, so at most one row is sent
+// per kStartupToggleExtensionGapSec. A row waiting for its turn is never given up on.
 class StartupToggleRunner {
 public:
-    explicit StartupToggleRunner(std::vector<StartupToggle> items = {}) : pending_(std::move(items)) {}
+    explicit StartupToggleRunner(const std::vector<StartupToggle>& items = {}) {
+        for (const auto& t : items) {
+            pending_.push_back({t});
+        }
+    }
 
     [[nodiscard]] bool done() const noexcept { return pending_.empty(); }
+    [[nodiscard]] bool is_pending(std::string_view row_id) const noexcept {
+        return std::any_of(pending_.begin(), pending_.end(),
+                           [&](const Pending& p) { return p.row.row_id == row_id; });
+    }
+
+    // Applies an extension row again once its script is back.
+    void wait_for(StartupToggle row) {
+        if (!is_pending(row.row_id)) {
+            pending_.push_back({std::move(row), 0, true});
+        }
+    }
 
     // Returns the rows given up on this call. `now_sec` is a monotonic clock.
+    // `apply(row, may_send)` only looks whether the row has its value when it may not send.
+    // A row whose commands all got lost stays pending, so its stored value is not replaced.
     template <class ApplyFn>
     std::vector<StartupToggle> poll(bool ready, double now_sec, ApplyFn apply) {
         if (done()) {
@@ -602,18 +798,35 @@ public:
         }
         next_try_ = now_sec + kStartupToggleRetrySec;
         const bool give_up = now_sec - *ready_since_ >= kStartupToggleGiveUpSec;
-        std::vector<StartupToggle> left;
+        std::vector<Pending> left;
         std::vector<StartupToggle> missing;
-        for (auto& t : pending_) {
-            const bool extension = t.row_id.starts_with("ext_") || t.row_id.starts_with("extensions/");
+        for (auto& p : pending_) {
+            const bool extension = is_extension_row(p.row.row_id);
             if (extension && now_sec < next_extension_) {
-                left.push_back(std::move(t)); // a later poll
-            } else if (apply(t.row_id)) {
-                if (extension) {
-                    next_extension_ = now_sec + kStartupToggleExtensionGapSec;
-                }
-            } else {
-                (give_up ? missing : left).push_back(std::move(t));
+                left.push_back(std::move(p)); // a later poll
+                continue;
+            }
+            const bool may_send = p.sent < kMaxSends;
+            switch (apply(p.row, may_send)) {
+                case StartupApply::Done:
+                    break;
+                case StartupApply::Sent:
+                    if (may_send) {
+                        next_extension_ = now_sec + kStartupToggleExtensionGapSec;
+                        ++p.sent;
+                    }
+                    left.push_back(std::move(p));
+                    break;
+                case StartupApply::Missing:
+                default:
+                    if (give_up && !p.reported) {
+                        p.reported = true;
+                        missing.push_back(p.row);
+                    }
+                    if (extension || !give_up) {
+                        left.push_back(std::move(p));
+                    }
+                    break;
             }
         }
         pending_ = std::move(left);
@@ -621,10 +834,56 @@ public:
     }
 
 private:
-    std::vector<StartupToggle> pending_;
+    static constexpr int kMaxSends = 3;
+    struct Pending {
+        StartupToggle row;
+        int sent = 0;
+        bool reported = false;
+    };
+    std::vector<Pending> pending_;
     std::optional<double> ready_since_;
     double next_try_ = 0.0;
     double next_extension_ = 0.0;
+};
+
+// Decides when to read the live value of the SAVE rows. Reading the row, not the key
+// press, also catches a change made on another page, by a hotkey or by a script. Reading
+// builds the row's page, so it is one row per second, or all of them shortly after an action.
+class SavedToggleReader {
+public:
+    void action_ran() noexcept { action_ran_ = true; }
+
+    // `rows()` returns the SAVE row ids; `read(row_id)` reads and stores one of them.
+    template <class RowsFn, class ReadFn>
+    void poll(bool ready, double now_sec, RowsFn rows, ReadFn read) {
+        if (!ready) {
+            return;
+        }
+        if (action_ran_) {
+            action_ran_ = false;
+            read_all_at_ = now_sec + 0.25; // after the last of a series
+        }
+        const bool all = read_all_at_ && now_sec >= *read_all_at_;
+        if (!all && now_sec < next_read_) {
+            return;
+        }
+        next_read_ = now_sec + 1.0;
+        const std::vector<std::string> ids = rows();
+        if (all) {
+            read_all_at_.reset();
+            for (const auto& id : ids) {
+                read(id);
+            }
+        } else if (!ids.empty()) {
+            read(ids[next_row_++ % ids.size()]);
+        }
+    }
+
+private:
+    bool action_ran_ = false;
+    std::optional<double> read_all_at_;
+    double next_read_ = 0.0;
+    std::size_t next_row_ = 0u;
 };
 
 // One line for all rows given up on: the first name and how many more, as a toast
