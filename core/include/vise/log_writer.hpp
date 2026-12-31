@@ -11,6 +11,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <atomic>
 
 namespace vise::core {
 
@@ -50,6 +51,24 @@ public:
     // Waits (up to max_wait) until every line queued so far is on the file.
     bool flush() noexcept;
 
+    // A crash kills the process before the writer thread drains its queue, so
+    // vise.log would end at the last flushed batch and hide where the game
+    // died. Installs (once per process) a first-chance handler that writes the
+    // queued lines plus one crash line to the file before the exception goes
+    // on to the game's own handler.
+    static void install_crash_flush() noexcept;
+
+    // The core worker step in progress. The crash line names it, so a crash
+    // before the step logged anything still says where the core was.
+    static void set_crash_stage(const char* stage) noexcept;
+    static const char* crash_stage() noexcept;
+
+    // Writes every queued line to the file from the calling thread, followed by
+    // `crash_line` (without its "[ERROR] " prefix) when it is not empty. Does
+    // nothing while another thread holds the queue or no file is open. The
+    // crash handler calls it; tests call it directly.
+    void flush_queued_now(std::string_view crash_line = {}) noexcept;
+
     uint64_t lines_queued() const noexcept;
     uint64_t lines_written() const noexcept;
 
@@ -69,6 +88,10 @@ private:
     bool running_ = false; // writer thread alive
     std::ofstream stream_; // only the writer thread touches it while running_
     std::thread thread_;
+    std::atomic<bool> writing_{false}; // the writer thread is in the file
+    // Second handle on the same file (append only), for the crash handler,
+    // which cannot use the writer thread's stream.
+    void* crash_handle_ = nullptr;
 };
 
 } // namespace vise::core

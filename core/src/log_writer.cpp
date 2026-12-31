@@ -2,7 +2,25 @@
 
 #include <utility>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <cstdio>
+#endif
+
 namespace vise::core {
+
+namespace {
+// The open writer, for the first-chance crash handler.
+std::atomic<LogWriter*> g_crash_writer{nullptr};
+// The core worker step in progress (a static string, set by worker_main).
+std::atomic<const char*> g_crash_stage{nullptr};
+} // namespace
 
 LogWriter::~LogWriter()
 {
@@ -24,6 +42,16 @@ bool LogWriter::open(const std::filesystem::path& path)
             open_ = true;
             running_ = true;
         }
+#if defined(_WIN32)
+        // A second, append-only handle for the crash handler: it cannot use the
+        // writer thread's stream while a crash is in flight.
+        crash_handle_ = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (crash_handle_ == INVALID_HANDLE_VALUE)
+            crash_handle_ = nullptr;
+#endif
+        g_crash_writer.store(this, std::memory_order_release);
         thread_ = std::thread(&LogWriter::run, this);
         return true;
     } catch (...) {
@@ -87,6 +115,14 @@ void LogWriter::close() noexcept
         pending_.clear();
     }
     landed_.notify_all();
+    LogWriter* expected = this;
+    g_crash_writer.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+#if defined(_WIN32)
+    if (crash_handle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(crash_handle_));
+        crash_handle_ = nullptr;
+    }
+#endif
     try {
         if (stream_.is_open()) {
             stream_.flush();
@@ -178,11 +214,13 @@ void LogWriter::run() noexcept
         batch.swap(pending_);
         const uint64_t upto = queued_;
         lock.unlock();
+        writing_.store(true, std::memory_order_release);
         try {
             stream_.write(batch.data(), static_cast<std::streamsize>(batch.size()));
             stream_.flush();
         } catch (...) {
         }
+        writing_.store(false, std::memory_order_release);
         batch.clear();
         lock.lock();
         written_ = upto;
@@ -191,6 +229,180 @@ void LogWriter::run() noexcept
     running_ = false;
     lock.unlock();
     landed_.notify_all();
+}
+
+void LogWriter::flush_queued_now(std::string_view crash_line) noexcept
+{
+#if defined(_WIN32)
+    HANDLE handle = static_cast<HANDLE>(crash_handle_);
+    if (handle == nullptr)
+        return;
+    try {
+        // The writer thread may be in the middle of its own write; give it a
+        // moment so the crash lines keep their order behind the earlier batch.
+        for (int spin = 0; spin < 200 && writing_.load(std::memory_order_acquire); ++spin)
+            Sleep(1);
+        // try_lock: a crash inside write_line itself would otherwise deadlock
+        // on the queue's own lock.
+        if (!mutex_.try_lock())
+            return;
+        std::string out;
+        const uint64_t upto = queued_;
+        out.swap(pending_);
+        mutex_.unlock();
+        if (!crash_line.empty()) {
+            out += "[ERROR] ";
+            out.append(crash_line.data(), crash_line.size());
+            out.push_back('\n');
+        }
+        if (out.empty())
+            return;
+        DWORD written = 0;
+        (void)WriteFile(handle, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (written_ < upto)
+                written_ = upto;
+        }
+        landed_.notify_all();
+    } catch (...) {
+    }
+#else
+    (void)crash_line;
+#endif
+}
+
+#if defined(_WIN32)
+namespace {
+
+bool crash_code_wants_flush(DWORD code) noexcept
+{
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION:
+    case EXCEPTION_IN_PAGE_ERROR:
+    case EXCEPTION_ILLEGAL_INSTRUCTION:
+    case EXCEPTION_PRIV_INSTRUCTION:
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_INT_OVERFLOW:
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+    case EXCEPTION_DATATYPE_MISALIGNMENT:
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO:
+    case EXCEPTION_FLT_OVERFLOW:
+    case EXCEPTION_FLT_UNDERFLOW:
+    case EXCEPTION_FLT_INVALID_OPERATION:
+    case EXCEPTION_STACK_OVERFLOW:
+    case EXCEPTION_NONCONTINUABLE_EXCEPTION:
+    case 0xC0000374u: // STATUS_HEAP_CORRUPTION
+    case 0xC0000409u: // STATUS_STACK_BUFFER_OVERRUN
+        return true;
+    default:
+        return false;
+    }
+}
+
+// One line, in a stack buffer: the crash handler must not depend on the heap.
+std::size_t describe_crash(EXCEPTION_POINTERS* info, char* out, std::size_t size) noexcept
+{
+    if (info == nullptr || info->ExceptionRecord == nullptr || size == 0u)
+        return 0u;
+    const EXCEPTION_RECORD* record = info->ExceptionRecord;
+    const auto ip = reinterpret_cast<uintptr_t>(record->ExceptionAddress);
+    int n = std::snprintf(out, size, "vise_core: unhandled exception 0x%08lX at 0x%llX",
+                          static_cast<unsigned long>(record->ExceptionCode),
+                          static_cast<unsigned long long>(ip));
+    if (n <= 0)
+        return 0u;
+    std::size_t used = static_cast<std::size_t>(n) < size ? static_cast<std::size_t>(n) : size - 1u;
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(ip), &module) != 0 &&
+        module != nullptr) {
+        wchar_t path[MAX_PATH]{};
+        const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+        if (length > 0u) {
+            const wchar_t* name = path;
+            for (DWORD i = 0; i < length; ++i) {
+                if (path[i] == L'\\')
+                    name = path + i + 1;
+            }
+            char utf8[MAX_PATH * 3]{};
+            const int converted = WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8,
+                                                      static_cast<int>(sizeof utf8), nullptr, nullptr);
+            if (converted > 1) {
+                const int added = std::snprintf(
+                    out + used, size - used, " (%s+0x%llX)", utf8,
+                    static_cast<unsigned long long>(ip - reinterpret_cast<uintptr_t>(module)));
+                if (added > 0)
+                    used = used + static_cast<std::size_t>(added) < size
+                               ? used + static_cast<std::size_t>(added)
+                               : size - 1u;
+            }
+        }
+    }
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2u) {
+        const int added = std::snprintf(
+            out + used, size - used, " %s 0x%llX",
+            record->ExceptionInformation[0] != 0 ? "writing" : "reading",
+            static_cast<unsigned long long>(record->ExceptionInformation[1]));
+        if (added > 0)
+            used = used + static_cast<std::size_t>(added) < size
+                       ? used + static_cast<std::size_t>(added)
+                       : size - 1u;
+    }
+    if (const char* stage = g_crash_stage.load(std::memory_order_acquire); stage != nullptr) {
+        const int added = std::snprintf(out + used, size - used, " [stage: %s]", stage);
+        if (added > 0)
+            used = used + static_cast<std::size_t>(added) < size
+                       ? used + static_cast<std::size_t>(added)
+                       : size - 1u;
+    }
+    return used;
+}
+
+LONG CALLBACK crash_vectored_handler(EXCEPTION_POINTERS* info) noexcept
+{
+    try {
+        if (info != nullptr && info->ExceptionRecord != nullptr &&
+            crash_code_wants_flush(info->ExceptionRecord->ExceptionCode)) {
+            char line[512]{};
+            const std::size_t length = describe_crash(info, line, sizeof line);
+            if (LogWriter* writer = g_crash_writer.load(std::memory_order_acquire))
+                writer->flush_queued_now(std::string_view(line, length));
+        }
+    } catch (...) {
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+} // namespace
+#endif
+
+void LogWriter::install_crash_flush() noexcept
+{
+#if defined(_WIN32)
+    static std::atomic<bool> installed{false};
+    bool expected = false;
+    if (installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        (void)AddVectoredExceptionHandler(1, &crash_vectored_handler);
+#endif
+}
+
+void LogWriter::set_crash_stage(const char* stage) noexcept
+{
+    const char* previous = g_crash_stage.exchange(stage, std::memory_order_acq_rel);
+    if (previous == stage)
+        return;
+    // The stage is written to the log as well: a startup that never crashes
+    // still shows how far the worker got, and a crash line names the step
+    // that never logged anything (see describe_crash).
+    if (LogWriter* writer = g_crash_writer.load(std::memory_order_acquire); writer != nullptr)
+        writer->write_line("STAGE", stage != nullptr ? stage : "-", false);
+}
+
+const char* LogWriter::crash_stage() noexcept
+{
+    return g_crash_stage.load(std::memory_order_acquire);
 }
 
 } // namespace vise::core

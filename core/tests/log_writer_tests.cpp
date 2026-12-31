@@ -9,6 +9,16 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 namespace {
 
 using vise::core::LogWriter;
@@ -202,6 +212,69 @@ int fallback_fails_cleanly_when_all_unopenable()
     return 0;
 }
 
+int crash_flush_writes_queued_lines_and_the_crash_line()
+{
+    const auto path = temp_log("crash_flush.log");
+    LogWriter w;
+    CHECK(w.open(path));
+    const std::string big(2048, 'q');
+    for (int i = 0; i < 300; ++i)
+        w.write_line("INFO", big, false);
+    // No flush() and no waiting on the writer thread: this is the crash path.
+    w.flush_queued_now("vise_core: unhandled exception 0xC0000005 at 0x1");
+    const std::string text = read_all(path);
+    CHECK(count_lines(text) == 301u);
+    CHECK(text.find("[ERROR] vise_core: unhandled exception 0xC0000005 at 0x1\n") != std::string::npos);
+    CHECK(text.find("[ERROR] vise_core: unhandled exception 0xC0000005 at 0x1\n") ==
+          text.rfind("[ERROR] vise_core: unhandled exception 0xC0000005 at 0x1\n"));
+    // A second crash flush has nothing queued left and adds no crash line.
+    w.flush_queued_now();
+    CHECK(count_lines(read_all(path)) == 301u);
+    w.close();
+    return 0;
+}
+
+int crash_flush_without_open_file_is_harmless()
+{
+    LogWriter w;
+    w.flush_queued_now("vise_core: unhandled exception 0xC0000005 at 0x1");
+    CHECK(!w.is_open());
+    return 0;
+}
+
+#if defined(_WIN32)
+bool raise_fatal_exception_and_catch() noexcept
+{
+    __try {
+        RaiseException(0xC0000005u, 0, 0, nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+    return false;
+}
+
+int crash_handler_flushes_before_the_exception_continues()
+{
+    const auto path = temp_log("crash_handler.log");
+    LogWriter w;
+    CHECK(w.open(path));
+    LogWriter::install_crash_flush();
+    LogWriter::set_crash_stage("plugin-load");
+    CHECK(std::string(LogWriter::crash_stage()) == "plugin-load");
+    for (int i = 0; i < 200; ++i)
+        w.write_line("INFO", "queued line", false);
+    CHECK(raise_fatal_exception_and_catch());
+    const std::string text = read_all(path);
+    CHECK(count_lines(text) == 202u);
+    CHECK(text.find("[STAGE] plugin-load\n") != std::string::npos);
+    CHECK(text.find("[ERROR] vise_core: unhandled exception 0xC0000005 at ") != std::string::npos);
+    CHECK(text.find("[stage: plugin-load]") != std::string::npos);
+    LogWriter::set_crash_stage(nullptr);
+    w.close();
+    return 0;
+}
+#endif
+
 } // namespace
 
 int main()
@@ -216,6 +289,11 @@ int main()
     failures += refuses_an_unopenable_path();
     failures += fallback_opens_first_writable_candidate();
     failures += fallback_fails_cleanly_when_all_unopenable();
+    failures += crash_flush_writes_queued_lines_and_the_crash_line();
+    failures += crash_flush_without_open_file_is_harmless();
+#if defined(_WIN32)
+    failures += crash_handler_flushes_before_the_exception_continues();
+#endif
     if (failures != 0) {
         std::fprintf(stderr, "log_writer_tests: %d failure(s)\n", failures);
         return 1;
