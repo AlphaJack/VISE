@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -14564,7 +14565,6 @@ bool test_settings_page_closed()
     game_ui_settings_fill_tabs(screen.data()); // stock Settings takes over
     game_ui_settings_fill_tabs(screen.data());
     CHECK(unrelated.calls == 3 && !runtime.settings_page_active_id);
-    fill.store(saved_fill);
     CHECK(api->on_settings_page_closed(api->ctx, other, nullptr, nullptr) == VISE_OK);
     g_ps.pause_visible = true;
     runtime.pause_rows[0].widget = widget.data();
@@ -14579,6 +14579,60 @@ bool test_settings_page_closed()
     CHECK(toggle.value && toggle.value != &runtime.settings_page_int_values[0]);
     CHECK(unrelated.calls == 3 && runtime.settings_page_cb_in_flight.load() == 0u);
     CHECK(api->settings_page_create(api->ctx, "C", &page) == VISE_OK);
+    // Explicit destruction bypasses the normal close path. The next page
+    // still gets the full opening interval before its first update.
+    CHECK(api->settings_page_tab_add(api->ctx, page, "Next", &tab) == VISE_OK);
+    runtime.settings_page_pending_id = page;
+    runtime.settings_page_pending_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    game_ui_settings_fill_tabs(screen.data());
+    fill.store(saved_fill);
+    CHECK(runtime.settings_page_active_id == page);
+    CHECK(!game_ui_any_settings_page_active(runtime));
+    runtime.settings_page_active_last_ms -= 400u;
+    g_ps.pause_visible = false;
+    game_ui_game_thread_tick(runtime);
+    CHECK(game_ui_any_settings_page_pending_or_active(runtime));
+
+    // A close handler can destroy its page and still be returning while
+    // shutdown unregisters the last watched ID from a different thread.
+    struct Closing {
+        const vise_gameui_api_v1* api = nullptr;
+        std::promise<vise_status_t> destroyed;
+        std::promise<void> resume;
+    } closing;
+    closing.api = api;
+    const auto destroy_and_wait = +[](void* user, uint32_t id) {
+        auto& state = *static_cast<Closing*>(user);
+        state.destroyed.set_value(state.api->settings_page_destroy(state.api->ctx, id));
+        state.resume.get_future().wait();
+    };
+    CHECK(api->on_settings_page_closed(api->ctx, page, destroy_and_wait, &closing) == VISE_OK);
+    g_ps.pause_visible = true;
+    runtime.pause_rows[0].widget = widget.data();
+    std::thread ui_thread([&] { game_ui_pause_send(widget.data(), &focus); });
+    auto destroyed = closing.destroyed.get_future();
+    if (destroyed.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        closing.resume.set_value();
+        ui_thread.join();
+        CHECK(false);
+    }
+    std::promise<void> started;
+    auto drain = std::async(std::launch::async, [&] {
+        started.set_value();
+        return api->on_settings_page_closed(api->ctx, page, nullptr, nullptr);
+    });
+    started.get_future().wait();
+    const auto waiting = drain.wait_for(std::chrono::milliseconds(25));
+    closing.resume.set_value();
+    ui_thread.join();
+    CHECK(destroyed.get() == VISE_OK);
+    CHECK(waiting == std::future_status::timeout);
+    CHECK(drain.get() == VISE_ERR_NOT_FOUND);
+    CHECK(runtime.settings_page_cb_in_flight.load() == 0u);
+
+    CHECK(api->settings_page_create(api->ctx, "D", &page) == VISE_OK);
     CHECK(api->on_settings_page_closed(api->ctx, page, callback, &unrelated) == VISE_OK);
     activate(page);
     game_ui_shutdown(runtime);

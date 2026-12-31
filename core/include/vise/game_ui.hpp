@@ -1131,7 +1131,9 @@ typedef struct vise_gameui_api_v1 {
      * unregisters it. Called synchronously on the UI path once per exit, even
      * while paused. settings_page_is_open reports false. settings_page_row_poll
      * and settings_page_destroy are safe here. Destruction silently unregisters.
-     * Unregister or destroy before unloading the plugin or freeing user. */
+     * Before unloading or freeing user, unregister outside the callback with
+     * the last registered ID. This waits for in-flight calls even if the
+     * callback destroyed the page and the result is VISE_ERR_NOT_FOUND. */
     vise_status_t (VISE_CALL* on_settings_page_closed)(
         void* ctx, uint32_t page_id, vise_gameui_settings_page_closed_fn callback, void* user);
 } vise_gameui_api_v1;

@@ -452,6 +452,7 @@ namespace {
 vise_gameui_api_v1 ui{};
 vise_handle_t entry{};
 uint32_t page = 0, row = 0;
+uint32_t last_watched = 0;
 std::atomic<bool> enabled{true};
 
 void release_page()
@@ -482,10 +483,13 @@ bool build_page()
     toggle.label = "Enabled";
     toggle.int_value = enabled.load();
     toggle.int_default = 1;
-    return ui.settings_page_tab_add(ui.ctx, page, "General", &tab) == VISE_OK &&
-           ui.settings_page_section_add(ui.ctx, tab, "Features", &section) == VISE_OK &&
-           ui.settings_page_row_add(ui.ctx, section, &toggle, &row) == VISE_OK &&
-           ui.on_settings_page_closed(ui.ctx, page, closed, nullptr) == VISE_OK;
+    if (ui.settings_page_tab_add(ui.ctx, page, "General", &tab) != VISE_OK ||
+        ui.settings_page_section_add(ui.ctx, tab, "Features", &section) != VISE_OK ||
+        ui.settings_page_row_add(ui.ctx, section, &toggle, &row) != VISE_OK ||
+        ui.on_settings_page_closed(ui.ctx, page, closed, nullptr) != VISE_OK)
+        return false;
+    last_watched = page;
+    return true;
 }
 
 int32_t VISE_CALL selected(void*, vise_handle_t)
@@ -522,6 +526,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 {
     vise::Host(host).unregister_pause_entry(entry);
+    // The callback may still be returning after clearing page.
+    if (last_watched)
+        ui.on_settings_page_closed(ui.ctx, last_watched, nullptr, nullptr);
     release_page();
 }
 ```

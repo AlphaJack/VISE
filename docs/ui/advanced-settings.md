@@ -113,6 +113,7 @@ struct Menu {
     Edits pending{};
     Values initial{};
     uint32_t page = 0;
+    uint32_t last_watched = 0; // Survives release() until shutdown drains callbacks.
     std::array<uint32_t, count> rows{};
     bool opening = false, watching = false, collecting = false, cleanup = false;
     double retry = 0;
@@ -195,6 +196,7 @@ struct Menu {
             auto rc = m.ui.on_settings_page_closed(m.ui.ctx, id, closed, &m);
             lock.lock();
             m.watching = rc == VISE_OK;
+            if (m.watching) m.last_watched = id;
         }
         m.clock_sample.reset();
         m.missing_clock = 0;
@@ -420,11 +422,19 @@ must survive script reloads, retain the batch until a matching acknowledgement a
 Use a sequence number and deduplicate retries at the receiver. Make save retries the
 responsibility of the component that owns storage.
 
-### Luau receiver and save retry
+### Luau receiver and storage submission
 
 This example uses [`vise.storage`](../luau-cookbook.md) for a new mod. If your mod
 already persists settings, use its loader and save routine instead. Read the resulting
 `live` table from gameplay code. Apply native side effects only inside `vise.on_tick`.
+
+**A successful `vise.storage.set` updates the in-memory store.** For disk-backed
+storage, a [background writer](../../plugins/luau/src/storage.cpp) saves the data
+later. The example retries only when `set` returns false. If a later disk write
+fails, the writer waits for another change or a host flush before retrying.
+Luau receives no completion result, and reading the key back only checks memory.
+If you need to confirm a save before acknowledging it, use a persistence API that
+reports write completion and retain the edits until it succeeds.
 
 ```luau
 local live = { enabled = 1, mode = 0, strength = 0.5, delay = 100 }
@@ -442,7 +452,7 @@ if type(saved) == "table" then
     end
 end
 
-local dirty, retry = false, 0
+local needsSubmission, retry = false, 0
 local function publish()
     vise.events.emit("my_mod:state", live)
 end
@@ -452,7 +462,7 @@ vise.events.on("my_mod:edit", function(edits)
     for k, v in pairs(edits) do
         if valid(k, v) and live[k] ~= v then
             live[k] = v
-            dirty = true
+            needsSubmission = true
         end
     end
     publish() -- Also answers an empty snapshot request.
@@ -460,11 +470,11 @@ end)
 
 vise.on_tick(function(dt)
     -- Gameplay can read live.enabled == 1, live.mode, live.strength and live.delay here.
-    if not dirty then return end
+    if not needsSubmission then return end
     retry = retry - dt
     if retry > 0 then return end
-    dirty = not vise.storage.set("settings", live)
-    retry = dirty and 1 or 0
+    needsSubmission = not vise.storage.set("settings", live)
+    retry = needsSubmission and 1 or 0
 end)
 publish()
 ```
@@ -477,10 +487,11 @@ and save path. A stale snapshot must never overwrite edits still waiting to be s
 
 1. Stop accepting selections and stop the tick that delivers edits. Unregister the
    pause entry and event subscription if still registered. Keep the menu object alive.
-2. Under the menu mutex, copy the ID of any watched page. Release the mutex before
-   calling `ui.on_settings_page_closed(ui.ctx, id, nullptr, nullptr)`. Unregistering
-   can wait for an in-flight close callback that needs the same mutex. Never wait for
-   that callback while holding its lock.
+2. Keep the last successfully registered ID even after `release()` clears `page`
+   and `watching`. A callback may have destroyed its page and unlocked the mutex
+   while still returning through plugin code. Copy `last_watched` under the mutex,
+   then unregister outside the mutex and outside the callback. ViSE waits for
+   in-flight callbacks even when the page is already gone (`VISE_ERR_NOT_FOUND`).
 3. After the callback drains, recheck the page under the mutex. It may already have
    been destroyed. Release any remaining page and check the result. Keep the context
    alive until callbacks have finished. Explicit destruction and shutdown do not
@@ -496,13 +507,14 @@ bool stop_menu(Menu& menu)
     uint32_t watched = 0;
     {
         std::lock_guard lock(menu.mutex);
-        if (menu.watching) watched = menu.page;
+        watched = menu.last_watched;
     }
     if (watched) {
         const auto rc = menu.ui.on_settings_page_closed(menu.ui.ctx, watched, nullptr, nullptr);
         if (rc != VISE_OK && rc != VISE_ERR_NOT_FOUND) return false;
     }
     std::lock_guard lock(menu.mutex);
+    menu.last_watched = 0;
     menu.watching = false;
     menu.release();
     return menu.page == 0;
@@ -529,5 +541,7 @@ of that page. It does not measure free slots across all plugins.
 | Simulate a missing close slot or registration error | Reuse the page while paused. Collect once after resume |
 | Accept an open request but skip activation, then select again | Two open attempts, one allocation and one registration. Closing the successful visit releases the page once |
 | Fail a row read, then fail destruction | Completed reads stay cached. Cleanup retries without replaying edits |
-| Fail an event or save, then change the same setting | The newer value survives the retry |
+| Reject an event or storage submission, then change the same setting | The retry submits the newer value |
+| Fail a background write after Luau accepts an update | The session retains the new value. Disk persistence is unconfirmed |
+| Stop the plugin after a callback destroys its page but before it returns | Shutdown waits for the callback, then accepts the missing page |
 | Unload during a visit | No callback reaches freed state, no lock wait cycle, no retained page |

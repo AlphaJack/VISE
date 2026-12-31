@@ -6419,6 +6419,7 @@ vise_status_t settings_page_destroy_impl(GameUiRuntime& runtime, uint32_t page_i
     if (runtime.settings_page_active_id == page_id) {
         runtime.settings_page_active_id = 0u;
         runtime.settings_page_active_screen = nullptr;
+        runtime.settings_page_rendered = false;
         runtime.settings_page_shown_count = 0u;
     }
     return VISE_OK;
