@@ -11406,7 +11406,9 @@ private:
                     if (core_ref.overlay_enabled()) {
                         backend.plugins_ready = []() noexcept {
                             std::lock_guard lock(g_active_overlay_mutex);
-                            return g_active_dx12_overlay != nullptr;
+                            // Frame-gen safe mode has no DX12 overlay: vise-menu's external one draws the page.
+                            return g_active_dx12_overlay != nullptr ||
+                                   vise::core::external_hud_buffer().is_external_active();
                         };
                     }
 #endif
