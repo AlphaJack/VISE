@@ -19823,6 +19823,48 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     mock.enable_obj_inspect = false;
     mock.enable_obj_add = false;
 
+    // 10. Deferred reselect wins when job rotation completes B (reselect_when_done=true) before A (current).
+    mock.current_player_ped = mock.lucia.ped;
+    mock.lucia.weapons[0].children = {
+        {{0x9401u, 0xB2u}, kPistolSupp, {0x2101u, 0xB2u}, kSlotMuzzle, true, {}},
+    };
+    mock.lucia.weapons[1].children = {
+        {{0x9411u, 0xB2u}, kRifleOptic, {0x2201u, 0xB2u}, kSlotOptic, true, {}},
+        {{0x9412u, 0xB2u}, kRifleSupp, {0x2201u, 0xB2u}, kSlotMuzzle, true, {}},
+        {{0x9413u, 0xB2u}, kRifleGrip, {0x2201u, 0xB2u}, kSlotGrip, true, {}},
+        {{0x9414u, 0xB2u}, kRifleMag, {0x2201u, 0xB2u}, kSlotMag, true, {}},
+        {{0x9415u, 0xB2u}, kRifleLaser, {0x2201u, 0xB2u}, kSlotTac, true, {}},
+    };
+    mock.lucia.active_weapon = kKlose; // B = Klose will have reselect_when_done=true
+    TrainerTestAccess::save_current_weapon_loadout(trainer, mock.lucia.ped);
+    // Reset all children to unworn; hold A (Duke 556) while B (Klose) is requested for reselect.
+    for (auto& c : mock.lucia.weapons[0].children) c.worn = false;
+    for (auto& c : mock.lucia.weapons[1].children) c.worn = false;
+    mock.reselected_guid_lo.clear();
+    TrainerTestAccess::apply_saved_weapon_loadout(trainer, mock.lucia.ped);
+    mock.lucia.active_weapon = kDuke556; // A is currently held; A queued before B
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped); // Tick 1: 4 equips on A; rotates to B
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped); // Tick 2: B completes first, then A completes
+    CHECK(mock.lucia.active_weapon == kKlose);
+    CHECK(!mock.reselected_guid_lo.empty());
+    if (!mock.reselected_guid_lo.empty()) {
+        CHECK(mock.reselected_guid_lo.back() == 0x2101u); // B (Klose) must be the final selection
+    }
+
+    // 11. Refused child submissions still count against the shared 4-op/tick budget.
+    static int s_failed_submit_calls = 0;
+    s_failed_submit_calls = 0;
+    auto counting_fail_submit = [](vise::NativeHandle, const uint64_t[2], uint32_t, uint32_t, uint32_t) noexcept -> bool {
+        ++s_failed_submit_calls;
+        return false;
+    };
+    TrainerTestAccess::set_inventory_child_submit_fn(trainer, counting_fail_submit);
+    mock.lucia.weapons[1].children.clear();
+    mock.lucia.active_weapon = kDuke556;
+    TrainerTestAccess::apply_loadout_preset(trainer, five_att_preset);
+    trainer.on_script_tick(0.016); // single tick with 5 missing attachments whose submit fails
+    CHECK(s_failed_submit_calls == static_cast<int>(kMaxWeaponAttachmentGrantsPerTick));
+
     s_active_mock = nullptr;
     trainer.shutdown_restore();
 }
