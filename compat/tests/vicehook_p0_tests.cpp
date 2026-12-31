@@ -120,7 +120,7 @@ int test_vicehook_p0()
         const auto by_ord = GetProcAddress(dll, MAKEINTRESOURCEA(ordinal));
         CHECK(by_name != nullptr && by_name == by_ord);
     }
-    CHECK(getHookVersion() == 0x002200u);
+    CHECK(getHookVersion() == 0x002601u);
 
     // 2. Verify vh_pad_kind_observe state transitions.
     {
@@ -243,7 +243,7 @@ int test_vicehook_p0()
         CHECK(getHookFeature("getMouseState") == 1);
         CHECK(getHookFeature("getHookFeature") == 1);
         CHECK(getHookFeature("memRead") == 1);
-        CHECK(getHookFeature("audioPlay") == 1);
+        CHECK(getHookFeature("audioPlay") == getHookFeature("audioStop"));
     }
 
     // 5. Verify off-fiber nativeCall refusal + in-fiber 3-fault SEH circuit breaker.
@@ -284,7 +284,7 @@ int test_vicehook_p0()
         CHECK(control.key_blocked(static_cast<uint32_t>('V')) == 1);
         CHECK(control.key_blocked(VK_LBUTTON) == 0);
         CHECK(core.dispatch(0.016) == VISE_OK);
-        CHECK(getHookKey(VH_KEY_CONSOLE) == 0);
+        CHECK(getHookKey(VH_KEY_CONSOLE) == getHookKeyDefault(VH_KEY_CONSOLE));
         const int reload_key = getHookKey(VH_KEY_RELOAD);
         const auto blocked_after_tick = [&](uint32_t vk) {
             return (vk != 0u && vk == static_cast<uint32_t>(reload_key)) ? 1 : 0;

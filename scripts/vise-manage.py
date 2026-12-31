@@ -82,7 +82,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "plugins_dir": "plugins",
     "scripts_dir": "scripts",
     "max_scripts": 64,
-    "max_source_bytes": 256 * 1024,
+    "max_source_bytes": 1024 * 1024,
     "max_storage_bytes": 64 * 1024,
     "max_memory_bytes": 16 * 1024 * 1024,
 }
@@ -91,12 +91,12 @@ VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
 VALID_GAME_TICKS = frozenset({"frame", "fixed"})
 VALID_FRAME_GEN_MODES = frozenset({"auto", "automatic", "safe", "off"})
 VALID_MENU_WINDOW_VALUES = frozenset({"hidden", "off", "none"})
-LUAU_MAX_SCRIPT_BYTES = 256 * 1024
+LUAU_MAX_SCRIPT_BYTES = 1024 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
 LUAU_MAX_SCRIPTS_UPPER = 256
 LUAU_MIN_SOURCE_BYTES = 4 * 1024
-LUAU_MAX_SOURCE_BYTES_UPPER = 1024 * 1024
+LUAU_MAX_SOURCE_BYTES_UPPER = 4 * 1024 * 1024
 LUAU_MIN_STORAGE_BYTES = 4 * 1024
 LUAU_MAX_STORAGE_BYTES_UPPER = 1024 * 1024
 LUAU_MIN_MEMORY_BYTES = 8 * 1024 * 1024
@@ -2115,6 +2115,7 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
                 for plugin_rel, sub in (
                     ("plugins/vise-menu.asi", Path("plugins/vise-menu") / cfg / "vise-menu.asi"),
                     ("plugins/vise-vfs.asi", Path("plugins/vise-vfs") / cfg / "vise-vfs.asi"),
+                    ("plugins/vise_table_merge.dll", Path("plugins/vise-vfs") / cfg / "vise_table_merge.dll"),
                     ("plugins/vise-mnk.asi", Path("plugins/vise-mnk") / cfg / "vise-mnk.asi"),
                     ("plugins/vise-textures.asi", Path("plugins/vise-textures") / cfg / "vise-textures.asi"),
                     ("plugins/vise-luau.asi", Path("plugins/luau") / cfg / "vise-luau.asi"),
@@ -6770,7 +6771,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     ),
                     (
                         f"Trim module below {effective_max_source_bytes:,} bytes or raise "
-                        "max_source_bytes in vise.ini (up to 1048576)."
+                        "max_source_bytes in vise.ini (up to 4194304)."
                     ),
                 )
             if mod["syntax_errors"]:
@@ -11188,7 +11189,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="Source size limit to check against: the max_source_bytes value from vise.ini (default: 262144).",
+        help="Source size limit to check against: the max_source_bytes value from vise.ini (default: 1048576).",
     )
     p_validate.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_validate.set_defaults(func=cmd_validate)

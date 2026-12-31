@@ -134,6 +134,30 @@ fffaaf03d8994415   # the badge
 ```
 
 The "holding" line counts the keys in sets the title granted (`256 of 300 ...; the rest when the texture-set pools have room` while some wait for room, then one more line when all are granted). It does not confirm that the mips are resident yet.
+### The texture list of a new model (`<file>.like`)
+
+A new `addon/` model has no stock entry, so it gets no external texture list: the textures it shares with the game are not loaded with it, and it draws untextured or see-through up close. A sidecar names a stock model of the same type, the donor. When `vise-vfs` registers the new model, the model takes the donor's list, as a replacement keeps the stock entry's:
+
+```text
+mods/stream/my_car/my_car.zft
+mods/stream/my_car/my_car.zft.like
+```
+
+```text
+# my_car.zft.like: the donor, by its name or by 0x and 16 hex digits
+blista
+```
+
+- One donor per sidecar: its asset name without extension (letters, digits, `_`, `-`, `.`; any case), or `0x` and 16 hex digits, its 64-bit key. By key it is found only in a streaming module that looks its assets up by their 64-bit key; use the name otherwise. `#` comments and blank lines allowed, at most 4 KiB. Anything else rejects the sidecar (one log line).
+- Only next to a `.zft`, `.zdr` or `.zdd` the scan uses, and only for a new asset (`registered_addon`): a replacement keeps the stock entry's list, and a sidecar next to one is not used. The donor is looked up among the assets of the model's own type.
+- The donor must be an archive entry. The new model gets the dependencies the title keeps for that entry, as a replacement gets its stock entry's, so a donor whose entry has no list gives it none (`vise-vfs` does not read the list itself). When the donor's archive has not registered it yet, the list is taken at a later sync (up to 300 syncs, then one `sync_error` line). A donor that a loose file replaces, or whose archive entry cannot be read, gets one `sync_error` line, and the model stays registered without a list. When the model's own stock entry mounts first (it becomes a replacement), it keeps that entry's list and the waiting donor is dropped. Without a sidecar nothing changes.
+- `<file>.needs` still adds textures on top of the donor's list. Sidecars are never stream files themselves. Live Rescan reads them again; a model registered before keeps the list it took.
+
+```text
+[vise-vfs] [like] 1 of 1 .like donor(s) used
+[vise-vfs] [stream:texture_list] ...\my_car\my_car.zft (took the texture list of 'blista' (strIdx=..., donor handle=0x...))
+```
+
 ### Shared tables (`packages/<id>/tables/`)
 
 An add-on vehicle needs rows in tables that every vehicle shares: the vehicle register (`lights_and_vehicleinfo`), the content list (`vehiclecontent`), and the models, walk, rig, rims and handling lists. These are binary (`RSC8`, `PSIN`, `RBF0`), so `.vpatch.json` patches skip them, and a whole copy in `stream/` lets only one package win. A package can instead ship its own rows, and `vise-vfs` merges every active package's rows into one copy of each table and serves it in place of the stock entry.

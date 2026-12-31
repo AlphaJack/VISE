@@ -1839,7 +1839,11 @@ fn detect_vodka(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
             runner_dir.to_string_lossy()
         )
         .to_lowercase();
-        let brand = if origin.contains("vodka-rdna") {
+        let brand = if origin.contains("vodka-continued")
+            || find_runner_exe(&runner_dir).is_some_and(|exe| path_stem_lower(&exe).contains("vodka-continued"))
+        {
+            "Vodka Continued"
+        } else if origin.contains("vodka-rdna") {
             "VODKA-RDNA"
         } else if origin.contains("app.tequila.launcher")
             || find_runner_exe(&runner_dir)
@@ -1850,7 +1854,11 @@ fn detect_vodka(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
             "VODKA"
         };
         // The first install of VODKA and the first of Tequila keep the plain id.
-        let id_base = if brand == "Tequila" { "tequila" } else { "vodka" };
+        let id_base = match brand {
+            "Tequila" => "tequila",
+            "Vodka Continued" => "vodka-continued",
+            _ => "vodka",
+        };
         let install_id = if seen_id_bases.insert(id_base) {
             id_base.to_string()
         } else {
@@ -2531,7 +2539,17 @@ fn detect_script_hook_hosts(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
 /// Order is deterministic: Bogdy (selected first), VODKA and Tequila, VIKit, ReVictory/Rodrion,
 /// other launcher folders, then Coroq/Kelvaroq script-hook hosts. Deduplicated by normalized `runner_dir`.
 pub fn detect_runners(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
-    discover_installs(env, &[], Path::new("")).0
+    detect_visible_runners(env, &[], Path::new(""), &[]).0
+}
+
+pub fn detect_visible_runners(env: Option<&EnvMap>, custom: &[String], game: &Path, ignored: &[String])
+    -> (Vec<RunnerInstall>, Option<PathBuf>)
+{
+    let (mut installs, found) = discover_installs(env, custom, game);
+    if !ignored.is_empty() {
+        installs.retain(|i| !ignored.contains(&norm_path_key(&i.runner_dir)));
+    }
+    (installs, found)
 }
 
 fn detect_base(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
@@ -3956,6 +3974,20 @@ mod tests {
     }
 
     #[test]
+    fn ignore_and_restore_detected_runner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_pair(tmp.path(), tmp.path());
+        let folder = tmp.path().join("vodka-continued").join("bin");
+        touch_exe(&folder.join("vodka.exe"));
+        let mut ignored = vec![norm_path_key(&folder)];
+        let visible = |keys: &[String]| detect_visible_runners(Some(&env), &[], Path::new(""), keys).0;
+        assert!(visible(&ignored).is_empty());
+        assert!(folder.join("vodka.exe").exists());
+        ignored.clear();
+        assert_eq!(visible(&ignored).len(), 1);
+    }
+
+    #[test]
     fn detect_vodka_config_and_continued_and_rdna() {
         let tmp = tempfile::tempdir().unwrap();
         let local = tmp.path().join("local");
@@ -3989,6 +4021,9 @@ mod tests {
         assert_eq!(installs[0].launcher, "VODKA");
         assert!(same_path(&installs[0].runner_dir, &runtime));
         assert!(same_path(&installs[1].runner_dir, &continued));
+        assert_eq!(installs[1].launcher, "Vodka Continued");
+        assert_eq!(installs[1].id, "vodka-continued");
+        assert_eq!(installs[2].launcher, "VODKA-RDNA");
 
         // vodka-rdna launches play.ps1 rather than VODKA GUI.
         let rdna_inst = add_custom_runner(&rdna).unwrap();

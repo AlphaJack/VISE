@@ -50,7 +50,37 @@ if(WIN32)
         target_compile_options(vise_vfs_asi PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    add_custom_target(vise_vfs DEPENDS vise_vfs_asi)
+    add_library(vise_table_merge SHARED
+        src/table_merge_helper.cpp
+    )
+    set_target_properties(vise_table_merge PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "vise_table_merge"
+        SUFFIX ".dll"
+    )
+    vise_attach_win32_version(vise_table_merge DESCRIPTION "VISE shared table merge helper")
+    target_include_directories(vise_table_merge PRIVATE
+        "${PROJECT_SOURCE_DIR}/core/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_compile_definitions(vise_table_merge PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+    )
+    target_compile_features(vise_table_merge PRIVATE cxx_std_20)
+    if(MSVC)
+        set_property(TARGET vise_table_merge PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(vise_table_merge PRIVATE /W4 /WX /permissive- /utf-8 /guard:cf)
+        target_link_options(vise_table_merge PRIVATE /GUARD:CF)
+    else()
+        target_compile_options(vise_table_merge PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_custom_target(vise_vfs DEPENDS vise_vfs_asi vise_table_merge)
 endif()
 
 if(BUILD_TESTING)

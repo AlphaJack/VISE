@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VISE Manager",
-  "version": "1.2.2",
+  "version": "1.2.5",
   "identifier": "website.vise.manager",
   "build": {
     "frontendDist": "../web"

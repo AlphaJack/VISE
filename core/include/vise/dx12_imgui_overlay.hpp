@@ -471,6 +471,7 @@ class Dx12ImGuiOverlay {
 public:
     static constexpr uint32_t max_buffers = Dx12OverlayHost::max_buffers;
     static constexpr uint32_t frame_ring_size = 8u;
+    static_assert(frame_ring_size <= 8u, "Limit full-size canvas uploads to eight per canvas");
     static_assert(frame_ring_size <= max_buffers, "frame_ring_size must fit within max_buffers");
     static constexpr uint32_t srv_heap_capacity = 1024u;
     static constexpr std::size_t present_vtable_slot = Dx12SwapChainHook::present_vtable_slot;
@@ -778,8 +779,8 @@ private:
         std::vector<uint8_t> staging;
         bool dirty = true;
         Microsoft::WRL::ComPtr<ID3D12Resource> texture;
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, max_buffers> upload_buffers{};
-        std::array<uint8_t*, max_buffers> upload_mapped{};
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, frame_ring_size> upload_buffers{};
+        std::array<uint8_t*, frame_ring_size> upload_mapped{};
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu{};
         D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu{};
@@ -801,8 +802,8 @@ private:
         bool needs_flush = false;
         bool resource_is_psr = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> texture;
-        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, max_buffers> upload_buffers{};
-        std::array<uint8_t*, max_buffers> upload_mapped{};
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, frame_ring_size> upload_buffers{};
+        std::array<uint8_t*, frame_ring_size> upload_mapped{};
         D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu{};
         D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu{};
         UINT64 retire_fence = 0u;

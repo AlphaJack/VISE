@@ -58,6 +58,7 @@ struct ThemeSource {
     Rgba footer_bg;
     Rgba toggle_on;
     Rgba toggle_on_sel;
+    Rgba save; // The SAVE start state; differs from accent and toggle_on.
 };
 
 struct BannerColors {
@@ -190,6 +191,7 @@ constexpr ThemeSource theme_classic() noexcept {
         {9, 20, 38, 242},
         {46, 230, 138, 255},
         {13, 138, 78, 255},
+        {255, 150, 72, 255},
     };
 }
 
@@ -204,6 +206,7 @@ constexpr ThemeSource theme_vice() noexcept {
         {22, 13, 36, 242},
         {46, 232, 255, 255},
         {0, 124, 148, 255},
+        {255, 96, 186, 255},
     };
 }
 
@@ -218,6 +221,7 @@ constexpr ThemeSource theme_crimson() noexcept {
         {34, 10, 14, 242},
         {52, 232, 142, 255},
         {13, 138, 78, 255},
+        {192, 146, 255, 255},
     };
 }
 
@@ -232,6 +236,7 @@ constexpr ThemeSource theme_emerald() noexcept {
         {9, 30, 20, 242},
         {68, 242, 155, 255},
         {12, 125, 68, 255},
+        {92, 182, 255, 255},
     };
 }
 
@@ -246,6 +251,7 @@ constexpr ThemeSource theme_midnight() noexcept {
         {13, 15, 20, 246},
         {240, 194, 84, 255},
         {158, 115, 18, 255},
+        {124, 160, 255, 255},
     };
 }
 

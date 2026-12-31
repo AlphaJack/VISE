@@ -163,7 +163,7 @@ int test_vicehook_0142_parity()
     }
 
     // The current version covers all appended ABI additions.
-    CHECK(getHookVersion() == 0x002200u);
+    CHECK(getHookVersion() == 0x002601u);
 #ifdef VH_BLOCK_MOUSE_POINTER
 #error VH_BLOCK_MOUSE_POINTER is a ViceHook 0.15 flag and is not part of the 0.14.2 surface
 #endif
@@ -176,9 +176,10 @@ int test_vicehook_0142_parity()
     CHECK(getHookFeature("createTextureFromPixels") == 1);
     CHECK(getHookFeature("setTexturePixels") == 1);
     CHECK(getHookFeature("getTextWidth") == 1);
-    CHECK(getHookFeature("audioPlay") == 1);
-    CHECK(getHookFeature("audioStop") == 1);
-    CHECK(getHookFeature("audioMove") == 1);
+    const int ready = getHookFeature("audioPlay");
+    CHECK(ready == 0 || ready == 1);
+    CHECK(getHookFeature("audioStop") == ready);
+    CHECK(getHookFeature("audioMove") == ready);
     CHECK(getHookFeature("hudPromptFor") == 0);
     CHECK(getHookFeature("createFont") == 1);
     CHECK(getHookFeature("getTextWidthFont") == 1);

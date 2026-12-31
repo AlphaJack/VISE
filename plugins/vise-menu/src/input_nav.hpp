@@ -351,9 +351,21 @@ inline constexpr std::uint16_t kXInputMenuSuppressMask =
 // from the game's WndProc / Raw Input while vise-menu is open (Issue #10).
 [[nodiscard]] inline bool should_suppress_game_vk(std::uint32_t vk,
                                                   bool menu_open,
-                                                  bool filter_active) noexcept {
+                                                  bool filter_active,
+                                                  bool lock_game_input = false) noexcept {
     if (!menu_open) {
         return false;
+    }
+
+    if (lock_game_input) {
+        switch (vk) {
+            case 'W': case 'A': case 'S': case 'D':
+            case 0x20u: // Space
+            case 0x10u: case 0xA0u: case 0xA1u: // Shift
+            case 0x11u: case 0xA2u: case 0xA3u: // Ctrl
+            case 0x01u: case 0x02u: case 0x04u: // Mouse buttons
+                return true;
+        }
     }
 
     switch (vk) {

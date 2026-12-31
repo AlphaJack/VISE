@@ -217,12 +217,14 @@ private:
 using HostGetAsyncKeyStateFn = SHORT(WINAPI*)(int);
 std::atomic<bool> g_host_menu_open{false};
 std::atomic<bool> g_host_filter_active{false};
+std::atomic<bool> g_host_lock_game_input{false};
 std::atomic<HostGetAsyncKeyStateFn> g_host_original{nullptr};
 
 SHORT WINAPI hooked_host_get_async_key_state(int vkey) {
     if (vkey >= 0 && g_host_menu_open.load(std::memory_order_acquire) &&
         should_suppress_game_vk(static_cast<std::uint32_t>(vkey), true,
-                                g_host_filter_active.load(std::memory_order_acquire))) {
+                                g_host_filter_active.load(std::memory_order_acquire),
+                                g_host_lock_game_input.load(std::memory_order_acquire))) {
         return 0;
     }
     const auto original = g_host_original.load(std::memory_order_acquire);
@@ -237,7 +239,8 @@ public:
     HostKeyIatGuard() { install(); }
     ~HostKeyIatGuard() { uninstall(); }
 
-    void update(bool menu_open, bool filter_active) noexcept {
+    void update(bool menu_open, bool filter_active, bool lock_game_input = false) noexcept {
+        g_host_lock_game_input.store(lock_game_input, std::memory_order_release);
         g_host_menu_open.store(menu_open, std::memory_order_release);
         g_host_filter_active.store(filter_active, std::memory_order_release);
     }
@@ -1152,7 +1155,7 @@ void OverlayDx12::render() {
     overlay_->set_text_input_active(filter_now);
     static HostKeyIatGuard host_keys;
     g_host_keys.store(&host_keys, std::memory_order_release);
-    host_keys.update(menu_open, filter_now);
+    host_keys.update(menu_open, filter_now, cfg.lock_game_input);
 
     // Keep the game from also acting on the menu's buttons.
     pad.set_suppress_mask(gamepad_suppress_mask(menu_open, cfg.lock_game_input));

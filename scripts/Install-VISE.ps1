@@ -2186,7 +2186,7 @@ function Test-ManagedPayload {
         [System.IO.Path]::IsPathRooted($Rel)) { return $false }
     return (
         $Rel -in @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll', 'ViceHook.ini', 'vise-bundle.json', 'vise.ini', 'vise.log',
-                   'mods/README.txt', 'mods/stream/README.txt', 'plugins/locales/README.txt') -or
+                   'mods/README.txt', 'mods/stream/README.txt', 'plugins/locales/README.txt', 'plugins/vise_table_merge.dll') -or
         $Rel -match '^plugins/locales/[^/]+\.json$' -or
         $Rel -match '^plugins/(\.disabled/)?[^/]+\.asi$' -or
         $Rel -match '^plugins/Kerosene/.+$' -or
@@ -4080,6 +4080,7 @@ function Invoke-UninstallCore {
         'plugins/vise-luau.asi',
         'plugins/vise-menu.asi',
         'plugins/vise-vfs.asi',
+        'plugins/vise_table_merge.dll',
         'plugins/vise-mnk.asi',
         'plugins/vise-textures.asi',
         'scripts/reminder.luau',

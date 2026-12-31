@@ -94,9 +94,11 @@ struct CoreConfig {
     // `settings_tab`: the Settings tab that gets the plugin Settings section.
     // Display by default; Gameplay is opt-in.
     uint32_t settings_tab = 0x8CB118F1u;
-    // Set false in vise.ini to give the first plugin pause entries their own
+    // `pause_plugins_submenu`: Set false in vise.ini to give the first plugin pause entries their own
     // native row instead of listing them in the VISE Plugins submenu.
     bool pause_plugins_submenu = true;
+    // `language` = auto | en | zh-CN | zh-TW | ko-KR | de | es | fr | pt-BR | ru | tr | vi | ar
+    std::string language = "auto";
     uint32_t text_label_max_overrides = text_label_default_overrides;
     uint32_t text_label_store_kib = text_label_default_store_kib;
     std::string profiles_dir = "profiles";

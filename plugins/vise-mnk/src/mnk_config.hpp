@@ -491,7 +491,7 @@ namespace detail {
     // Longer names first so "victorybogdy" is not reported as "victory" or "bogdy".
     for (const char* runner : {"victorybogdy", "oceandrive", "cointosser", "kittygasm",
                                "kelvaroq", "scarlett", "fidelity", "hustler",
-                               "victory", "pengvin", "tequila", "gimzzy", "minixs",
+                               "victory", "pengvin", "suspect", "tequila", "gimzzy", "minixs",
                                "darner", "thanos", "coroq", "vodka", "dilih", "bogdy",
                                "jaxe", "nerr", "vice"}) {
         const std::string_view token(runner);
