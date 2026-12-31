@@ -264,11 +264,29 @@ void replay_held_story_saves() noexcept;
 
 vise::core::NativeTracer g_tracer;
 using HandlerHashes = std::unordered_map<void*, uint64_t>;
-std::atomic<std::shared_ptr<const HandlerHashes>> g_handler_hashes;
+std::mutex g_handler_hashes_mutex;
+std::vector<std::shared_ptr<const HandlerHashes>> g_handler_hashes_owned;
+std::atomic<const HandlerHashes*> g_handler_hashes_raw{nullptr};
+
+void publish_handler_hashes(std::shared_ptr<const HandlerHashes> hashes) noexcept
+{
+    const HandlerHashes* raw = nullptr;
+    if (hashes) {
+        try {
+            const HandlerHashes* candidate = hashes.get();
+            std::lock_guard<std::mutex> lock(g_handler_hashes_mutex);
+            g_handler_hashes_owned.push_back(std::move(hashes));
+            raw = candidate;
+        } catch (...) {
+            raw = nullptr;
+        }
+    }
+    g_handler_hashes_raw.store(raw, std::memory_order_release);
+}
 
 uint64_t traced_hash(void* handler) noexcept
 {
-    const auto hashes = g_handler_hashes.load(std::memory_order_acquire);
+    const auto* hashes = g_handler_hashes_raw.load(std::memory_order_acquire);
     if (!hashes)
         return 0;
     const auto it = hashes->find(handler);
@@ -7243,7 +7261,7 @@ void trace_script_call(Gta6NativeCallCtx* ctx, Gta6NativeHandlerFn handler)
         return call_handler();
     const auto trace_read = [](const void* source, void* out, std::size_t length) noexcept {
 #if defined(_MSC_VER)
-        return vise::core::read_native_trace_memory(source, out, length);
+        return vise::core::read_native_trace_memory_fast(source, out, length);
 #else
         return watch_read(reinterpret_cast<uintptr_t>(source), out, length) == length;
 #endif
@@ -8194,7 +8212,7 @@ struct TraceSession {
 #if VISE_NEAR_HOOK_WIN64
         (void)g_script_trace.toggle(false);
 #endif
-        g_handler_hashes.store(nullptr, std::memory_order_release);
+        publish_handler_hashes(nullptr);
         if (config.dump) {
             const auto format = config.file.ends_with(".jsonl")
                 ? VISE_NATIVE_TRACE_JSONL : VISE_NATIVE_TRACE_LOG;
@@ -9524,7 +9542,7 @@ private:
                     control = [](bool on) noexcept { return g_script_trace.toggle(on); };
             }
 #endif
-            g_handler_hashes.store(std::move(hashes), std::memory_order_release);
+            publish_handler_hashes(std::move(hashes));
             g_tracer.configure(std::move(known_native_names),
                                root_path / utf8_to_path(trace_config.file), control);
             g_tracer.set_enabled(trace_config.enabled);
