@@ -181,7 +181,8 @@ struct Menu {
     {
         auto& m = *static_cast<Menu*>(user);
         std::unique_lock lock(m.mutex);
-        if (m.opening || m.collecting || m.cleanup || m.watching) return 1;
+        if (m.opening || m.collecting || m.cleanup) return 1;
+        // A registered callback does not tell us whether the screen appeared.
         const bool reuse = m.page != 0;
         if (!reuse && !m.build()) {
             m.release();
@@ -286,6 +287,12 @@ is untouched. Destroy even an unchanged page.
 
 - **Build or open failed.** Release a new, partially built page. Keep a reused legacy
   page on an open failure because it may still contain unread edits.
+- **Request accepted but the screen never appeared.** An open request can return
+  `VISE_OK` before the game builds the tabs. A page that never activates has no
+  close event. On the next selection, reuse the page, its rows and the existing
+  callback registration. Only `opening` guards against reentry during the call.
+  An immediate false result from `settings_page_is_open` can mean the request is
+  still pending, so do not destroy the page based on that result alone.
 - **Read failed.** Keep the page and the cursor represented by the remaining nonzero
   IDs. Retry just those rows. Block reopening and batch delivery during collection.
 - **Destroy failed.** Keep the handle and retry cleanup independently. Do not poll
@@ -520,6 +527,7 @@ of that page. It does not measure free slots across all plugins.
 | Leave everything unchanged or undo an edit | The page is released. No unnecessary save |
 | Restore defaults, resume, then restart | Factory defaults survive the restart |
 | Simulate a missing close slot or registration error | Reuse the page while paused. Collect once after resume |
+| Accept an open request but skip activation, then select again | Two open attempts, one allocation and one registration. Closing the successful visit releases the page once |
 | Fail a row read, then fail destruction | Completed reads stay cached. Cleanup retries without replaying edits |
 | Fail an event or save, then change the same setting | The newer value survives the retry |
 | Unload during a visit | No callback reaches freed state, no lock wait cycle, no retained page |

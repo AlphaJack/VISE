@@ -1023,6 +1023,9 @@ typedef struct vise_gameui_api_v1 {
         int32_t* out_int_value,
         float* out_float_value,
         int32_t* out_changed);
+    /* VISE_OK means the open request was accepted. The game may build the
+     * screen later. A request that never activates has no close event.
+     * A later selection can retry with the same page_id. */
     vise_status_t (VISE_CALL* settings_page_open)(
         void* ctx,
         uint32_t page_id);

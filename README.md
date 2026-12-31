@@ -471,10 +471,10 @@ void VISE_CALL closed(void*, uint32_t id)
     release_page();
 }
 
-int32_t VISE_CALL selected(void*, vise_handle_t)
+bool build_page()
 {
-    if (page || ui.settings_page_create(ui.ctx, "My Mod", &page) != VISE_OK)
-        return 1;
+    if (ui.settings_page_create(ui.ctx, "My Mod", &page) != VISE_OK)
+        return false;
     uint32_t tab = 0, section = 0;
     vise_gameui_settings_row_desc_v1 toggle{};
     toggle.size = sizeof(toggle);
@@ -482,12 +482,21 @@ int32_t VISE_CALL selected(void*, vise_handle_t)
     toggle.label = "Enabled";
     toggle.int_value = enabled.load();
     toggle.int_default = 1;
-    if (ui.settings_page_tab_add(ui.ctx, page, "General", &tab) != VISE_OK ||
-        ui.settings_page_section_add(ui.ctx, tab, "Features", &section) != VISE_OK ||
-        ui.settings_page_row_add(ui.ctx, section, &toggle, &row) != VISE_OK ||
-        ui.on_settings_page_closed(ui.ctx, page, closed, nullptr) != VISE_OK ||
-        ui.settings_page_open(ui.ctx, page) != VISE_OK)
+    return ui.settings_page_tab_add(ui.ctx, page, "General", &tab) == VISE_OK &&
+           ui.settings_page_section_add(ui.ctx, tab, "Features", &section) == VISE_OK &&
+           ui.settings_page_row_add(ui.ctx, section, &toggle, &row) == VISE_OK &&
+           ui.on_settings_page_closed(ui.ctx, page, closed, nullptr) == VISE_OK;
+}
+
+int32_t VISE_CALL selected(void*, vise_handle_t)
+{
+    // Retry an accepted request that never reached the Settings screen.
+    static bool opening = false;
+    if (opening) return 1;
+    opening = true;
+    if ((!page && !build_page()) || ui.settings_page_open(ui.ctx, page) != VISE_OK)
         release_page();
+    opening = false;
     return 1;
 }
 } // namespace
@@ -516,6 +525,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     release_page();
 }
 ```
+
+`VISE_OK` from `settings_page_open` means ViSE accepted the request. The game still
+has to build the screen. If that never happens, there is no close event. Selecting
+the entry again retries the same page without allocating more rows.
 
 To test, switch **Enabled** off, back out to **VISE Plugins**, then reopen **My Mod**
 without resuming gameplay. The switch should still be off. The example stores the value
