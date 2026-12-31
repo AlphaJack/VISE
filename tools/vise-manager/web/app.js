@@ -32,6 +32,44 @@
     ];
   }
 
+  function captureProfileDraft() {
+    if (state.page !== "profiles" || state.profilesView !== "profiles" || !state.libraryBar) return null;
+    const nameEl = $("#profile-name");
+    const saveEl = $("#capture-save");
+    const iniEl = $("#capture-ini");
+    if (!nameEl && !saveEl && !iniEl) return null;
+    return {
+      kind: state.libraryBar.kind,
+      id: state.libraryBar.id || null,
+      name: nameEl ? nameEl.value : null,
+      save: saveEl ? saveEl.value : null,
+      ini: iniEl ? iniEl.checked : null,
+    };
+  }
+
+  function restoreProfileDraft(draft) {
+    if (!draft || state.page !== "profiles" || state.profilesView !== "profiles" || !state.libraryBar) return;
+    if (state.libraryBar.kind !== draft.kind || (state.libraryBar.id || null) !== draft.id) return;
+    if (draft.name !== null && $("#profile-name")) $("#profile-name").value = draft.name;
+    if (draft.save !== null && $("#capture-save")) $("#capture-save").value = draft.save;
+    if (draft.ini !== null && $("#capture-ini")) $("#capture-ini").checked = draft.ini;
+  }
+
+  function renderLibraryPreservingDraft() {
+    const draft = captureProfileDraft();
+    renderLibrary();
+    restoreProfileDraft(draft);
+  }
+
+  function stateWithoutLocale(data) {
+    if (!data || typeof data !== "object") return "";
+    const settings =
+      data.settings && typeof data.settings === "object"
+        ? { ...data.settings, language: "" }
+        : data.settings;
+    return JSON.stringify({ ...data, settings, i18n: null });
+  }
+
   function applyLocaleUI() {
     if (i18n) i18n.applyStaticDom(document);
     renderGlobal();
@@ -43,20 +81,7 @@
         if (state.modsFilter === "patches") renderPresets();
       }
     } else if (state.page === "profiles") {
-      const profileDraft =
-        state.profilesView === "profiles" && state.libraryBar
-          ? {
-              name: $("#profile-name") ? $("#profile-name").value : null,
-              save: $("#capture-save") ? $("#capture-save").value : null,
-              ini: $("#capture-ini") ? $("#capture-ini").checked : null,
-            }
-          : null;
-      renderLibrary();
-      if (profileDraft) {
-        if (profileDraft.name !== null && $("#profile-name")) $("#profile-name").value = profileDraft.name;
-        if (profileDraft.save !== null && $("#capture-save")) $("#capture-save").value = profileDraft.save;
-        if (profileDraft.ini !== null && $("#capture-ini")) $("#capture-ini").checked = profileDraft.ini;
-      }
+      renderLibraryPreservingDraft();
     } else if (state.page === "config") {
       renderConfig();
     } else if (state.page === "logs") {
@@ -166,6 +191,7 @@
     logsQuery: "",
     logsLive: false,
     logsTimer: null,
+    pendingStateRefresh: false,
     dragDepth: 0,
     uiSounds: localStorage.getItem("vise_ui_sounds") !== "0",
   };
@@ -2590,6 +2616,13 @@
         }
       } finally {
         state.langInFlight = Math.max(0, (state.langInFlight || 1) - 1);
+        if (state.langInFlight === 0 && state.pendingStateRefresh) {
+          state.pendingStateRefresh = false;
+          if (!i18n || i18n.isReady()) {
+            renderGlobal();
+            refreshActivePage({ preserveProfileDraft: true });
+          }
+        }
       }
     };
     $("#pref-register").onclick = async () => {
@@ -2741,7 +2774,7 @@
   }
 
 
-  async function loadLibrary() {
+  async function loadLibrary({ preserveDraft = false } = {}) {
     const runner = activeRunner();
     const request = ++state.libraryRequest;
     const [profiles, saves] = await Promise.all([
@@ -2758,7 +2791,8 @@
       warnings: saves.ok ? saves.warnings || [] : [saves.error || t("profiles.saves_load_failed")],
     };
     if (!state.library.profiles.some((p) => p.id === state.selectedProfile)) state.selectedProfile = "";
-    renderLibrary();
+    if (preserveDraft) renderLibraryPreservingDraft();
+    else renderLibrary();
   }
 
   function renderLibrary() {
@@ -3256,7 +3290,7 @@
     showToast(res.ok ? t("saves.exported") : res.error || t("profiles.export_failed"), res.ok ? "success" : "error");
   }
 
-  async function refreshActivePage({ forceHub = false } = {}) {
+  async function refreshActivePage({ forceHub = false, preserveProfileDraft = false } = {}) {
     if (state.page === "mods") {
       applyModsView(false);
       if (isHub()) {
@@ -3270,7 +3304,7 @@
       } else {
         await loadMods();
       }
-    } else if (state.page === "profiles") await loadLibrary();
+    } else if (state.page === "profiles") await loadLibrary({ preserveDraft: preserveProfileDraft });
     else if (state.page === "config") await loadConfig();
     else if (state.page === "logs") await loadLogs();
   }
@@ -3467,16 +3501,20 @@
       return;
     }
     if (event === "state" && payload) {
-      const prevLang = state.data && state.data.settings && state.data.settings.language;
-      const prevI18n = state.data && state.data.i18n;
+      const prevData = state.data;
+      const prevLang = prevData && prevData.settings && prevData.settings.language;
+      const prevI18n = prevData && prevData.i18n;
       const nextLang = payload.settings && payload.settings.language;
-      const prevActiveId = state.data && state.data.active_id;
+      const prevActiveId = prevData && prevData.active_id;
       if ((state.langInFlight || 0) > 0) {
         state.data = {
           ...payload,
           settings: { ...(payload.settings || {}), language: prevLang ?? nextLang },
           i18n: prevI18n || payload.i18n,
         };
+        if (stateWithoutLocale(prevData) !== stateWithoutLocale(payload)) {
+          state.pendingStateRefresh = true;
+        }
         return;
       }
       state.data = payload;
