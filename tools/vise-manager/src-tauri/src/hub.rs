@@ -247,6 +247,27 @@ fn resolve_image_url(base: &str, value: Option<&Value>) -> String {
     }
 }
 
+fn install_config(item: &Value) -> ViseResult<Option<crate::mods::InstallConfig>> {
+    let hash = value_as_nonempty_str(item.get("sha256"));
+    let version = value_as_nonempty_str(item.get("latest_version"));
+    let selected = item.get("versions").and_then(Value::as_array).and_then(|versions| {
+        versions.iter().find(|v| {
+            let candidate = value_as_nonempty_str(v.get("sha256"));
+            if let (Some(wanted), Some(actual)) = (&hash, candidate) {
+                return actual.eq_ignore_ascii_case(wanted);
+            }
+            version.is_some() && value_as_nonempty_str(v.get("version")) == version
+        })
+    });
+    let raw = selected.and_then(|v| v.get("install_config")).filter(|v| !v.is_null())
+        .or_else(|| item.get("install_config").filter(|v| !v.is_null()));
+    let Some(value) = raw else { return Ok(None) };
+    let config: crate::mods::InstallConfig = serde_json::from_value(value.clone())
+        .map_err(|e| ViseError::hub(format!("Invalid install_config: {e}")))?;
+    config.validate()?;
+    Ok(Some(config))
+}
+
 fn normalize_mod(base: &str, raw_val: &Value) -> ViseResult<Value> {
     let raw_obj = raw_val
         .as_object()
@@ -306,10 +327,11 @@ fn normalize_mod(base: &str, raw_val: &Value) -> ViseResult<Value> {
         }
     }
 
-    let first_ver = merged
+    let selected_ver = merged
         .get("versions")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.iter().find(|v| release_str.is_empty()
+            || v.get("version").and_then(Value::as_str) == Some(&release_str)).or_else(|| arr.first()))
         .and_then(Value::as_object)
         .cloned();
 
@@ -317,7 +339,7 @@ fn normalize_mod(base: &str, raw_val: &Value) -> ViseResult<Value> {
         .or_else(|| value_as_nonempty_str(merged.get("latest_file_name")))
         .or_else(|| value_as_nonempty_str(merged.get("filename")))
         .or_else(|| {
-            first_ver
+            selected_ver
                 .as_ref()
                 .and_then(|fv| value_as_nonempty_str(fv.get("file_name")))
         })
@@ -373,7 +395,7 @@ fn normalize_mod(base: &str, raw_val: &Value) -> ViseResult<Value> {
     let sha256 = value_as_nonempty_str(merged.get("sha256"))
         .or_else(|| value_as_nonempty_str(merged.get("latest_sha256")))
         .or_else(|| {
-            first_ver
+            selected_ver
                 .as_ref()
                 .and_then(|fv| value_as_nonempty_str(fv.get("sha256")))
         })
@@ -1217,6 +1239,10 @@ fn route_single_mod_name(filename: &str) -> ViseResult<Option<String>> {
 }
 
 fn validate_routed_dest(dest: &str, allow_disabled: bool) -> ViseResult<String> {
+    validate_destination(dest, allow_disabled, false)
+}
+
+fn validate_destination(dest: &str, allow_disabled: bool, allow_exe: bool) -> ViseResult<String> {
     let parts = validate_archive_parts(dest)?;
     let leaf = parts.last().unwrap();
     if is_protected_runtime_name(leaf) {
@@ -1225,7 +1251,8 @@ fn validate_routed_dest(dest: &str, allow_disabled: bool) -> ViseResult<String> 
             dest
         )));
     }
-    if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts) {
+    if is_blocked_executable_name(leaf) && !is_allowed_companion_exe_parts(&parts)
+        && !(allow_exe && crate::mods::is_safe_helper(leaf)) {
         return Err(ViseError::hub(format!(
             "Blocked executable file is not allowed: {}",
             dest
@@ -1337,7 +1364,8 @@ fn is_link(path: &Path) -> bool {
 }
 
 fn resolve_ledger_target(root: &Path, name: &str) -> ViseResult<PathBuf> {
-    let rel = route_hub_name(name)?;
+    // Ledger operations revalidate already installed paths, including approved helpers.
+    let rel = validate_destination(name, true, true)?;
     if rel != name {
         return Err(ViseError::hub("Invalid ledger path."));
     }
@@ -2480,11 +2508,17 @@ fn stage_hub_package(
     package: &Path,
     filename: &str,
     stage_dir: &Path,
+    config: Option<&crate::mods::InstallConfig>,
 ) -> ViseResult<(BTreeMap<String, PathBuf>, Vec<String>)> {
     if validate_archive_parts(filename)?.len() != 1 {
         return Err(ViseError::hub("Invalid Hub filename."));
     }
     if !filename.to_ascii_lowercase().ends_with(".zip") {
+        if let Some(cfg) = config.filter(|cfg| !cfg.automatic()) {
+            route_hub_name(filename)?;
+            let target = validate_routed_dest(&cfg.destination(&[filename.to_string()])?, false)?;
+            return Ok((BTreeMap::from([(target, package.to_path_buf())]), Vec::new()));
+        }
         let target = route_hub_name(filename)?;
         let mut planned = BTreeMap::new();
         planned.insert(target, package.to_path_buf());
@@ -2495,17 +2529,37 @@ fn stage_hub_package(
         .map_err(|e| ViseError::hub(format!("Invalid mod archive '{}': {}", filename, e)))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|e| ViseError::hub(format!("Invalid mod archive '{}': {}", filename, e)))?;
-    let (entries, skipped_files) = plan_mod_archive(
-        &mut archive,
-        filename,
-        MAX_MOD_ARCHIVE_ENTRIES,
-        MAX_HUB_UNCOMPRESSED_BYTES,
-    )?;
+    let (entries, skipped_files) = if let Some(cfg) = config {
+        let plan = crate::mods::plan_with_config(
+            &mut archive, filename, None, MAX_MOD_ARCHIVE_ENTRIES, MAX_HUB_UNCOMPRESSED_BYTES, Some(cfg),
+        )?;
+        let mut entries = Vec::with_capacity(plan.entries.len());
+        for entry in plan.entries {
+            let source = match (entry.zip_index, entry.content) {
+                (Some(index), _) => PlannedSource::ZipIndex(index),
+                (None, Some(bytes)) => PlannedSource::Generated(bytes),
+                _ => return Err(ViseError::hub("Invalid archive plan.")),
+            };
+            entries.push(PlannedEntry {
+                dest: entry.dest,
+                source,
+                is_metadata_only: entry.is_metadata_only,
+            });
+        }
+        (entries, plan.skipped_files)
+    } else {
+        plan_mod_archive(
+            &mut archive,
+            filename,
+            MAX_MOD_ARCHIVE_ENTRIES,
+            MAX_HUB_UNCOMPRESSED_BYTES,
+        )?
+    };
 
     let mut planned: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut remaining_bytes = MAX_HUB_UNCOMPRESSED_BYTES;
     for entry in entries {
-        let name = route_hub_name(&entry.dest)?;
+        let name = validate_destination(&entry.dest, false, config.is_some_and(|cfg| cfg.allow_exe))?;
         let dest = stage_dir.join(planned.len().to_string());
         let mut out = OpenOptions::new()
             .write(true)
@@ -2698,7 +2752,8 @@ pub fn install_hub_package(
 
     fs::create_dir_all(runner_dir)?;
     let stage = tempfile::tempdir_in(runner_dir)?;
-    let (planned, skipped_files) = stage_hub_package(package_path, file_name, stage.path())?;
+    let config = install_config(item)?;
+    let (planned, skipped_files) = stage_hub_package(package_path, file_name, stage.path(), config.as_ref())?;
 
     let mut hashes = BTreeMap::new();
     for (name, staged_path) in &planned {
@@ -3089,6 +3144,26 @@ mod tests {
         assert!(!runner.join("plugins/.disabled/BetterExhaust.asi").exists());
         assert!(!runner.join("plugins/locales").exists());
         assert!(runner.join("plugins").is_dir());
+    }
+
+    #[test]
+    fn configured_helper_survives_hub_update_and_uninstall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("shops.zip");
+        fs::write(&archive, make_zip_bytes(&[("esconvert.exe", b"helper")])).unwrap();
+        let item = json!({
+            "slug": "shops", "file_name": "shops.zip", "latest_version":"1",
+            "versions":[{"version":"1", "install_config":{
+                "schema":"vise.install_config.v1", "layout":"plugins_root", "allow_exe":true
+            }}]
+        });
+        let root = tmp.path().join("runner");
+        for _ in 0..2 {
+            install_hub_package(&root, &item, &archive).unwrap();
+            assert!(root.join("plugins/esconvert.exe").is_file());
+        }
+        uninstall_hub_mod(&root, "shops").unwrap();
+        assert!(!root.join("plugins/esconvert.exe").exists());
     }
 
     #[test]
