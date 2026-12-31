@@ -2297,6 +2297,12 @@ select.ctrl-input.ctrl-xs {
   color: var(--warn);
   overflow-wrap: anywhere;
 }
+.pref-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 :lang(zh) .nav-tab,
 :lang(zh) .ob-kicker,
 :lang(zh) .hero-kicker,
@@ -2339,6 +2345,7 @@ select.ctrl-input.ctrl-xs {
 [dir="rtl"] .path-copy-btn,
 [dir="rtl"] .library-path,
 [dir="rtl"] #pref-game-path,
+[dir="rtl"] #pref-download-path,
 [dir="rtl"] #hub-source,
 [dir="rtl"] code {
   direction: ltr;
