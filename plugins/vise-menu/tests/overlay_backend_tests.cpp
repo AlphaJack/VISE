@@ -276,7 +276,7 @@ void test_core_hook_decision() {
           FollowCoreStep::wait);
     CHECK(decide_core_hook(CoreHookAnswer::unknown, true, true, core_hook_answer_limit_ms) ==
           FollowCoreStep::use_window);
-    CHECK(core_hook_answer_limit_ms == 3000u);
+    static_assert(core_hook_answer_limit_ms == 3000u);
 }
 
 void test_in_process_proof() {
@@ -288,7 +288,7 @@ void test_in_process_proof() {
     CHECK(decide_in_process_proof(0u, in_process_proof_limit_ms) == InProcessProof::failed);
     CHECK(decide_in_process_proof(1u, 0u) == InProcessProof::proven);
     CHECK(decide_in_process_proof(1u, in_process_proof_limit_ms) == InProcessProof::proven);
-    CHECK(in_process_proof_limit_ms == 5000u);
+    static_assert(in_process_proof_limit_ms == 5000u);
 }
 
 void test_automatic_policy_stays_off_next_to_frame_generation(Game& game) {
