@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <map>
@@ -620,6 +621,8 @@ public:
     std::unordered_map<uint32_t, vise_vfs::StreamAssetMeta> rpf_assets{};
     std::unordered_map<uint64_t, ExistingSlotSpec> existing_slots{};
     std::map<std::pair<uint32_t, uint64_t>, ExistingSlotSpec> existing_slots_64{};
+    // Runs once, at the next find_existing_slot: something another thread does meanwhile.
+    std::function<void()> before_find_existing_slot{};
 
     std::vector<uint32_t> registered_handles{};
     std::vector<uint32_t> map_types_requests{};
@@ -712,6 +715,11 @@ public:
                             uint64_t hash64,
                             uint32_t& out_local_idx,
                             uint32_t& out_str_index) override {
+        if (before_find_existing_slot) {
+            const auto once = std::move(before_find_existing_slot);
+            before_find_existing_slot = nullptr;
+            once();
+        }
         if (hash32 == 0u && hash64 != 0u) {
             const auto it64 = existing_slots_64.find({file_type_id, hash64});
             if (it64 == existing_slots_64.end()) {
@@ -1146,20 +1154,73 @@ void test_like_donor_texture_list() {
               "the replacement keeps its stock list, not the donor's");
     }
     {
-        // A donor that never comes: one line after kDonorTries syncs.
+        // The stock entry mounts while a retry is in flight (taken off the queue, on the
+        // title thread): the retry neither commits the donor's list nor queues itself again.
+        constexpr uint32_t stock = 0x00050031u;
+        int stock_token = 0;
+        for (const bool donor_there : {true, false}) {
+            StreamIndex index;
+            MockStreamBackend backend;
+            setup(index, backend, true);
+            StreamRouter router(&index, &backend);
+            check(router.sync_pending().addons_registered == 1u && index.has_deferred_donors(), "the donor waits");
+            backend.rpf_assets[stock] = StreamAssetMeta{kFragmentType, 0x31u, 0x32ULL, true, 0x2Fu};
+            backend.texture_lists[stock] = &stock_token;
+            if (donor_there) {
+                backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, like_joaat("blista"))] = {
+                    true, 9u, 700u, false};
+                backend.handles_by_slot[700u] = donor_handle;
+            }
+            bool intercepted = false;
+            backend.before_find_existing_slot = [&] {
+                uint32_t slot = kInvalidStrIndex;
+                intercepted = router.on_register_streaming_file(stock, slot);
+            };
+            (void)router.sync_pending();
+            check(intercepted && backend.preserved_texture_lists.size() == 1u &&
+                      backend.preserved_texture_lists[0].stock_handle == stock &&
+                      backend.preserved_texture_lists[0].collection == &stock_token && !index.has_deferred_donors(),
+                  donor_there ? "a retry in flight does not commit the donor's list after a mount intercept"
+                              : "a retry in flight is not queued again after a mount intercept");
+        }
+    }
+    {
+        // A cancel does not reach a request made after it (the add-on registered again).
+        StreamIndex index;
+        const DeferredDonor before{path, kFragmentType, 40u, 5000u, 0u, index.texture_donor_cancels(path)};
+        index.cancel_texture_donor(path);
+        const DeferredDonor after{path, kFragmentType, 40u, 5000u, 0u, index.texture_donor_cancels(path)};
+        bool committed = false;
+        check(!index.commit_texture_donor(before, [&] { committed = true; }) && !committed,
+              "a request made before a cancel is not committed");
+        index.defer_texture_donor(before);
+        check(!index.has_deferred_donors(), "nor queued again");
+        check(index.commit_texture_donor(after, [&] { committed = true; }) && committed,
+              "a request made after it is");
+        index.defer_texture_donor(after);
+        check(index.has_deferred_donors(), "and queued");
+    }
+    {
+        // A donor that never comes: tried through sync kDonorTries, then one line.
         StreamIndex index;
         MockStreamBackend backend;
         std::vector<Logged> logged;
         setup(index, backend, true);
         StreamRouter router(&index, &backend, collect, &logged);
-        for (uint32_t i = 0u; i < kDonorTries + 1u; ++i) {
+        const auto errors = [&] {
+            return std::count_if(logged.begin(), logged.end(), [](const Logged& l) {
+                return l.kind == StreamEventKind::SyncError && l.detail.find("not taken") != std::string::npos;
+            });
+        };
+        for (uint32_t i = 0u; i + 1u < kDonorTries; ++i) {
             (void)router.sync_pending();
         }
-        const auto errors = std::count_if(logged.begin(), logged.end(), [](const Logged& l) {
-            return l.kind == StreamEventKind::SyncError && l.detail.find("not taken") != std::string::npos;
-        });
-        check(errors == 1 && !index.has_deferred_donors() && backend.preserved_texture_lists.empty(),
-              "a donor that never comes is given up with one line");
+        check(errors() == 0 && index.has_deferred_donors(), "a donor is still tried after kDonorTries - 1 syncs");
+        (void)router.sync_pending();
+        check(errors() == 1 && !index.has_deferred_donors(), "and given up with one line at sync kDonorTries");
+        (void)router.sync_pending();
+        check(errors() == 1 && !index.has_deferred_donors() && backend.preserved_texture_lists.empty(),
+              "the line is not repeated");
     }
     {
         // A donor replaced by a loose file has no archive handle: no list, one line.
