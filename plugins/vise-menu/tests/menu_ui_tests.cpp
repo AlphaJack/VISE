@@ -8337,6 +8337,12 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         ui.filter_backspace();
         ui.filter_push_char('A');
         CHECK(ui.text_input_text() == "0x2C99A");
+        // Multi-byte UTF-8 text prompts pop one whole codepoint on backspace.
+        ui.filter_push_utf8("\xD0\x81\xD0\xB6"); // "Ёж"
+        ui.filter_backspace();
+        CHECK(ui.text_input_text() == "0x2C99A\xD0\x81");
+        ui.filter_backspace();
+        CHECK(ui.text_input_text() == "0x2C99A");
 
         // Headless ImGui render while text input prompt bar is active.
         IMGUI_CHECKVERSION();
