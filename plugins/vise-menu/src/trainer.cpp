@@ -729,6 +729,12 @@ std::string resolve_weapon_display_name(uint32_t key, std::string_view hint = {}
     return buf;
 }
 
+struct PendingAttachmentCancel {
+    uint32_t weapon_key = 0u;
+    uint32_t item_hash = 0u;
+    uint16_t ticks_left = 60u;
+};
+
 struct WeaponAttachmentRestorer {
     using ChildSubmitFn = bool (*)(vise::NativeHandle ped,
                                    const uint64_t parent_guid[2],
@@ -738,11 +744,13 @@ struct WeaponAttachmentRestorer {
 
     vise::NativeHandle ped{};
     std::vector<WeaponAttachmentJob> pending;
+    std::vector<PendingAttachmentCancel> pending_cancels;
     std::size_t next_job_index = 0u;
     ChildSubmitFn submit_fn = &scarlett::submit_inventory_child_item;
 
     void clear_pending() noexcept {
         pending.clear();
+        pending_cancels.clear();
         next_job_index = 0u;
         ped = {};
     }
@@ -753,29 +761,71 @@ struct WeaponAttachmentRestorer {
         }
     }
 
-    void cancel_weapon(uint32_t weapon_key) noexcept {
+    void record_pending_cancel(uint32_t weapon_key, uint32_t item_hash) {
+        if (weapon_key == 0u || item_hash == 0u) {
+            return;
+        }
+        for (auto& c : pending_cancels) {
+            if (c.weapon_key == weapon_key && c.item_hash == item_hash) {
+                c.ticks_left = 60u;
+                return;
+            }
+        }
+        pending_cancels.push_back(PendingAttachmentCancel{weapon_key, item_hash, 60u});
+    }
+
+    void clear_pending_cancel(uint32_t weapon_key, uint32_t item_hash) noexcept {
+        std::erase_if(pending_cancels, [&](const PendingAttachmentCancel& c) noexcept {
+            return c.weapon_key == weapon_key && (item_hash == 0u || c.item_hash == item_hash);
+        });
+    }
+
+    // Cancels all pending attachment jobs for weapon_key and tracks any already-submitted
+    // in-flight grants so they are unequipped if they arrive late. Returns true if any
+    // in-flight item was cancelled.
+    bool cancel_weapon(uint32_t weapon_key) {
+        bool had_submitted = false;
+        for (const auto& job : pending) {
+            if (job.weapon_key != weapon_key) {
+                continue;
+            }
+            for (const auto& st : job.items) {
+                if (st.submitted && !st.done) {
+                    record_pending_cancel(weapon_key, st.spec.item_hash);
+                    had_submitted = true;
+                }
+            }
+        }
         std::erase_if(pending, [&](const WeaponAttachmentJob& job) noexcept {
             return job.weapon_key == weapon_key;
         });
+        return had_submitted;
     }
 
     // Removes a single attachment item (or any pending item sharing slot_hash)
     // from an in-flight restore job without canceling unrelated attachments.
-    void cancel_attachment(uint32_t weapon_key, uint32_t item_hash, uint32_t slot_hash = 0u) noexcept {
+    // Returns true if an in-flight grant for this item was cancelled.
+    bool cancel_attachment(uint32_t weapon_key, uint32_t item_hash, uint32_t slot_hash = 0u) {
+        bool had_submitted = false;
         for (auto& job : pending) {
             if (job.weapon_key != weapon_key) {
                 continue;
             }
-            std::erase_if(job.items, [&](const WeaponAttachmentItemState& st) noexcept {
-                if (item_hash != 0u && st.spec.item_hash == item_hash) {
-                    return true;
+            std::erase_if(job.items, [&](const WeaponAttachmentItemState& st) {
+                const bool match =
+                    (item_hash != 0u && st.spec.item_hash == item_hash) ||
+                    (is_specific_attachment_slot(slot_hash) && st.spec.slot_hash == slot_hash);
+                if (match && st.submitted && !st.done) {
+                    record_pending_cancel(weapon_key, st.spec.item_hash);
+                    had_submitted = true;
                 }
-                return is_specific_attachment_slot(slot_hash) && st.spec.slot_hash == slot_hash;
+                return match;
             });
         }
         std::erase_if(pending, [](const WeaponAttachmentJob& job) noexcept {
             return job.items.empty();
         });
+        return had_submitted;
     }
 
     // Appends a single attachment to an existing job for weapon_key (or creates
@@ -796,6 +846,7 @@ struct WeaponAttachmentRestorer {
             submit_fn = keep_fn;
             ped = owner;
         }
+        clear_pending_cancel(weapon_key, att.item_hash);
         for (auto& existing : pending) {
             if (existing.weapon_key != weapon_key) {
                 continue;
@@ -831,6 +882,7 @@ struct WeaponAttachmentRestorer {
             submit_fn = keep_fn;
             ped = owner;
         }
+        clear_pending_cancel(weapon_key, 0u);
         if (reselect_when_done) {
             clear_reselect_flags();
         }
@@ -855,11 +907,12 @@ struct WeaponAttachmentRestorer {
                                     vise::NativeHandle current_ped,
                                     AmmoRefills& ammo) {
         WeaponAttachmentStepResult result{};
-        if (pending.empty()) {
+        if (pending.empty() && pending_cancels.empty()) {
             return result;
         }
         if (!current_ped.valid() || current_ped != ped) {
             pending.clear();
+            pending_cancels.clear();
             ped = {};
             return result;
         }
@@ -867,6 +920,50 @@ struct WeaponAttachmentRestorer {
         const uint32_t current = current_weapon_key(inv, ped);
         const int32_t inv_id =
             inv.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
+
+        // Clean up any in-flight attachment grants that arrived after the user
+        // toggled them OFF or ran Strip All before AddItemTx completed.
+        if (!pending_cancels.empty() && inv_id != -1 && inv_id != 0) {
+            for (auto& c : pending_cancels) {
+                uint64_t wguid[2]{};
+                if (scarlett::resolve_ped_weapon_guid(
+                        inv, ped, inv_id, c.weapon_key, current == c.weapon_key, wguid)) {
+                    alignas(16) uint64_t child_guid[4]{};
+                    bool worn = false;
+                    if (scarlett::find_inventory_child_guid(
+                            inv, inv_id, wguid, c.item_hash, child_guid, &worn)) {
+                        if (worn) {
+                            (void)scarlett::set_wardrobe_guid_equipped(
+                                inv, inv_id, child_guid, false, kWeaponAttachmentAddReason);
+                        }
+                        (void)scarlett::remove_weapon_object_components(
+                            inv, ped, inv_id, wguid, current == c.weapon_key, {c.item_hash});
+                        result.any_completed = true;
+                        c.ticks_left = 0u;
+                        continue;
+                    }
+                }
+                if (c.ticks_left > 0u) {
+                    --c.ticks_left;
+                }
+            }
+            std::erase_if(pending_cancels, [](const PendingAttachmentCancel& c) noexcept {
+                return c.ticks_left == 0u;
+            });
+        } else if (!pending_cancels.empty()) {
+            for (auto& c : pending_cancels) {
+                if (c.ticks_left > 0u) {
+                    --c.ticks_left;
+                }
+            }
+            std::erase_if(pending_cancels, [](const PendingAttachmentCancel& c) noexcept {
+                return c.ticks_left == 0u;
+            });
+        }
+
+        if (pending.empty()) {
+            return result;
+        }
         if (inv_id == -1 || inv_id == 0) {
             for (auto& job : pending) {
                 if (job.ticks_left > 0u && --job.ticks_left == 0u) {
@@ -874,7 +971,9 @@ struct WeaponAttachmentRestorer {
                     const bool obj_ok =
                         scarlett::apply_weapon_object_components(
                             inv, ped, inv_id, job.weapon_guid, current == job.weapon_key, hashes);
-                    if (!obj_ok) {
+                    if (obj_ok) {
+                        result.any_completed = true;
+                    } else {
                         const std::string name =
                             resolve_weapon_display_name(job.weapon_key, job.display_name);
                         result.failed_weapons.push_back(name);
@@ -917,7 +1016,9 @@ struct WeaponAttachmentRestorer {
                         const bool obj_ok =
                             scarlett::apply_weapon_object_components(
                                 inv, ped, inv_id, job.weapon_guid, live_current == job.weapon_key, hashes);
-                        if (!obj_ok) {
+                        if (obj_ok) {
+                            result.any_completed = true;
+                        } else {
                             const std::string name =
                                 resolve_weapon_display_name(job.weapon_key, job.display_name);
                             result.failed_weapons.push_back(name);
@@ -7744,7 +7845,8 @@ void Trainer::refresh_weapon_customizer_snapshot(vise::NativeHandle ped) {
 void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
                                                uint32_t slot_hash,
                                                bool enable,
-                                               const std::string& label) {
+                                               const std::string& label,
+                                               uint32_t expected_weapon_key) {
     if (!inv_.ready() || item_hash == 0u) {
         notify("Natives unavailable");
         return;
@@ -7766,13 +7868,22 @@ void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
         notify("Hold a firearm to customize attachments");
         return;
     }
+    if (expected_weapon_key != 0u && snap.weapon_key != expected_weapon_key) {
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            weapon_customizer_ = std::move(snap);
+        }
+        notify("Weapon changed — refreshed");
+        return;
+    }
 
     const int32_t inv_id =
         inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
     const bool has_inv = (inv_id != -1 && inv_id != 0);
 
-    auto remove_single = [&](uint32_t rem_hash, uint32_t rem_slot) {
-        runtime_ext_->weapon_attachments.cancel_attachment(snap.weapon_key, rem_hash, rem_slot);
+    auto remove_single = [&](uint32_t rem_hash, uint32_t rem_slot) -> bool {
+        const bool cancelled_in_flight =
+            runtime_ext_->weapon_attachments.cancel_attachment(snap.weapon_key, rem_hash, rem_slot);
         bool found_child = false;
         int32_t unequip_tx = 0;
         if (has_inv && snap.has_guid) {
@@ -7788,6 +7899,7 @@ void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
         }
         const bool obj_removed = scarlett::remove_weapon_object_components(
             inv_, ped, inv_id, snap.weapon_guid, true, {rem_hash});
+        const bool unequip_ok = found_child && scarlett::is_valid_inventory_tx(unequip_tx);
         char rbuf[192]{};
         std::snprintf(rbuf, sizeof(rbuf),
                       "[vise-menu] Remove attachment 0x%08X (slot=0x%08X): found_guid=%d unequip_tx=0x%08X obj_removed=%d",
@@ -7797,6 +7909,7 @@ void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
                       static_cast<unsigned>(unequip_tx),
                       obj_removed ? 1 : 0);
         log(VISE_LOG_INFO, rbuf);
+        return unequip_ok || obj_removed || cancelled_in_flight;
     };
 
     if (enable) {
@@ -7825,7 +7938,7 @@ void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
         // Unequip & detach any active sibling sharing this exact attachment slot.
         const auto conflicts = collect_conflicting_slot_mods(snap, item_hash, slot_hash);
         for (const auto& c : conflicts) {
-            remove_single(c.item_hash, c.slot_hash);
+            (void)remove_single(c.item_hash, c.slot_hash);
         }
 
         // Queue inventory grant/equip + live CWeaponObject sync via the hardened restorer.
@@ -7837,7 +7950,7 @@ void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
             inv_, ped, inv_id, snap.weapon_guid, true, {item_hash});
 
         // Optimistically flip local snapshot state so the toggle pill stays ON while
-        // the async AddItemTx/equip job finishes (dirty flag is set on job completion).
+        // the async AddItemTx/equip job finishes (deferred verify runs on job completion).
         for (auto& opt : snap.options) {
             if (opt.item_hash == item_hash) {
                 opt.worn = true;
@@ -7854,14 +7967,17 @@ void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
         }
         return;
     } else {
-        remove_single(item_hash, slot_hash);
-        for (auto& opt : snap.options) {
-            if (opt.item_hash == item_hash) {
-                opt.worn = false;
-                opt.mounted = false;
+        if (remove_single(item_hash, slot_hash)) {
+            for (auto& opt : snap.options) {
+                if (opt.item_hash == item_hash) {
+                    opt.worn = false;
+                    opt.mounted = false;
+                }
             }
+            notify("Removed: " + label);
+        } else {
+            notify("Could not remove: " + label);
         }
-        notify("Removed: " + label);
     }
 
     {
@@ -7872,7 +7988,7 @@ void Trainer::toggle_current_weapon_attachment(uint32_t item_hash,
     }
 }
 
-void Trainer::strip_current_weapon_attachments() {
+void Trainer::strip_current_weapon_attachments(uint32_t expected_weapon_key) {
     if (!inv_.ready()) {
         notify("Natives unavailable");
         return;
@@ -7891,34 +8007,63 @@ void Trainer::strip_current_weapon_attachments() {
         notify("Hold a firearm to strip attachments");
         return;
     }
+    if (expected_weapon_key != 0u && snap.weapon_key != expected_weapon_key) {
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            weapon_customizer_ = std::move(snap);
+        }
+        notify("Weapon changed — refreshed");
+        return;
+    }
 
-    runtime_ext_->weapon_attachments.cancel_weapon(snap.weapon_key);
+    const bool cancelled_in_flight =
+        runtime_ext_->weapon_attachments.cancel_weapon(snap.weapon_key);
     const int32_t inv_id =
         inv_.call<int32_t>(natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED, ped);
     const bool has_inv = (inv_id != -1 && inv_id != 0);
 
     std::vector<uint32_t> to_remove;
-    for (auto& opt : snap.options) {
+    std::vector<std::size_t> active_indices;
+    std::vector<bool> unequip_succeeded;
+    for (std::size_t i = 0u; i < snap.options.size(); ++i) {
+        const auto& opt = snap.options[i];
         if (!opt.active()) {
             continue;
         }
         to_remove.push_back(opt.item_hash);
+        active_indices.push_back(i);
+        bool tx_ok = false;
         if (has_inv && snap.has_guid) {
             alignas(16) uint64_t child_guid[4]{};
             if (scarlett::find_inventory_child_guid(
                     inv_, inv_id, snap.weapon_guid, opt.item_hash, child_guid)) {
-                (void)scarlett::set_wardrobe_guid_equipped(
+                const int32_t unequip_tx = scarlett::set_wardrobe_guid_equipped(
                     inv_, inv_id, child_guid, false, kWeaponAttachmentAddReason);
+                tx_ok = scarlett::is_valid_inventory_tx(unequip_tx);
             }
         }
-        opt.worn = false;
-        opt.mounted = false;
+        unequip_succeeded.push_back(tx_ok);
     }
     if (!to_remove.empty()) {
-        (void)scarlett::remove_weapon_object_components(
+        const bool obj_removed = scarlett::remove_weapon_object_components(
             inv_, ped, inv_id, snap.weapon_guid, true, to_remove);
-        notify("Stripped " + std::to_string(to_remove.size()) + " attachment(s) from " +
-               snap.weapon_name);
+        std::size_t removed_count = 0u;
+        for (std::size_t k = 0u; k < active_indices.size(); ++k) {
+            if (unequip_succeeded[k] || obj_removed || cancelled_in_flight) {
+                auto& opt = snap.options[active_indices[k]];
+                opt.worn = false;
+                opt.mounted = false;
+                ++removed_count;
+            }
+        }
+        if (removed_count > 0u) {
+            notify("Stripped " + std::to_string(removed_count) + " attachment(s) from " +
+                   snap.weapon_name);
+        } else {
+            notify("Could not strip attachments from " + snap.weapon_name);
+        }
+    } else if (cancelled_in_flight) {
+        notify("Cancelled pending attachments on " + snap.weapon_name);
     } else {
         notify("No active attachments on " + snap.weapon_name);
     }
@@ -17869,6 +18014,7 @@ MenuPage Trainer::build_weapon_customizer_page() {
     }
 
     const std::size_t active_count = count_active_weapon_mods(snap);
+    const uint32_t displayed_weapon_key = snap.weapon_key;
     const std::string short_weapon = compact_weapon_badge(snap.weapon_name, 18u);
     p.subtitle = short_weapon + " (" + std::to_string(active_count) + " ON)";
 
@@ -17879,9 +18025,9 @@ MenuPage Trainer::build_weapon_customizer_page() {
     p.rows.push_back(make_action(
         "Strip All",
         "Remove all active mods from " + snap.weapon_name + ".",
-        [this]() {
-            enqueue([this]() {
-                strip_current_weapon_attachments();
+        [this, displayed_weapon_key]() {
+            enqueue([this, displayed_weapon_key]() {
+                strip_current_weapon_attachments(displayed_weapon_key);
             });
         },
         active_count > 0u ? (std::to_string(active_count) + " ON") : "Stock"));
@@ -17927,9 +18073,10 @@ MenuPage Trainer::build_weapon_customizer_page() {
                 opt_name,
                 desc,
                 opt.active(),
-                [this, item_hash, slot_hash, opt_name](bool v) {
-                    enqueue([this, item_hash, slot_hash, v, opt_name]() {
-                        toggle_current_weapon_attachment(item_hash, slot_hash, v, opt_name);
+                [this, item_hash, slot_hash, opt_name, displayed_weapon_key](bool v) {
+                    enqueue([this, item_hash, slot_hash, v, opt_name, displayed_weapon_key]() {
+                        toggle_current_weapon_attachment(
+                            item_hash, slot_hash, v, opt_name, displayed_weapon_key);
                     });
                 }));
         }

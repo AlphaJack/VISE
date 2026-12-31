@@ -1544,8 +1544,9 @@ private:
                               std::vector<WeaponAttachment> attachments = {});
     void refresh_weapon_customizer_snapshot(vise::NativeHandle ped);
     void toggle_current_weapon_attachment(uint32_t item_hash, uint32_t slot_hash,
-                                          bool enable, const std::string& label);
-    void strip_current_weapon_attachments();
+                                          bool enable, const std::string& label,
+                                          uint32_t expected_weapon_key = 0u);
+    void strip_current_weapon_attachments(uint32_t expected_weapon_key = 0u);
     using InventoryChildSubmitFn = bool (*)(vise::NativeHandle ped,
                                             const uint64_t parent_guid[2],
                                             uint32_t item_hash,

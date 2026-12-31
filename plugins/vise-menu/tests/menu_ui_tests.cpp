@@ -19293,6 +19293,9 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
                 if (w.guid[0] == g[0] && w.guid[1] == g[1]) return &w;
                 for (auto& c : w.children) {
                     if (c.guid[0] == g[0] && c.guid[1] == g[1]) return &c;
+                    for (auto& gc : c.children) {
+                        if (gc.guid[0] == g[0] && gc.guid[1] == g[1]) return &gc;
+                    }
                 }
             }
             return nullptr;
@@ -19864,6 +19867,58 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     TrainerTestAccess::apply_loadout_preset(trainer, five_att_preset);
     trainer.on_script_tick(0.016); // single tick with 5 missing attachments whose submit fails
     CHECK(s_failed_submit_calls == static_cast<int>(kMaxWeaponAttachmentGrantsPerTick));
+
+    // 12. Depth-2 weapon -> receiver (0x8FC3C407) -> suppressor capture & restore:
+    //     Save Loadout must capture nested suppressor + slot, exclude the receiver container,
+    //     and restore the suppressor under the destination weapon's receiver child GUID.
+    TrainerTestAccess::set_inventory_child_submit_fn(trainer, submit_child_mock);
+    constexpr uint32_t kKloseReceiver = 0x8926A49Bu;
+    mock.jason.weapons.clear();
+    {
+        InvItemRec klose{{0x1101u, 0xA1u}, kKlose, {0u, 0u}, 0u, true, {}};
+        InvItemRec recv{{0x1190u, 0xA1u}, kKloseReceiver, {0x1101u, 0xA1u}, kWeaponReceiverSlotHash, true, {}};
+        recv.children.push_back({{0x1191u, 0xA1u}, kPistolSupp, {0x1190u, 0xA1u}, kSlotMuzzle, true, {}});
+        klose.children.push_back(std::move(recv));
+        mock.jason.weapons.push_back(std::move(klose));
+        mock.jason.active_weapon = kKlose;
+    }
+    mock.lucia.weapons.clear();
+    {
+        InvItemRec dst_klose{{0x2101u, 0xB2u}, kKlose, {0u, 0u}, 0u, true, {}};
+        dst_klose.children.push_back(
+            {{0x2190u, 0xB2u}, kKloseReceiver, {0x2101u, 0xB2u}, kWeaponReceiverSlotHash, true, {}});
+        mock.lucia.weapons.push_back(std::move(dst_klose));
+        mock.lucia.active_weapon = kKlose;
+    }
+    mock.current_player_ped = mock.jason.ped;
+    TrainerTestAccess::save_current_weapon_loadout(trainer, mock.jason.ped);
+    const auto nested_saved = trainer.saved_weapon_loadout_entries_snapshot();
+    CHECK(nested_saved.size() == 1u);
+    if (nested_saved.size() == 1u) {
+        CHECK(nested_saved[0].weapon_key == kKlose);
+        CHECK(nested_saved[0].attachments.size() == 1u);
+        if (nested_saved[0].attachments.size() == 1u) {
+            CHECK(nested_saved[0].attachments[0] == (WeaponAttachment{kPistolSupp, kSlotMuzzle}));
+        }
+    }
+    mock.submitted.clear();
+    mock.current_player_ped = mock.lucia.ped;
+    TrainerTestAccess::apply_saved_weapon_loadout(trainer, mock.lucia.ped);
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped); // submits under receiver GUID 0x2190
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped); // equips nested child
+    CHECK(mock.submitted.size() == 1u);
+    if (mock.submitted.size() == 1u) {
+        CHECK(mock.submitted[0].item_hash == kPistolSupp);
+        CHECK(mock.submitted[0].slot_hash == kSlotMuzzle);
+        CHECK(mock.submitted[0].parent_guid[0] == 0x2190u);
+    }
+    CHECK(mock.lucia.weapons[0].children.size() == 1u);
+    CHECK(mock.lucia.weapons[0].children[0].children.size() == 1u);
+    if (!mock.lucia.weapons[0].children.empty() &&
+        !mock.lucia.weapons[0].children[0].children.empty()) {
+        const auto& restored = mock.lucia.weapons[0].children[0].children[0];
+        CHECK(restored.item_hash == kPistolSupp && restored.slot_hash == kSlotMuzzle && restored.worn);
+    }
 
     s_active_mock = nullptr;
     trainer.shutdown_restore();

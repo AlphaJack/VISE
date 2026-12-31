@@ -254,11 +254,66 @@ struct WeaponModCategoryGroup {
     std::vector<std::size_t> option_indices{};
 };
 
+// Counts UTF-8 codepoints (ignoring continuation bytes 10xxxxxx).
+[[nodiscard]] inline std::size_t utf8_codepoint_count(std::string_view text) noexcept {
+    std::size_t count = 0u;
+    for (unsigned char c : text) {
+        if ((c & 0xC0u) != 0x80u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// Truncates UTF-8 text to at most max_chars codepoints without ever splitting
+// a multibyte character, preferring a word boundary for ASCII phrases.
+[[nodiscard]] inline std::string truncate_utf8_display(std::string_view text,
+                                                       std::size_t max_chars) {
+    if (max_chars < 5u || utf8_codepoint_count(text) <= max_chars) {
+        return std::string(text);
+    }
+    const std::size_t keep_cp = max_chars - 3u;
+    std::size_t cp = 0u;
+    std::size_t cut_byte = 0u;
+    std::size_t last_space_byte = std::string_view::npos;
+    std::size_t last_space_cp = 0u;
+    while (cut_byte < text.size() && cp < keep_cp) {
+        const unsigned char b = static_cast<unsigned char>(text[cut_byte]);
+        std::size_t char_len = 1u;
+        if ((b & 0xE0u) == 0xC0u) {
+            char_len = 2u;
+        } else if ((b & 0xF0u) == 0xE0u) {
+            char_len = 3u;
+        } else if ((b & 0xF8u) == 0xF0u) {
+            char_len = 4u;
+        }
+        if (cut_byte + char_len > text.size()) {
+            break;
+        }
+        if (char_len == 1u && text[cut_byte] == ' ') {
+            last_space_byte = cut_byte;
+            last_space_cp = cp;
+        }
+        cut_byte += char_len;
+        ++cp;
+    }
+    if (!(cut_byte < text.size() && text[cut_byte] == ' ') &&
+        last_space_byte != std::string_view::npos && last_space_cp >= keep_cp / 2u) {
+        cut_byte = last_space_byte;
+    }
+    std::string out(text.substr(0u, cut_byte));
+    while (!out.empty() && (out.back() == ' ' || out.back() == '-' || out.back() == '/')) {
+        out.pop_back();
+    }
+    out += "...";
+    return out;
+}
+
 // Sanitizes a game-resolved weapon attachment or category label for compact menu
 // rows and section headers:
 //   - Rejects control prompts / help text (e.g. "Toggle view with ~INPUT_...~").
 //   - Strips benign Rockstar inline markup tags (~s~, ~w~, ~n~, etc.).
-//   - Collapses whitespace and truncates cleanly at a word boundary when over max_chars.
+//   - Collapses whitespace and truncates cleanly at a UTF-8 / word boundary.
 // Returns empty string when the raw string is not a valid display name.
 [[nodiscard]] inline std::string sanitize_weapon_mod_label(std::string_view raw,
                                                            std::size_t max_chars = 26u) {
@@ -349,23 +404,11 @@ struct WeaponModCategoryGroup {
     };
     if (starts_ci("press ") || starts_ci("hold ") || starts_ci("use ") ||
         starts_ci("toggle ") || cleaned.find(". ") != std::string::npos ||
-        cleaned.size() >= 56u) {
+        utf8_codepoint_count(cleaned) >= 56u) {
         return {};
     }
 
-    if (max_chars >= 5u && cleaned.size() > max_chars) {
-        const std::size_t keep = max_chars - 3u;
-        std::size_t cut = cleaned.rfind(' ', keep);
-        if (cut == std::string::npos || cut < keep / 2u) {
-            cut = keep;
-        }
-        cleaned.resize(cut);
-        while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '-' || cleaned.back() == '/')) {
-            cleaned.pop_back();
-        }
-        cleaned += "...";
-    }
-    return cleaned;
+    return truncate_utf8_display(cleaned, max_chars);
 }
 
 // Compacts a weapon name for narrow right-side badges and headers so long gun
@@ -376,20 +419,12 @@ struct WeaponModCategoryGroup {
     if (!out.empty()) {
         return out;
     }
-    // Fallback simple trim/cap if the weapon name was long but still valid.
+    // Fallback simple trim + UTF-8-safe cap if the weapon name was long but still valid.
     std::size_t lo = 0u;
     std::size_t hi = weapon_name.size();
     while (lo < hi && weapon_name[lo] == ' ') ++lo;
     while (hi > lo && weapon_name[hi - 1u] == ' ') --hi;
-    std::string trimmed(weapon_name.substr(lo, hi - lo));
-    if (max_chars >= 5u && trimmed.size() > max_chars) {
-        trimmed.resize(max_chars - 3u);
-        while (!trimmed.empty() && trimmed.back() == ' ') {
-            trimmed.pop_back();
-        }
-        trimmed += "...";
-    }
-    return trimmed;
+    return truncate_utf8_display(weapon_name.substr(lo, hi - lo), max_chars);
 }
 
 // Short human-friendly fallback category title from verified 1.0.2.1 slot hashes.

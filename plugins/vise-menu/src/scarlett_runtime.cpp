@@ -6324,14 +6324,21 @@ WeaponCustomizerSnapshot inspect_current_weapon_customizer(const natives::Invoke
 
                 std::vector<CachedModDef> defs;
                 std::unordered_set<uint32_t> seen_defs;
+                bool scan_ok = true;
                 for (const auto& cand : catalog) {
                     if (cand.item_hash == 0u || cand.item_hash == weapon_key ||
                         cand.item_hash == receiver_key) {
                         continue;
                     }
-                    const uint32_t slot = inv.call<uint32_t>(
-                        natives::hash::ITEMDATABASE_GET_DEFAULT_ITEM_SLOT,
-                        cand.item_hash, receiver_key, uint32_t{0u});
+                    vise::NativeCall slot_nc{};
+                    slot_nc.push_u32(cand.item_hash);
+                    slot_nc.push_u32(receiver_key);
+                    slot_nc.push_u32(0u);
+                    if (!inv.call_raw(natives::hash::ITEMDATABASE_GET_DEFAULT_ITEM_SLOT, slot_nc)) {
+                        scan_ok = false;
+                        break;
+                    }
+                    const uint32_t slot = slot_nc.return_u32();
                     if (!is_specific_attachment_slot(slot) || slot == kWeaponReceiverSlotHash) {
                         continue;
                     }
@@ -6346,7 +6353,9 @@ WeaponCustomizerSnapshot inspect_current_weapon_customizer(const natives::Invoke
                         get_category_name(cand.category_hash, slot),
                     });
                 }
-                cache_it = per_weapon_cache.emplace(cache_key, std::move(defs)).first;
+                if (scan_ok) {
+                    cache_it = per_weapon_cache.emplace(cache_key, std::move(defs)).first;
+                }
             }
         }
 
@@ -6425,26 +6434,53 @@ std::vector<WeaponAttachment> capture_ped_weapon_attachments(const natives::Invo
 
         std::vector<ObservedInventoryChild> inv_children;
         if (has_inv && has_guid) {
-            WardrobeInvRecord weapon_rec{};
-            if (inv_get_record(inv, inv_id, weapon_guid, weapon_rec)) {
-                const uint32_t child_count = std::min<uint32_t>(weapon_rec.child_count(), 64u);
-                inv_children.reserve(child_count);
+            std::vector<std::pair<std::array<uint64_t, 2>, bool>> receiver_guids;
+            auto collect_capture_children = [&](const uint64_t pguid[2], bool record_receivers) {
+                alignas(16) uint64_t aligned[4]{pguid[0], pguid[1], 0u, 0u};
+                WardrobeInvRecord prec{};
+                if (!inv_get_record(inv, inv_id, aligned, prec)) {
+                    return;
+                }
+                const uint32_t child_count = std::min<uint32_t>(prec.child_count(), 64u);
                 for (uint32_t i = 0u; i < child_count; ++i) {
                     WardrobeInvRecord child_rec{};
-                    if (!inv_get_child(inv, inv_id, weapon_guid, static_cast<int32_t>(i), child_rec)) {
+                    if (!inv_get_child(inv, inv_id, aligned, static_cast<int32_t>(i), child_rec)) {
                         continue;
                     }
                     const uint32_t item = child_rec.item();
                     if (item == 0u || item == weapon_key) {
                         continue;
                     }
+                    const uint32_t slot = child_rec.slot();
+                    if (slot == kWeaponReceiverSlotHash) {
+                        if (record_receivers) {
+                            std::array<uint64_t, 2> rg{};
+                            std::memcpy(rg.data(), child_rec.b, 16u);
+                            if (rg[0] != 0u || rg[1] != 0u) {
+                                receiver_guids.emplace_back(rg, child_rec.worn());
+                            }
+                        }
+                        continue;
+                    }
                     const bool is_ammo = inv.call<bool>(natives::hash::IS_AMMO_VALID, item);
                     inv_children.push_back(ObservedInventoryChild{
                         item,
-                        child_rec.slot(),
+                        slot,
                         child_rec.worn(),
                         is_ammo,
                     });
+                }
+            };
+
+            collect_capture_children(weapon_guid, true);
+            for (const auto& [rg, is_worn] : receiver_guids) {
+                if (is_worn) {
+                    collect_capture_children(rg.data(), false);
+                }
+            }
+            for (const auto& [rg, is_worn] : receiver_guids) {
+                if (!is_worn) {
+                    collect_capture_children(rg.data(), false);
                 }
             }
         }

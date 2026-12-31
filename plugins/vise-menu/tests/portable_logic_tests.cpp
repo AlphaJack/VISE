@@ -7315,6 +7315,49 @@ void test_weapon_customizer_logic() {
           "Ultra Tactical Extended...");
     CHECK(compact_weapon_badge("Quarter Mile Girardi ES9", 16u) == "Quarter Mile...");
     CHECK(compact_weapon_badge("Girardi ES9", 16u) == "Girardi ES9");
+    // UTF-8-aware truncation must never split a multibyte character.
+    {
+        const std::string cjk_short = sanitize_weapon_mod_label("微型反射式瞄准镜测试", 8u);
+        CHECK(cjk_short == "微型反射式...");
+        const std::string cjk_badge = compact_weapon_badge("微型反射式瞄准镜测试", 8u);
+        CHECK(cjk_badge == "微型反射式...");
+        // Verify every byte sequence is valid UTF-8 (no truncated lead bytes).
+        auto is_valid_utf8 = [](std::string_view s) noexcept -> bool {
+            for (std::size_t i = 0u; i < s.size();) {
+                const unsigned char b = static_cast<unsigned char>(s[i]);
+                std::size_t len = 1u;
+                if ((b & 0x80u) == 0u) len = 1u;
+                else if ((b & 0xE0u) == 0xC0u) len = 2u;
+                else if ((b & 0xF0u) == 0xE0u) len = 3u;
+                else if ((b & 0xF8u) == 0xF0u) len = 4u;
+                else return false;
+                if (i + len > s.size()) return false;
+                for (std::size_t k = 1u; k < len; ++k) {
+                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return false;
+                }
+                i += len;
+            }
+            return true;
+        };
+        CHECK(is_valid_utf8(cjk_short));
+        CHECK(is_valid_utf8(cjk_badge));
+        // 10 CJK chars (30 bytes) fits comfortably under 26-codepoint cap without truncation.
+        CHECK(sanitize_weapon_mod_label("微型反射式瞄准镜测试", 26u) == "微型反射式瞄准镜测试");
+    }
+    // Dynamic zh-CN translations preserve attachment and weapon names.
+    {
+        MenuI18n i18n;
+        CHECK(i18n.set_language("zh-CN"));
+        const std::string zh_toggle =
+            i18n.translate("Toggle 30-Round on Girardi ES9. Replaces conflicting slot parts.");
+        CHECK(zh_toggle.find("Girardi ES9") != std::string::npos);
+        CHECK(zh_toggle.find("30-Round") != std::string::npos);
+        CHECK(zh_toggle.find("替换同槽位冲突配件") != std::string::npos);
+        CHECK(i18n.translate("Remove all active mods from Girardi ES9.").find("Girardi ES9") !=
+              std::string::npos);
+        CHECK(i18n.translate("Re-scan mods on Girardi ES9.").find("Girardi ES9") !=
+              std::string::npos);
+    }
     CHECK(fallback_weapon_mod_category_name(0x386173CCu) == "Muzzles");
     CHECK(fallback_weapon_mod_category_name(0x155872EBu) == "Magazines");
     CHECK(fallback_weapon_mod_item_name(0x5F5BC59Fu, 0x155872EBu) == "Mag #C59F");
