@@ -226,10 +226,11 @@ when the API version matches.
 
 Each page has one registration. Registering again replaces it. If you reuse the
 page, the registration survives reopening. Pass a null callback to unregister.
-Keep the last registered ID even after page destruction. Before freeing the context or
-unloading the plugin, [unregister outside the callback](advanced-settings.md#6-shut-down-safely)
-with that ID to wait for any callback still returning. A destroyed page returns
-`VISE_ERR_NOT_FOUND` after the wait.
+Before freeing a shared context, [unregister outside the callback](advanced-settings.md#6-shut-down-safely)
+for every page that uses it. Before unloading the plugin, unregister all its remaining
+pages. Each call waits for all in-flight close callbacks but clears only the specified
+page's registration. If all pages were destroyed, use the last registered ID to wait
+for callbacks still returning. ViSE returns `VISE_ERR_NOT_FOUND` after that wait.
 Explicit destruction and shutdown do not generate close events.
 
 ### Defaults, Restore Default, & Restore All

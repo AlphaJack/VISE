@@ -485,6 +485,11 @@ and save path. A stale snapshot must never overwrite edits still waiting to be s
 
 ## 6. Shut down safely
 
+The example tracks one page at a time. If several pages share a context, unregister
+each remaining callback that uses it before freeing the context. Before unloading,
+unregister every remaining callback for the plugin. Each call waits for all in-flight
+page-close callbacks, but other registered pages can still trigger new calls.
+
 1. Stop accepting selections and stop the tick that delivers edits. Unregister the
    pause entry and event subscription if still registered. Keep the menu object alive.
 2. Keep the last successfully registered ID even after `release()` clears `page`
