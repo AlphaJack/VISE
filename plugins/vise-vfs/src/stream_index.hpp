@@ -1,5 +1,7 @@
 #pragma once
 
+#include "stream_preflight.hpp"
+
 #include <vise/atomic_shared_ptr.hpp>
 
 #include <algorithm>
@@ -215,6 +217,19 @@ struct MapLooseValidate {
     return nullptr;
 }
 
+// preflight_stream_file for a helper thread. A file that no check looks into is opened too,
+// so that its virus scan is over when RawStreamer opens it on the mount thread.
+[[nodiscard]] inline bool preflight_stream_file_ahead(std::string_view utf8_path,
+                                                      std::string_view ext) {
+    if (!is_animation_loose_ext(ext) && !is_map_loose_ext(ext)) {
+        (void)anim_detail::read_file_prefix(
+            std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8_path.data()),
+                                                utf8_path.size())),
+            16u);
+    }
+    return preflight_stream_file(utf8_path, ext) == nullptr;
+}
+
 [[nodiscard]] inline bool valid_stream_index(uint32_t index) noexcept {
     return index < kGameInvalidStrIndex;
 }
@@ -299,6 +314,7 @@ struct StreamEntry {
     std::string stem;
     std::string ext;
     std::uintmax_t file_size = 0u;
+    std::filesystem::file_time_type write_time{};
 
     // Runtime-bound RAGE9 RawStreamer / strPackfileManager metadata:
     uint32_t file_type_id = kInvalidFileTypeId;
@@ -313,6 +329,43 @@ struct StreamEntry {
         return state == StreamEntryState::RegisteredAddon && is_resource &&
                file_type_id == kMapTypesFileTypeId && valid_stream_index(str_index);
     }
+};
+
+// Tells whether a file is still as the scan found it, by size and date. Windows lists both with
+// the names in a folder, which is much faster than a path lookup for each file. Used for one
+// pass, so that the lists are new.
+class UnchangedStreamFiles {
+public:
+    [[nodiscard]] bool contains(const StreamEntry& entry) noexcept {
+        try {
+            // With its separator: "D:" alone is that drive's current folder, not its root.
+            const std::string folder = entry.local_utf8_path.substr(0u, entry.local_utf8_path.find_last_of("/\\") + 1u);
+            if (folders_.insert(folder).second) {
+                list(std::u8string(reinterpret_cast<const char8_t*>(folder.data()), folder.size()));
+            }
+            const auto found = files_.find(entry.local_utf8_path);
+            return found != files_.end() && found->second == Stamp{entry.file_size, entry.write_time};
+        } catch (...) {
+            return false;
+        }
+    }
+
+private:
+    using Stamp = std::pair<std::uintmax_t, std::filesystem::file_time_type>;
+
+    void list(const std::filesystem::path& folder) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it(folder, ec);
+        for (const std::filesystem::directory_iterator end{}; !ec && it != end; it.increment(ec)) {
+            const auto path = it->path().u8string();
+            std::error_code file_ec;
+            const Stamp stamp{it->file_size(file_ec), it->last_write_time(file_ec)};
+            files_.emplace(std::string(reinterpret_cast<const char*>(path.data()), path.size()), stamp);
+        }
+    }
+
+    std::unordered_set<std::string> folders_;
+    std::unordered_map<std::string, Stamp> files_;
 };
 
 struct StreamScanStats {
@@ -755,6 +808,7 @@ public:
     StreamScanStats scan(const std::filesystem::path& stream_root,
                          std::size_t max_files = 65536u,
                          const std::vector<std::filesystem::path>& extra_roots = {}) {
+        stop_check_ahead(); // Their list is out of date now.
         StreamScanStats stats{};
         struct ScannedStream {
             StreamEntry entry;
@@ -929,6 +983,7 @@ public:
                     item.stem = std::move(stem);
                     item.ext = std::move(ext);
                     item.file_size = valid_size;
+                    item.write_time = dir_entry.last_write_time(entry_ec);
                     item.state = StreamEntryState::Pending;
                     scanned.push_back(ScannedStream{std::move(item), root_order});
                 }
@@ -1067,6 +1122,38 @@ public:
             stream_root_ = primary_root;
         }
         return stats;
+    }
+
+    // Has helper threads check the scanned files before the first archive mount needs them.
+    void check_ahead(unsigned helpers,
+                     StreamPreflight::Check check = &preflight_stream_file_ahead) noexcept {
+        try {
+            uint64_t generation = 0u;
+            auto entries = snapshot_entries(&generation);
+            std::vector<StreamPreflight::File> files;
+            files.reserve(entries.size());
+            for (auto& entry : entries) {
+                files.push_back({std::move(entry.local_utf8_path), std::move(entry.ext)});
+            }
+            ahead_.start(generation, std::move(files), helpers, check);
+        } catch (...) {
+            // Only a head start. The mount checks every file no helper has accepted.
+        }
+    }
+
+    // The helpers end after the files they are checking now.
+    void stop_check_ahead() noexcept { ahead_.request_stop(); }
+
+    [[nodiscard]] std::size_t checked_ahead() const { return ahead_.accepted_count(generation()); }
+
+    // preflight_stream_file for one entry of `generation`, unless a helper has accepted the
+    // file and it has not changed since the scan. A refused one is checked again, it may have
+    // been half written then.
+    [[nodiscard]] const char* preflight(uint64_t generation, std::size_t entry_idx,
+                                        const StreamEntry& entry, UnchangedStreamFiles& unchanged) {
+        return ahead_.accepted(generation, entry_idx) && unchanged.contains(entry)
+                   ? nullptr
+                   : preflight_stream_file(entry.local_utf8_path, entry.ext);
     }
 
     // Manually adds a pending stream entry (useful for unit tests and tools).
@@ -1556,6 +1643,8 @@ private:
     mutable std::atomic<uint64_t> late_replacements_{0u};
     mutable std::atomic<uint64_t> skipped_loaded_{0u};
     mutable std::atomic<uint64_t> bind_failures_{0u};
+
+    StreamPreflight ahead_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -1705,8 +1794,9 @@ struct StreamSyncSummary {
 struct StreamPassTimes {
     using Clock = std::chrono::steady_clock;
 
-    Clock::duration checks{};    // File checks.
-    Clock::duration raw_binds{}; // RawStreamer opening the files.
+    std::size_t checked_ahead = 0u; // Files the helpers had accepted when the pass began.
+    Clock::duration checks{};       // File checks, including waits for a helper's answer.
+    Clock::duration raw_binds{};    // RawStreamer opening the files.
     Clock::duration registration{};
 
     template <typename Work>
@@ -1724,7 +1814,8 @@ struct StreamPassTimes {
         return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(time).count()) + " ms";
     };
     return "bound " + std::to_string(summary.bound_now) + " of " + std::to_string(files) +
-           " files (checks " + ms(times.checks) + "; RawStreamer " + ms(times.raw_binds) + "), registered " +
+           " files (checks " + ms(times.checks) + ", " + std::to_string(times.checked_ahead) +
+           " done ahead; RawStreamer " + ms(times.raw_binds) + "), registered " +
            std::to_string(summary.addons_registered) + " add-ons (" + ms(times.registration) + "), " +
            std::to_string(summary.not_ready) + " to retry";
 }
@@ -1983,6 +2074,7 @@ public:
 
         uint64_t gen = 0u;
         const auto snapshot = index_->snapshot_entries(&gen);
+        UnchangedStreamFiles unchanged;
         std::size_t bound = 0u;
         std::size_t failed = 0u;
 
@@ -1992,7 +2084,7 @@ public:
                 continue;
             }
             if (const char* rejected = StreamPassTimes::timed(
-                    times.checks, [&] { return preflight_stream_file(entry.local_utf8_path, entry.ext); })) {
+                    times.checks, [&] { return index_->preflight(gen, i, entry, unchanged); })) {
                 index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                 index_->record_bind_failure();
                 ++failed;
@@ -2165,6 +2257,7 @@ public:
         }
 
         StreamPassTimes times{};
+        times.checked_ahead = index_->checked_ahead();
         if (!early_addons_only || !early_addon_retry_.prepared(*index_)) {
             summary.bound_now = bind_pending(&summary.failures, &times);
         }

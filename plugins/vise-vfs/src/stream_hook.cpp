@@ -1008,6 +1008,7 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
     try {
         uint64_t gen = 0u;
         const auto snapshot = index->snapshot_entries(&gen);
+        UnchangedStreamFiles unchanged;
         std::size_t bound_count = 0u;
         std::size_t fail_count = 0u;
 
@@ -1018,7 +1019,7 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
             }
 
             if (const char* rejected = StreamPassTimes::timed(
-                    times.checks, [&] { return preflight_stream_file(entry.local_utf8_path, entry.ext); })) {
+                    times.checks, [&] { return index->preflight(gen, i, entry, unchanged); })) {
                 index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                 index->record_bind_failure();
                 ++fail_count;
@@ -1515,6 +1516,7 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
     const auto active_log_fn = g_stream_hook.log_fn;
     void* const active_log_user = g_stream_hook.log_user;
     StreamPassTimes times{};
+    times.checked_ahead = index->checked_ahead();
     if (!early_addons_only || !early_retry->prepared(stream_index)) {
         summary.bound_now = bind_pending_entries_live(
             index, g_stream_hook.game_base, active_log_fn, active_log_user, &summary.failures, &times);

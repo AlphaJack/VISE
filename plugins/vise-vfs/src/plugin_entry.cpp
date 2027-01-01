@@ -1913,6 +1913,11 @@ void attach_watcher_main(VfsRuntime* rt, bool wait_device, bool wait_stream) noe
     rt->attach_watcher_active.store(false, std::memory_order_release);
 }
 
+// An antivirus scan keeps one core busy per helper, and the game is starting up meanwhile.
+unsigned stream_check_helpers() noexcept {
+    return std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u);
+}
+
 void start_attach_watcher(VfsRuntime& rt, bool wait_device, bool wait_stream) noexcept {
     try {
         if ((!wait_device && !wait_stream) || rt.attach_watcher.joinable()) {
@@ -2290,6 +2295,7 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
                   bool log_status = false) noexcept {
     return vise_vfs::shutdown_runtime(std::move(rt), [host, log_status](VfsRuntime& runtime) {
         stop_attach_watcher(runtime);
+        runtime.stream_index.stop_check_ahead();
         runtime.hook.set_meta_path_observer(false, nullptr, nullptr);
         g_anim_catalog.reset();
         {
@@ -2409,6 +2415,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         format_stream_scan_summary(*rt, stream_stats, "initial stream scan");
         load_stream_needs(*rt, stream_stats);
         load_stream_like(*rt, stream_stats);
+        if (rt->config.enable_stream_overrides && stream_stats.file_count > 0u) {
+            rt->stream_index.check_ahead(stream_check_helpers());
+        }
 
         bool wait_device = false;
         bool wait_stream = false;

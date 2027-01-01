@@ -3684,6 +3684,38 @@ void test_stream_scan_resolves_folders_not_files() {
     check(index.snapshot_entries().size() == 21u && many_files == one_file,
           "stream scan: more files in a folder need no more path lookups");
 }
+
+void test_helper_opens_a_file_once() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_helper_open");
+    const std::string clip = folder.write("clip.zcd", make_minimal_zcd());
+    const std::string model = folder.write("model.zdr", std::vector<uint8_t>(64u, 1u));
+    bool good = false;
+    check(count_file_lookups([&] { good = preflight_stream_file_ahead(clip, "zcd"); }) == 1 && good,
+          "check ahead: a clip dictionary is opened once");
+    check(count_file_lookups([&] { good = preflight_stream_file_ahead(model, "zdr"); }) == 1 && good,
+          "check ahead: a model is opened once");
+}
+
+void test_mount_looks_up_no_accepted_file() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_no_lookup");
+    std::filesystem::create_directories(folder.path / "sub");
+    MockStreamBackend backend;
+    for (const char* name : {"a.zcd", "b.zcd", R"(sub\c.zcd)"}) {
+        const auto slot = static_cast<uint16_t>(backend.raw_files.size() + 1u);
+        backend.raw_files[folder.write(name, make_minimal_zcd())] = {slot, {kClipDictFileTypeId, slot, slot, true}};
+    }
+    StreamIndex index;
+    index.scan(folder.path);
+    index.check_ahead(1u);
+    check(wait_until_bounded([&] { return index.checked_ahead() == 3u; }, std::chrono::milliseconds(5000)),
+          "check ahead: helpers accept the three files");
+    StreamRouter router(&index, &backend);
+    std::size_t bound = 0u;
+    check(count_file_lookups([&] { bound = router.bind_pending(); }) == 0 && bound == 3u,
+          "check ahead: the mount looks up no file a helper has accepted");
+}
 #endif
 
 #if defined(_WIN32)
@@ -3791,6 +3823,303 @@ void test_full_animation_catalog_reads_no_more_files() {
     const auto updated = catalog.entries().front();
     check(updated.str_index == 77u && updated.name == "custom@bone" && updated.clips.size() == 1u,
           "a file already in the full catalog is still read and updated");
+}
+#endif
+
+// A file check that does not finish until the test lets it.
+struct HeldCheck {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool released = false;
+    std::vector<std::string> files;
+
+    void reset() {
+        std::lock_guard lock(mutex);
+        released = false;
+        files.clear();
+    }
+    void release() {
+        {
+            std::lock_guard lock(mutex);
+            released = true;
+        }
+        changed.notify_all();
+    }
+    std::vector<std::string> checked() {
+        std::lock_guard lock(mutex);
+        return files;
+    }
+} g_held_check;
+
+bool held_check(std::string_view path, std::string_view) {
+    std::unique_lock lock(g_held_check.mutex);
+    g_held_check.files.emplace_back(path);
+    g_held_check.changed.wait(lock, [] { return g_held_check.released; });
+    return path != "refused.zcd";
+}
+
+constexpr auto kHelperTimeout = std::chrono::milliseconds(5000);
+
+void test_stream_preflight_waits_for_a_file_being_checked() {
+    g_held_check.reset();
+    vise_vfs::StreamPreflight ahead;
+    ahead.start(3u, {{"good.zcd", "zcd"}, {"other.zcd", "zcd"}}, 1u, &held_check);
+    check(wait_until_bounded([] { return g_held_check.checked().size() == 1u; }, kHelperTimeout),
+          "preflight ahead: a helper starts on the first file");
+
+    check(!ahead.accepted(3u, 1u),
+          "preflight ahead: a file no helper has reached is left to the mount thread");
+    std::atomic<bool> asking{false};
+    auto asked = std::async(std::launch::async, [&] {
+        asking.store(true);
+        return ahead.accepted(3u, 0u);
+    });
+    check(wait_until_bounded([&] { return asking.load(); }, kHelperTimeout) &&
+              asked.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout,
+          "preflight ahead: no answer while a helper is still checking the file");
+    g_held_check.release();
+    check(asked.get(), "preflight ahead: the mount thread gets the helper's answer");
+
+    ahead.stop();
+    check(g_held_check.checked() == std::vector<std::string>{"good.zcd"},
+          "preflight ahead: a file left to the mount thread is not checked by a helper as well");
+    check(!ahead.accepted(3u, 1u),
+          "preflight ahead: asking again for a file left to the mount thread does not wait");
+}
+
+void test_stream_preflight_stops_after_the_file_in_progress() {
+    g_held_check.reset();
+    vise_vfs::StreamPreflight ahead;
+    ahead.start(1u, {{"a.zcd", "zcd"}, {"b.zcd", "zcd"}, {"c.zcd", "zcd"}}, 1u, &held_check);
+    check(wait_until_bounded([] { return g_held_check.checked().size() == 1u; }, kHelperTimeout),
+          "preflight stop: a helper starts on the first file");
+    ahead.request_stop();
+    g_held_check.release();
+    ahead.stop();
+    check(g_held_check.checked().size() == 1u && ahead.accepted_count(1u) == 1u && ahead.accepted(1u, 0u),
+          "preflight stop: only the file in progress is finished");
+    check(!ahead.accepted(1u, 1u) && !ahead.accepted(1u, 2u),
+          "preflight stop: the other files are left to the mount thread");
+}
+
+bool throwing_check(std::string_view path, std::string_view ext) {
+    (void)held_check(path, ext);
+    throw std::bad_alloc();
+}
+
+void test_stream_preflight_leaves_refused_and_failed_files_to_the_mount_thread() {
+    for (const auto check_file : {&held_check, &throwing_check}) {
+        g_held_check.reset();
+        vise_vfs::StreamPreflight ahead;
+        ahead.start(1u, {{"refused.zcd", "zcd"}}, 1u, check_file);
+        check(wait_until_bounded([] { return g_held_check.checked().size() == 1u; }, kHelperTimeout),
+              "preflight ahead: a helper starts on the file it will not accept");
+        g_held_check.release();
+        check(!ahead.accepted(1u, 0u) && ahead.accepted_count(1u) == 0u,
+              "preflight ahead: a file a helper refuses or cannot check is left to the mount thread");
+    }
+}
+
+std::array<std::atomic<int>, 3000> g_check_counts{};
+
+bool counting_check(std::string_view path, std::string_view) {
+    const auto i = static_cast<std::size_t>(std::stoul(std::string(path)));
+    g_check_counts[i].fetch_add(1);
+    return i % 3u != 0u;
+}
+
+void test_stream_preflight_checks_each_file_once() {
+    std::vector<vise_vfs::StreamPreflight::File> files;
+    for (std::size_t i = 0u; i < g_check_counts.size(); ++i) {
+        g_check_counts[i].store(0);
+        files.push_back({std::to_string(i), "zcd"});
+    }
+    vise_vfs::StreamPreflight ahead;
+    ahead.start(1u, std::move(files), 8u, &counting_check);
+    std::size_t wrong = 0u;
+    for (std::size_t i = 0u; i < g_check_counts.size(); ++i) {
+        const bool accepted = ahead.accepted(1u, i) || counting_check(std::to_string(i), "zcd");
+        wrong += accepted != (i % 3u != 0u) ? 1u : 0u;
+    }
+    ahead.stop();
+    check(wrong == 0u, "preflight ahead: every file gets its own answer, whoever checks it");
+    std::size_t repeated = 0u;
+    for (std::size_t i = 0u; i < g_check_counts.size(); ++i) {
+        repeated += i % 3u != 0u && g_check_counts[i].load() != 1 ? 1u : 0u;
+    }
+    check(repeated == 0u, "preflight ahead: an accepted file is checked exactly once");
+}
+
+void test_stream_files_are_checked_ahead_of_the_mount() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_check_ahead");
+    const std::string good = folder.write("good.zcd", make_minimal_zcd());
+    const std::string model = folder.write("model.zdr", std::vector<uint8_t>(64u, 1u));
+    const std::string refused = folder.write("refused.zcd", make_refused_zcd());
+
+    MockStreamBackend backend;
+    backend.raw_files[good] = {1u, {kClipDictFileTypeId, 11u, 11u, true}};
+    backend.raw_files[model] = {2u, {kDrawableType, 12u, 12u, true}};
+    backend.raw_files[refused] = {3u, {kClipDictFileTypeId, 13u, 13u, true}};
+
+    StreamIndex index;
+    check(index.scan(folder.path).file_count == 3u, "check ahead: three files scanned");
+    index.check_ahead(2u);
+    check(wait_until_bounded([&] { return index.checked_ahead() == 2u; }, kHelperTimeout),
+          "check ahead: helpers accept the two good files");
+    const auto date = std::filesystem::last_write_time(folder.path / "good.zcd");
+    std::error_code ec;
+    check(std::filesystem::remove(folder.path / "good.zcd", ec) && std::filesystem::remove(folder.path / "model.zdr", ec),
+          "check ahead: no helper still has an accepted file open");
+    // Same size and date, so only the helper's answer can let this one through.
+    folder.write("good.zcd", make_refused_zcd());
+    std::filesystem::last_write_time(folder.path / "good.zcd", date);
+    std::string reason;
+    StreamRouter router(&index, &backend, [](StreamEventKind kind, const char*, const char* detail, void* user) {
+        if (kind == StreamEventKind::BindFailed) {
+            *static_cast<std::string*>(user) = detail;
+        }
+    }, &reason);
+    std::size_t failures = 0u;
+    check(router.bind_pending(&failures) == 2u && failures == 1u,
+          "check ahead: binding uses the answers worked out ahead");
+    check(reason.find("nibble") != std::string::npos,
+          "check ahead: a refused file keeps its reason");
+}
+
+void test_file_refused_too_early_is_checked_again_at_the_mount() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_check_ahead_early");
+    const std::string early = folder.write("a_early.zcd", make_refused_zcd());
+    const std::string good = folder.write("b_good.zcd", make_minimal_zcd());
+    MockStreamBackend backend;
+    backend.raw_files[early] = {1u, {kClipDictFileTypeId, 11u, 11u, true}};
+    backend.raw_files[good] = {2u, {kClipDictFileTypeId, 12u, 12u, true}};
+    StreamIndex index;
+    index.scan(folder.path);
+    index.check_ahead(1u);
+    // The only helper takes the files in order, so it is done with the first one by then.
+    check(wait_until_bounded([&] { return index.checked_ahead() == 1u; }, kHelperTimeout),
+          "check ahead: the second file is accepted");
+    folder.write("a_early.zcd", make_minimal_zcd());
+    StreamRouter router(&index, &backend);
+    std::size_t failures = 0u;
+    check(router.bind_pending(&failures) == 2u && failures == 0u,
+          "check ahead: a file refused while it was being written is checked again at the mount");
+}
+
+void test_file_changed_after_a_helper_accepted_it_is_checked_at_the_mount() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_check_ahead_changed");
+    std::filesystem::create_directories(folder.path / "sub");
+    MockStreamBackend backend;
+    uint16_t raw_idx = 0u;
+    for (const char* name : {"bigger.zcd", "gone.zcd", "newer.zcd", "same.zcd", "sub/newer2.zcd", "sub/same2.zcd"}) {
+        std::filesystem::path path = folder.path / name;
+        const auto u8 = path.make_preferred().u8string();
+        folder.write(name, make_minimal_zcd());
+        ++raw_idx;
+        backend.raw_files[std::string(reinterpret_cast<const char*>(u8.data()), u8.size())] = {
+            raw_idx, {kClipDictFileTypeId, 10u + raw_idx, 10u + raw_idx, true}};
+    }
+    StreamIndex index;
+    index.scan(folder.path);
+    index.check_ahead(2u);
+    check(wait_until_bounded([&] { return index.checked_ahead() == 6u; }, kHelperTimeout),
+          "check ahead: helpers accept all files");
+
+    const auto replace = [&folder](const char* name, std::vector<uint8_t> bytes, std::chrono::seconds later) {
+        const auto date = std::filesystem::last_write_time(folder.path / name);
+        folder.write(name, bytes);
+        std::filesystem::last_write_time(folder.path / name, date + later);
+    };
+    auto bigger = make_refused_zcd();
+    bigger.push_back(0u);
+    replace("bigger.zcd", bigger, std::chrono::seconds(0));
+    replace("newer.zcd", make_refused_zcd(), std::chrono::seconds(2));
+    replace("sub/newer2.zcd", make_refused_zcd(), std::chrono::seconds(2));
+    std::filesystem::remove(folder.path / "gone.zcd");
+
+    using Refused = std::map<std::string, std::string>;
+    Refused refused;
+    StreamRouter router(&index, &backend, [](StreamEventKind kind, const char* path, const char* detail, void* user) {
+        if (kind == StreamEventKind::BindFailed) {
+            static_cast<Refused*>(user)->emplace(std::filesystem::path(path).filename().string(), detail);
+        }
+    }, &refused);
+    std::size_t failures = 0u;
+    check(router.bind_pending(&failures) == 2u && failures == 4u,
+          "check ahead: only files that have not changed since the scan keep a helper's answer");
+    check(refused["bigger.zcd"].find("nibble") != std::string::npos &&
+              refused["newer.zcd"].find("nibble") != std::string::npos &&
+              refused["newer2.zcd"].find("nibble") != std::string::npos &&
+              refused["gone.zcd"].find("unreadable") != std::string::npos,
+          "check ahead: a changed file is refused for its own reason");
+}
+
+void test_unchanged_files_are_found_by_the_path_as_written() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_unchanged_path");
+    folder.write("a.zcd", make_minimal_zcd());
+    StreamIndex index;
+    index.scan(folder.path);
+    auto entry = index.snapshot_entries().front();
+    UnchangedStreamFiles unchanged;
+    check(unchanged.contains(entry), "unchanged files: a file is as the scan found it");
+    entry.local_utf8_path[entry.local_utf8_path.find_last_of("/\\")] = '/';
+    check(unchanged.contains(entry), "unchanged files: also after another separator, as in a drive's root");
+}
+
+void test_rescan_stops_the_helpers() {
+    using namespace vise_vfs;
+    g_held_check.reset();
+    const TempStreamFolder folder("vise_vfs_unit_check_ahead_rescan_stops");
+    for (const char* name : {"a.zcd", "b.zcd", "c.zcd"}) {
+        folder.write(name, make_minimal_zcd());
+    }
+    StreamIndex index;
+    index.scan(folder.path);
+    index.check_ahead(1u, &held_check);
+    check(wait_until_bounded([] { return g_held_check.checked().size() == 1u; }, kHelperTimeout),
+          "rescan: a helper is checking the first file");
+    index.scan(folder.path);
+    g_held_check.release();
+    check(!wait_until_bounded([] { return g_held_check.checked().size() > 1u; }, std::chrono::milliseconds(200)),
+          "rescan: the helpers leave the rest of the old list alone");
+}
+
+void test_rescan_drops_answers_worked_out_ahead() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_check_ahead_rescan");
+    const std::string path = folder.write("clip.zcd", make_minimal_zcd());
+    MockStreamBackend backend;
+    backend.raw_files[path] = {1u, {kClipDictFileTypeId, 11u, 11u, true}};
+    StreamIndex index;
+    index.scan(folder.path);
+    index.check_ahead(1u);
+    check(wait_until_bounded([&] { return index.checked_ahead() == 1u; }, kHelperTimeout),
+          "check ahead: the accepted file is checked");
+    folder.write("clip.zcd", make_refused_zcd());
+    index.scan(folder.path);
+    check(index.checked_ahead() == 0u, "check ahead: an answer from before a rescan is not counted as ready");
+    StreamRouter router(&index, &backend);
+    std::size_t failures = 0u;
+    check(router.bind_pending(&failures) == 0u && failures == 1u,
+          "check ahead: an answer from before a rescan is not used");
+}
+
+#if defined(_WIN32)
+void test_check_ahead_reads_files_the_checks_skip() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_check_ahead_model");
+    folder.write("model.zdr", std::vector<uint8_t>(64u, 1u));
+    StreamIndex index;
+    index.scan(folder.path);
+    const uint64_t reads = process_read_calls();
+    index.check_ahead(1u);
+    check(wait_until_bounded([&] { return index.checked_ahead() == 1u; }, kHelperTimeout) &&
+              process_read_calls() > reads,
+          "check ahead: a model is opened and read although no check looks inside it");
 }
 #endif
 
@@ -5557,11 +5886,24 @@ int main() {
 #if defined(_WIN32) && !defined(_DLL)
     test_stream_checks_open_a_file_once();
     test_stream_scan_resolves_folders_not_files();
+    test_helper_opens_a_file_once();
+    test_mount_looks_up_no_accepted_file();
 #endif
 #if defined(_WIN32)
     test_blocked_stream_file_does_not_displace_a_working_one();
     test_full_animation_catalog_reads_no_more_files();
+    test_check_ahead_reads_files_the_checks_skip();
 #endif
+    test_stream_preflight_waits_for_a_file_being_checked();
+    test_stream_preflight_stops_after_the_file_in_progress();
+    test_stream_preflight_leaves_refused_and_failed_files_to_the_mount_thread();
+    test_stream_preflight_checks_each_file_once();
+    test_stream_files_are_checked_ahead_of_the_mount();
+    test_file_refused_too_early_is_checked_again_at_the_mount();
+    test_file_changed_after_a_helper_accepted_it_is_checked_at_the_mount();
+    test_unchanged_files_are_found_by_the_path_as_written();
+    test_rescan_stops_the_helpers();
+    test_rescan_drops_answers_worked_out_ahead();
     test_stream_pass_is_reported_once();
     test_mrf_network_catalog();
     test_stream_path_and_map_guardrails();

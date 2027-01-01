@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster Start With Thousands of Stream Files (`plugins/vise-vfs/`):** when the plugin starts, up to eight helper threads open and check the stream files from `mods/stream/` and packages. Until now the game's first archive mount did this one file after another, while the game waited for the virus scan of each. The checks look a file up once instead of up to seven times, and listing the folders no longer opens every file. A model, texture, animation or map file that Windows lists but does not let the plugin open still gives way to another file for the same asset. If there is none, the log now names it instead of counting it as a skipped link. Registering an animation no longer copies the whole file list and the whole catalog. A new `vise.log` line shows where the time went.
+
 ## [1.3.0] - 2027-01-02
 
 [Full release notes](docs/releases/v1.3.0.md)
