@@ -175,7 +175,7 @@ bool serve_stock_entries(const Run& run, CachedStockState& state, std::unique_pt
     std::string error;
     bool published = false;
     try {
-        published = tmg::publish(run.entries_out_dir, built, error);
+        published = tmg::publish(run.entries_out_dir, built, error, true);
     } catch (const std::exception& ex) {
         error = ex.what();
     }

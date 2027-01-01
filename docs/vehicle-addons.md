@@ -120,7 +120,7 @@ end)
 
 A vehicle that needs rows in the tables every vehicle shares (the vehicle register, the content list, the models, walk, rig, rims and handling lists) can ship them in `packages/<id>/tables/` instead of a whole copy of each table. `vise-vfs` merges every active package's rows at startup and on live Rescan, so two such packages do not clash. It reads the stock tables from the game folder's own archives. The format and its limits are in [shared tables](../plugins/vise-vfs/README.md#shared-tables-packagesidtables).
 
-A package does not have to build those rows itself: `clone` in `tables.json` copies a stock vehicle's register rows (its model, group, appearances and presets) and walk entry under the new vehicle's name, with fields set by the register's own field names ([clones](../plugins/vise-vfs/README.md#clones-clone)). A stock model or sheet the vehicle reuses under a key of its own goes in `packages/<id>/entries/entries.json`, so the package does not ship the game's bytes ([stock entries](../plugins/vise-vfs/README.md#stock-entries-under-new-keys-packagesidentries)).
+A package does not have to build those rows itself: `clone` in `tables.json` copies a stock vehicle's register rows (its model, group, appearances and presets) and walk entry under the new vehicle's name, with fields set by the register's own field names ([clones](../plugins/vise-vfs/README.md#clones-clone)). A stock model or sheet the vehicle reuses under a key or name of its own (with an optional diff) goes in `packages/<id>/entries/entries.json`, so the package does not ship the game's bytes ([stock entries](../plugins/vise-vfs/README.md#stock-entries-under-new-keys-packagesidentries)).
 
 ## Credits
 

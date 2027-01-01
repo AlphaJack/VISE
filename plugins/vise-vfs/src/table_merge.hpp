@@ -2548,7 +2548,7 @@ struct BuiltEntry {
     std::uint64_t entry = 0u;
     std::string ext;
     Bytes bytes;
-    std::string served;  // the table's TableInfo::served; empty: by its number
+    std::string served;  // the table's TableInfo::served, or a stock entry's new name; empty: by its number
 
     // Where it goes, relative to its cache folder (`/` separated).
     [[nodiscard]] std::string file_name() const {
@@ -2621,7 +2621,7 @@ using package_paths::utf8_path;
                                          std::string& why) {
     const std::filesystem::path path = dir / utf8_path(rel);
     if (!package_paths::contained_data_file(dir, rel, path)) {
-        why = "missing, reached through a link or outside tables/";
+        why = "missing, reached through a link or outside " + path_utf8(dir.filename()) + "/";
         return false;
     }
     return read_plain(path, kMaxFileBytes, out, why);
@@ -3123,10 +3123,13 @@ inline std::string StockRef::describe() const {
 
 // Writes `built` to `out_dir` under their file_name() (through a sibling `.tmp`, then a
 // rename) and removes every other `0x<16 hex>.<ext>` file there and every table's served
-// name or path not written, so a Rescan that serves less leaves nothing stale. Returns false with `error` set when the folder is unusable,
-// a stale file stays (the whole folder is served) or an entry is not written in full.
+// name or path not written, so a Rescan that serves less leaves nothing stale. With
+// `own_folder` (the stock entries' folder, whose files are all built here), every other file
+// directly in `out_dir` is removed too: entries served by a name. Returns false with `error`
+// set when the folder is unusable, a stale file stays (the whole folder is served) or an
+// entry is not written in full.
 [[nodiscard]] inline bool publish(const std::filesystem::path& out_dir, const std::vector<BuiltEntry>& built,
-                                  std::string& error) {
+                                  std::string& error, bool own_folder = false) {
     using namespace detail;
     std::error_code ec;
     if (vise::mod_package::is_link_or_reparse_point(out_dir) ||
@@ -3159,7 +3162,8 @@ inline std::string StockRef::describe() const {
             const std::string leaf = path_utf8(item.path().filename());
             const auto dot = leaf.find('.');
             std::uint64_t n = 0u;
-            const bool ours = dot != std::string::npos && parse_entry_number(leaf.substr(0u, dot), n);
+            const bool ours = (dot != std::string::npos && parse_entry_number(leaf.substr(0u, dot), n)) ||
+                              (own_folder && !item.is_directory(ec) && !item.is_symlink(ec));
             if (ours && keep.count(leaf) == 0u) {
                 std::error_code rm;
                 std::filesystem::remove(item.path(), rm);
