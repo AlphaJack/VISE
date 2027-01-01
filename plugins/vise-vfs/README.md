@@ -258,7 +258,7 @@ A vehicle that has the rows of a stock vehicle, apart from its name and a few fi
 | `table` | `register` or `walk`. |
 | `from`, `as` | The stock vehicle and the new one: model names, 1 to 15 lowercase letters, digits or `_`, not the same. One `as` per table and manifest. |
 | `set` | Register only. Fields by the register's own field names (case as in the register), at most 64: an enum field takes an entry name, a 32-bit number field a whole number, a colour field `[red, green, blue]`, a key field a name (joaat of it lowercased) or `0x` and 8 hex digits. Each is set on the copied appearances and model where they have the field; a name neither has fails the clone, as does a field the clone writes itself (row keys, family links, the name, the handling id with `sheets`). |
-| `sheets` | Register only. The donor's sheets (`vehicleinfostr`, `hullinfo`, `handlinginfo`) the new vehicle has its own of: the model then names `<as>_<sheet>` instead of `<from>/<sheet>`, and with `handlinginfo` its rows name the handling id `as`. A sheet not named stays the donor's. The sheets themselves go in `stream/` or `entries/`. |
+| `sheets` | Register only. The donor's sheets (`vehicleinfostr`, `hullinfo`, `handlinginfo`) the new vehicle has its own of: the model then names `<as>_<sheet>` instead of `<from>/<sheet>`, and with `handlinginfo` its rows name the handling id `as`. A sheet not named stays the donor's. The sheets themselves go in `stream/` or in `entries/` by `name` (`<as>_<sheet>`). |
 | `note` | Optional text, ignored. |
 
 - **Register.** The copy is the donor's group, the appearances and presets of its family and its model, with its name and its dependency keys. The copies get new keys: joaat of `<as>_<8 hex digits of the donor key>`, then with `_1`, `_2`... while the key is taken in the register or by another clone. The group, presets and model name `as`. Whatever else the rows point at stays shared with the donor. The copy is built from the stock register with the diffs applied, as a register fragment, and is merged as the packages' fragments are, in package order (a package's clones after its own `register`). The register's layout (row sizes, field types at the offsets used) is checked first: a register of another game version fails the clone alone. A donor with more than one group or model row, or a name the register or a package's own `register` has already, fails it too; the new keys avoid those of the packages' own fragments as well.
@@ -267,27 +267,38 @@ A vehicle that has the rows of a stock vehicle, apart from its name and a few fi
 
 ### Stock entries under new keys (`packages/<id>/entries/`)
 
-A vehicle often reuses a stock model or sheet under a key of its own (a sheet named `mycar_hullinfo`, say). Shipping that copy means shipping the game's bytes. `entries/entries.json` names the stock entry instead, and `vise-vfs` serves the player's own copy under the new key:
+A vehicle often reuses a stock model or sheet under a key or name of its own (a sheet named `mycar_hullinfo`, say). Shipping that copy means shipping the game's bytes. `entries/entries.json` names the stock entry instead, and `vise-vfs` serves the player's own copy under the new key or name, with the package's changes applied when it gives a diff:
+
+```text
+packages/<id>/entries/
+  entries.json
+  mycar_vehicleinfostr.s21diff
+```
 
 ```json
 {
   "schema": "vise.stock_entries.v1",
   "description": "optional",
   "entries": [
-    { "key": "0x0123456789abcdef", "ext": "zmt", "from": "0x89abcdef01234567", "file": "packs.rpf", "archive": "0x323df7ea46ec4c21", "note": "optional" }
+    { "key": "0x0123456789abcdef", "ext": "zft", "from": "0x89abcdef01234567", "file": "levels.rpf", "archive": "0x3a60648d1eaddf1e", "note": "optional" },
+    { "name": "mycar_vehicleinfostr", "ext": "zmt", "from": "0x0123456789abcdef", "file": "packs.rpf", "archive": "0x323df7ea46ec4c21", "diff": "mycar_vehicleinfostr.s21diff" }
   ]
 }
 ```
 
 | Key | Meaning |
 | :--- | :--- |
-| `key` | The new key: `0x` and 16 hex digits, not `from`, once per manifest. |
+| `key` | The new key: `0x` and 16 hex digits, not `from`, once per manifest. Served as `addon/0x<key>.<ext>`: a new asset by number, for types looked up by a 64-bit number (`.zft`, `.zdr`, see [new assets by number](#new-assets-by-number)). |
+| `name` | Instead of `key`: the new name, 1 to 80 lowercase letters, digits or `_` (not `0x` and 16 hex digits, not a Windows device name such as `nul` or `com1`). Served as `addon/<name>.<ext>` and registered under the hash of the name, as a package's own `stream/addon/<name>.<ext>` is. A `.zmt` is looked up by a 32-bit hash, so a new sheet needs a name: a numbered one is refused (`this type is looked up by a 32-bit hash`). Its hash (mm3 of the name) counts as its key: not `from`, once per manifest. |
 | `ext` | The entry's file extension, 1 to 8 lowercase letters or digits. The stock entry must be of that type. |
 | `from` | The stock entry's key. |
 | `file` | The title archive holding it, relative to the game folder (`.rpf`). |
 | `archive` | The key of the nested archive inside `file` holding it, when it is in one. |
+| `diff` | Optional. A `S21DIFF1` file (as in [`diffs`](#shared-tables-packagesidtables)), relative to `entries/`: the stock entry's size and FNV-1a, then the byte changes. It is applied to the stock entry (a resource's system page, the RSC8 header kept) before it is served. A diff for other stock bytes (another game version) skips the entry. |
 
-At most 256 entries per manifest, a manifest of at most 1 MiB, and 512 MiB of entries in all. The stock entries are read as [shared tables](#shared-tables-packagesidtables) read theirs, by the companion `vise_table_merge.dll` (`vise_table_merge_run_v2`; a helper without that export serves none, with one log line), written to `mods/.vise_cache/entries/addon/0x<key>.<ext>` and served as new assets by number, after the merged tables and before the packages' `stream/` folders. A key two packages give stays the earlier package's (`(load_order, id)`); an entry that cannot be read, or is of another type than `ext`, is skipped with one log line. Live Rescan rebuilds the folder. `enable_stock_entries = false` turns it off.
+At most 256 entries per manifest, a manifest of at most 1 MiB, and 512 MiB of entries in all. The stock entries are read as [shared tables](#shared-tables-packagesidtables) read theirs, by the companion `vise_table_merge.dll` (`vise_table_merge_run_v2`; a helper without that export serves none, with one log line), written to `mods/.vise_cache/entries/addon/0x<key>.<ext>` or `<name>.<ext>` and served as new assets, after the merged tables and before the packages' `stream/` folders. A key or name two packages give stays the earlier package's (`(load_order, id)`); an entry that cannot be read, is of another type than `ext`, or whose diff is missing or for other stock bytes is skipped with one log line. Live Rescan rebuilds the folder and removes every file there it no longer serves. `enable_stock_entries = false` turns it off.
+
+A [clone](#clones-clone)'s `sheets` are the entries to give by name: with `"sheets": ["hullinfo"]`, the model names `<as>_hullinfo`, so `{ "name": "<as>_hullinfo", ... }` with the donor's sheet as `from` serves it. A `vehicleinfostr` that has to name the new vehicle takes a `diff`. Not checked in the game yet.
 
 One summary line per scan, then one line per skip:
 

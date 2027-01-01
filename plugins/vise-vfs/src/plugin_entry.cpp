@@ -1061,6 +1061,23 @@ std::filesystem::path entries_dir(const VfsRuntime& rt) {
     return rt.mods_dir / ".vise_cache" / "entries";
 }
 
+// True when `dir` is not below `root`, or `root` or a folder from it down to `dir` is a link or
+// a reparse point: nothing is removed through it.
+bool linked_folder_below(const std::filesystem::path& root, const std::filesystem::path& dir) {
+    const std::filesystem::path rel = dir.lexically_relative(root);
+    if (rel.empty() || *rel.begin() == ".." || vise::mod_package::is_link_or_reparse_point(root)) {
+        return true;
+    }
+    std::filesystem::path p = root;
+    for (const std::filesystem::path& part : rel) {
+        p /= part;
+        if (vise::mod_package::is_link_or_reparse_point(p)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The package views of a request; `storage` keeps the UTF-8 paths they point to.
 std::vector<vise_table_merge_pkg_v1> package_views(const std::vector<PackageTablesRoot>& roots,
                                                    std::vector<std::string>& storage) {
@@ -1099,8 +1116,9 @@ std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfs
     const bool need_helper = want_tables || want_entries || had_any || rt.entries_served;
     if (!need_helper) {
         std::error_code ec;
+        const std::filesystem::path cache_dir = rt.mods_dir / ".vise_cache";
         for (const auto& dir : {out_dir, paths_dir, entries_out_dir}) {
-            if (std::filesystem::exists(dir, ec) && !vise::mod_package::is_link_or_reparse_point(dir)) {
+            if (std::filesystem::exists(dir, ec) && !linked_folder_below(cache_dir, dir)) {
                 std::filesystem::remove_all(dir, ec);
             }
         }

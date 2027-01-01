@@ -1441,6 +1441,165 @@ void test_stock_entries() {
           "published under addon/ for the stream index");
     check(vise_vfs::is_early_addon_path(tmg::detail::path_utf8(out / "0x0000000000000004.zdr")),
           "an addon/ path, registered by its number");
+    check(!tmg::linked_folder(root / "mods" / ".vise_cache", out) && !tmg::linked_folder(out, out) &&
+              tmg::linked_folder(out, root / "packages") == root / "packages",
+          "no linked folder on the way; a folder outside the root counts as linked");
+#ifndef _WIN32
+    // A linked mods/.vise_cache (above the folder's parent): nothing is removed or written through it.
+    {
+        const auto cache = root / "mods" / ".vise_cache";
+        const auto outside = root / "outside";
+        const auto stale = outside / "entries" / "addon" / "0x0000000000000009.zdr";
+        write_text(stale, "NOT OURS");
+        std::error_code lec;
+        std::filesystem::remove_all(cache, lec);
+        std::filesystem::create_directory_symlink(outside, cache, lec);
+        if (!lec) {
+            check(tmg::linked_folder(cache, out) == cache, "the linked .vise_cache is found");
+            error.clear();
+            check(!tmg::publish(out, {}, error, true, cache) && !error.empty() && std::filesystem::exists(stale),
+                  "a stale entry behind a linked .vise_cache is not removed");
+            error.clear();
+            check(!tmg::publish(out, built, error, true, cache) &&
+                      !std::filesystem::exists(outside / "entries" / "addon" / "0x0000000000000004.zdr"),
+                  "nor an entry written through it");
+            std::filesystem::remove(cache, lec);
+        }
+    }
+#endif
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+// Entries named instead of numbered (a sheet is looked up by the hash of its name), with a
+// S21DIFF1 over the stock bytes.
+void test_stock_entries_by_name() {
+    namespace se = vise_vfs::stock_entries;
+    const auto ok = se::parse_manifest(R"({"schema":"vise.stock_entries.v1","entries":[
+        {"name":"mycar_hullinfo","ext":"zmt","from":"0x00000000000000aa","file":"packs.rpf","diff":"d\\hull.s21diff"},
+        {"key":"0x0000000000000002","ext":"zmt","from":"0x00000000000000aa","file":"packs.rpf"}]})");
+    check(ok.ok, "an entries manifest with a name and a diff parses");
+    if (ok.ok) {
+        check(ok.entries[0].name == "mycar_hullinfo" &&
+                  ok.entries[0].key == vise_vfs::stem_hash64("mycar_hullinfo") && ok.entries[0].diff == "d/hull.s21diff" &&
+                  ok.entries[0].file_name() == "mycar_hullinfo.zmt" && ok.entries[1].name.empty() &&
+                  ok.entries[1].diff.empty() && ok.entries[1].file_name() == "0x0000000000000002.zmt",
+              "entries: a name is served under it and keyed by its hash, a diff path normalized");
+    }
+    const auto rejects = [](std::string_view items, const char* msg) {
+        const auto r = se::parse_manifest(std::string(R"({"schema":"vise.stock_entries.v1","entries":[)") +
+                                          std::string(items) + "]}");
+        check(!r.ok, msg);
+    };
+    rejects(R"({"key":"0x0000000000000001","name":"a","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
+            "a key and a name");
+    rejects(R"({"ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})", "neither a key nor a name");
+    rejects(R"({"name":"MyCar","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})", "an uppercase name");
+    rejects(R"({"name":"my/car","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})", "a name with a slash");
+    rejects(R"({"name":"0x0000000000000001","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
+            "a name that is a key");
+    rejects(R"({"name":"0x0000000000000000","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
+            "a name that is the zero key");
+    for (const char* device : {"con", "nul", "com1", "lpt9"}) {
+        rejects(std::string(R"({"name":")") + device + R"(","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
+                "a Windows device name");
+    }
+    check(se::valid_name("com0") && se::valid_name("console") && se::valid_name("nul_x"),
+          "names that only start like a device name");
+    rejects(std::string(R"({"name":")") + std::string(81u, 'a') + R"(","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
+            "a name over 80 bytes");
+    check(se::parse_manifest(std::string(R"({"schema":"vise.stock_entries.v1","entries":[{"name":")") +
+                             std::string(80u, 'a') +
+                             R"(","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"}]})")
+              .ok,
+          "a name of 80 bytes");
+    rejects(R"({"name":"mycar","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"},
+               {"name":"mycar","ext":"zmt","from":"0x00000000000000bb","file":"a.rpf"})",
+            "one name twice");
+    rejects(R"({"name":"mycar","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"},
+               {"key":"0x)" + tmg::detail::hex64(vise_vfs::stem_hash64("mycar")) +
+                R"(","ext":"zmt","from":"0x00000000000000bb","file":"a.rpf"})",
+            "a name and the key of its hash");
+    rejects(R"({"name":"stock","ext":"zmt","from":"0x)" + tmg::detail::hex64(vise_vfs::stem_hash64("stock")) +
+                R"(","file":"a.rpf"})",
+            "a name whose hash is from");
+    rejects(R"({"name":"mycar","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf","diff":"../x.s21diff"})",
+            "a diff outside entries/");
+    rejects(R"({"name":"mycar","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf","diff":1})", "a diff not a path");
+
+    const auto root = make_root("entries-by-name");
+    const Bytes plain = text("PSIN-sheet-of-32-bytes..........");
+    const Bytes page(32u, 7u);
+    const Bytes resource = as_rsc8(page);
+    const tmg::StockReader reader = [&](const tmg::StockRef& ref, Bytes& loose, std::string& ext, std::string& why) {
+        if (ref == tmg::StockRef{"packs.rpf", 0u, 0xAAu}) {
+            loose = plain;
+            ext = "zmt";
+            return true;
+        }
+        if (ref == tmg::StockRef{"levels.rpf", 0u, 0xBBu}) {
+            loose = resource;
+            ext = "zft";
+            return true;
+        }
+        why = "no such entry";
+        return false;
+    };
+    const auto a = root / "packages" / "aaa" / "entries";
+    write_text(a / "entries.json", R"({"schema":"vise.stock_entries.v1","entries":[
+        {"name":"mycar_hullinfo","ext":"zmt","from":"0x00000000000000aa","file":"packs.rpf","diff":"hull.s21diff"},
+        {"name":"mycar_body","ext":"zft","from":"0x00000000000000bb","file":"levels.rpf","diff":"body.s21diff"},
+        {"name":"mycar_vehicleinfostr","ext":"zmt","from":"0x00000000000000aa","file":"packs.rpf","diff":"old.s21diff"},
+        {"name":"mycar_lights","ext":"zmt","from":"0x00000000000000aa","file":"packs.rpf","diff":"missing.s21diff"},
+        {"name":"mycar_plain","ext":"zmt","from":"0x00000000000000aa","file":"packs.rpf"}]})");
+    write_file(a / "hull.s21diff", make_diff(plain, {{4u, text("HULL")}}));
+    write_file(a / "body.s21diff", make_diff(page, {{0u, text("BODY")}}));
+    write_file(a / "old.s21diff", make_diff(text("another game version's sheet..."), {{0u, text("X")}}));
+    const auto b = root / "packages" / "bbb" / "entries";
+    write_text(b / "entries.json", R"({"schema":"vise.stock_entries.v1","entries":[
+        {"name":"mycar_hullinfo","ext":"zmt","from":"0x00000000000000aa","file":"packs.rpf"}]})");
+    se::LoadReport report;
+    const auto built = se::load({{"aaa", a}, {"bbb", b}}, reader, report);
+    for (const std::string& line : report.messages) {
+        std::printf("  note: %s\n", line.c_str());
+    }
+    Bytes hull = plain;
+    std::copy_n("HULL", 4u, hull.begin() + 4);
+    Bytes body = page;
+    std::copy_n("BODY", 4u, body.begin());
+    check(built.size() == 3u && report.added == 3u && report.skipped == 3u, "three added; skipped: a diff for "
+                                                                           "another entry, a missing diff, a name taken");
+    if (built.size() == 3u) {
+        check(built[0].file_name() == "mycar_hullinfo.zmt" && built[0].entry == vise_vfs::stem_hash64("mycar_hullinfo") &&
+                  built[0].bytes == hull,
+              "a named entry with its diff applied");
+        check(built[1].file_name() == "mycar_body.zft" && built[1].bytes == as_rsc8(body),
+              "a resource's diff applies to its page, the RSC8 header kept");
+        check(built[2].file_name() == "mycar_plain.zmt" && built[2].bytes == plain, "a named entry without a diff");
+    }
+    const auto has = [&report](std::string_view s) {
+        return std::any_of(report.messages.begin(), report.messages.end(),
+                           [s](const std::string& m) { return m.find(s) != std::string::npos; });
+    };
+    check(has("aaa entries[2] mycar_vehicleinfostr.zmt: diff old.s21diff: not the expected game entry"),
+          "a diff for other stock bytes is skipped with its reason");
+    check(has("aaa entries[3] mycar_lights.zmt: diff missing.s21diff is missing"), "a missing diff is skipped");
+    check(has("bbb entries[0] mycar_hullinfo.zmt: the name is aaa's already"), "a name taken by an earlier package");
+
+    const auto out = root / "mods" / ".vise_cache" / "entries" / "addon";
+    std::string error;
+    check(tmg::publish(out, built, error, true) && read_file(out / "mycar_hullinfo.zmt") == hull &&
+              read_file(out / "mycar_body.zft") == as_rsc8(body),
+          "published under addon/ by name");
+    check(vise_vfs::is_early_addon_path(tmg::detail::path_utf8(out / "mycar_hullinfo.zmt")),
+          "an addon/ path, registered by its name");
+    const std::vector<tmg::BuiltEntry> fewer(built.begin(), built.begin() + 1);
+    check(tmg::publish(out, fewer, error, true) && std::filesystem::exists(out / "mycar_hullinfo.zmt") &&
+              !std::filesystem::exists(out / "mycar_body.zft") && !std::filesystem::exists(out / "mycar_plain.zmt"),
+          "a Rescan that serves fewer named entries removes the others");
+    write_text(root / "tables-out" / "keep.zmt", "a package's own file");
+    check(tmg::publish(root / "tables-out", {}, error) && std::filesystem::exists(root / "tables-out" / "keep.zmt"),
+          "without own_folder, a named file that is not a table stays");
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
 }
@@ -1502,6 +1661,7 @@ int main() {
     test_load();
     test_load_clones();
     test_stock_entries();
+    test_stock_entries_by_name();
     test_served_over_named_copy();
     std::printf("vise_vfs_table_merge_tests: %d passed, %d failed\n", g_passes, g_failures);
     return g_failures == 0 ? 0 : 1;

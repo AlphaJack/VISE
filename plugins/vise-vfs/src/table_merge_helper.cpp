@@ -175,7 +175,10 @@ bool serve_stock_entries(const Run& run, CachedStockState& state, std::unique_pt
     std::string error;
     bool published = false;
     try {
-        published = tmg::publish(run.entries_out_dir, built, error);
+        // entries_out_dir is <mods>/.vise_cache/entries/addon: nothing is written or removed
+        // through a linked .vise_cache or entries/ either.
+        published = tmg::publish(run.entries_out_dir, built, error, true,
+                                 run.entries_out_dir.parent_path().parent_path());
     } catch (const std::exception& ex) {
         error = ex.what();
     }

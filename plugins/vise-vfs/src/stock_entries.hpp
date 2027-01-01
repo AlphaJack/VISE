@@ -2,9 +2,10 @@
 
 // Stock entries under new keys (`packages/<id>/entries/entries.json`, schema
 // `vise.stock_entries.v1`). Header-only, C++20, portable: a package names a stock entry of
-// the title (by its key and the archive holding it) and a new key, and vise-vfs reads the
-// entry from the player's own archives (rpf9.hpp, as the table merge does) and serves it as
-// a new asset under that key (`addon/0x<16 hex>.<ext>`, see plugin_entry.cpp). A vehicle
+// the title (by its key and the archive holding it) and a new key or name, and vise-vfs reads
+// the entry from the player's own archives (rpf9.hpp, as the table merge does), applies the
+// package's S21DIFF1 to it when it gives one, and serves it as a new asset under that key
+// (`addon/0x<16 hex>.<ext>`) or name (`addon/<name>.<ext>`, see plugin_entry.cpp). A vehicle
 // that reuses a stock model or sheet under its own key needs no copy of the title's bytes.
 
 #include "table_merge.hpp"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -31,13 +33,37 @@ inline constexpr std::size_t kMaxItems = 256u;
 // All entries served at once: the same budget as byte ranges.
 inline constexpr std::uint64_t kMaxTotalBytes = 512ull << 20;
 
+// A new entry's name: 1 to 80 lowercase letters, digits or `_`, not `0x` and 16 hex digits
+// (that is a key) nor a Windows device name (`con`, `nul`, `com1`...). Served as `<name>.<ext>`, registered under the hash of its name.
+inline constexpr std::size_t kMaxNameBytes = 80u;
+
+[[nodiscard]] inline bool valid_name(std::string_view s) noexcept {
+    const bool numbered = s.size() == 18u && s.substr(0u, 2u) == "0x" &&
+                          std::all_of(s.begin() + 2, s.end(),
+                                      [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    // Windows device names: `nul.zmt` may open the device, not a file.
+    const bool device = s == "con" || s == "prn" || s == "aux" || s == "nul" ||
+                        (s.size() == 4u && (s.substr(0u, 3u) == "com" || s.substr(0u, 3u) == "lpt") && s[3] >= '1' &&
+                         s[3] <= '9');
+    return !s.empty() && s.size() <= kMaxNameBytes && !numbered && !device &&
+           std::all_of(s.begin(), s.end(),
+                       [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
+}
+
 struct EntryDecl {
-    std::uint64_t key = 0u;     // the new key
+    std::uint64_t key = 0u;     // the new key (with `name`: the hash of the name)
+    std::string name;           // the new name; empty: served by `key`
     std::string ext;            // the entry's file extension
     std::uint64_t from = 0u;    // the stock entry's key
     std::string file;           // the title archive holding it
     std::uint64_t nested = 0u;  // nested archive inside `file`, 0 for none
+    std::string diff;           // S21DIFF1 over the stock entry, relative to entries/; empty: none
     std::size_t index = 0u;
+
+    // `addon/` file name of the served entry.
+    [[nodiscard]] std::string file_name() const {
+        return (name.empty() ? "0x" + table_merge::detail::hex64(key) : name) + "." + ext;
+    }
 };
 
 struct ParseResult {
@@ -99,15 +125,27 @@ struct ParseResult {
         if (item.type != JsonValue::Type::Object) {
             return fail(where + "must be an object");
         }
-        if (!table_merge::detail::only_keys(item, {"key", "ext", "from", "file", "archive", "note"}, bad)) {
+        if (!table_merge::detail::only_keys(item, {"key", "name", "ext", "from", "file", "archive", "diff", "note"},
+                                            bad)) {
             return fail(where + "unknown key '" + bad + "'");
         }
         EntryDecl decl;
         decl.index = i;
         const JsonValue* key = table_merge::detail::field(item, "key");
-        if (key == nullptr || key->type != JsonValue::Type::String ||
-            !table_merge::parse_entry_number(key->text, decl.key)) {
+        const JsonValue* name = table_merge::detail::field(item, "name");
+        if ((key == nullptr) == (name == nullptr)) {
+            return fail(where + "give one of key and name");
+        }
+        if (key != nullptr && (key->type != JsonValue::Type::String ||
+                               !table_merge::parse_entry_number(key->text, decl.key))) {
             return fail(where + "key: must be \"0x\" and 16 hex digits");
+        }
+        if (name != nullptr) {
+            if (name->type != JsonValue::Type::String || !valid_name(name->text)) {
+                return fail(where + "name: 1 to 80 lowercase letters, digits or _ (not a key, not a reserved device name)");
+            }
+            decl.name = name->text;
+            decl.key = vise_vfs::stem_hash64(decl.name);
         }
         const JsonValue* from = table_merge::detail::field(item, "from");
         if (from == nullptr || from->type != JsonValue::Type::String ||
@@ -115,7 +153,7 @@ struct ParseResult {
             return fail(where + "from: must be \"0x\" and 16 hex digits (the stock entry's key)");
         }
         if (decl.key == decl.from) {
-            return fail(where + "key: another key than from");
+            return fail(where + (decl.name.empty() ? "key: another key than from" : "name: the name of from itself"));
         }
         const JsonValue* ext = table_merge::detail::field(item, "ext");
         if (ext == nullptr || ext->type != JsonValue::Type::String || !table_merge::valid_ext(ext->text)) {
@@ -138,6 +176,13 @@ struct ParseResult {
                 return fail(where + "archive: must be \"0x\" and 16 hex digits (the nested archive's key)");
             }
         }
+        if (const JsonValue* diff = table_merge::detail::field(item, "diff"); diff != nullptr) {
+            if (diff->type != JsonValue::Type::String ||
+                !table_merge::normalize_relative(diff->text, decl.diff, error)) {
+                return fail(where + "diff: a S21DIFF1 file under entries/" +
+                            (diff->type == JsonValue::Type::String ? " (" + error + ")" : std::string()));
+            }
+        }
         if (const JsonValue* note = table_merge::detail::field(item, "note");
             note != nullptr && note->type != JsonValue::Type::String) {
             return fail(where + "note: must be a string");
@@ -145,7 +190,7 @@ struct ParseResult {
         const bool twice = std::any_of(result.entries.begin(), result.entries.end(),
                                        [&decl](const EntryDecl& e) { return e.key == decl.key; });
         if (twice) {
-            return fail(where + "key: given twice");
+            return fail(where + (decl.name.empty() ? "key" : "name") + ": given twice");
         }
         result.entries.push_back(std::move(decl));
     }
@@ -172,10 +217,11 @@ struct LoadReport {
 };
 
 // Reads `entries/entries.json` of every package in `packages` (package order, lowest
-// first) and, for each entry, the stock entry `stock` reads from the title. A key given
-// by an earlier package stays that package's: a later one is skipped with one message, as
-// is an entry whose stock entry cannot be read or is of another type than `ext` says. A
-// manifest that does not parse is skipped whole. Never writes.
+// first) and, for each entry, the stock entry `stock` reads from the title, with the
+// entry's diff applied. A key (or name) given by an earlier package stays that package's: a
+// later one is skipped with one message, as is an entry whose stock entry cannot be read, is
+// of another type than `ext` says or does not take its diff. A manifest that does not parse
+// is skipped whole. Never writes.
 [[nodiscard]] inline std::vector<table_merge::BuiltEntry> load(const std::vector<table_merge::PackageTables>& packages,
                                                                const table_merge::StockReader& stock,
                                                                LoadReport& report) {
@@ -203,14 +249,13 @@ struct LoadReport {
             continue;
         }
         for (const EntryDecl& e : parsed.entries) {
-            const std::string where = pkg.id + " entries[" + std::to_string(e.index) + "] 0x" +
-                                      table_merge::detail::hex64(e.key) + "." + e.ext;
+            const std::string where = pkg.id + " entries[" + std::to_string(e.index) + "] " + e.file_name();
             const auto skip = [&report, &where](const std::string& reason) {
                 ++report.skipped;
                 report.note(where + ": " + reason + "; skipped");
             };
             if (const auto it = owner.find(e.key); it != owner.end()) {
-                skip("the key is " + it->second + "'s already");
+                skip(std::string(e.name.empty() ? "the key" : "the name") + " is " + it->second + "'s already");
                 continue;
             }
             const table_merge::StockRef ref{e.file, e.nested, e.from};
@@ -227,6 +272,21 @@ struct LoadReport {
                      " entry, not ." + e.ext);
                 continue;
             }
+            if (!e.diff.empty()) {
+                Bytes d;
+                std::string dw;
+                if (!table_merge::detail::read_contained(pkg.dir, e.diff, d, dw)) {
+                    skip("diff " + e.diff + " is " + dw);
+                    continue;
+                }
+                try {
+                    const table_merge::LooseEntry split = table_merge::split_loose(loose);
+                    loose = table_merge::join_loose(split, table_merge::diff_apply(d, split.body));
+                } catch (const std::exception& ex) {
+                    skip("diff " + e.diff + ": " + ex.what());
+                    continue;
+                }
+            }
             if (report.bytes + loose.size() > kMaxTotalBytes) {
                 skip("past the 512 MiB budget of all entries");
                 continue;
@@ -237,6 +297,9 @@ struct LoadReport {
             b.entry = e.key;
             b.ext = e.ext;
             b.bytes = std::move(loose);
+            if (!e.name.empty()) {
+                b.served = e.file_name();
+            }
             built.push_back(std::move(b));
             ++report.added;
         }
