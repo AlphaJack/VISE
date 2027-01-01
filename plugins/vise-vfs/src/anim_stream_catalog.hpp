@@ -122,31 +122,23 @@ struct FilePrefix {
     std::vector<uint8_t> bytes;
 };
 
-[[nodiscard]] inline FilePrefix read_file_prefix(const std::filesystem::path& path, std::size_t want) {
+// The first bytes of a file and its size. An open goes through every file system filter,
+// such as a virus scanner, so a caller that needs more of the file goes on with `in`.
+[[nodiscard]] inline FilePrefix read_file_prefix(std::ifstream& in, std::size_t want) {
     FilePrefix out{};
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        out.reason = "animation stream file is unreadable";
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size < 0) { // Also when the file did not open.
         return out;
     }
-    const auto sz = std::filesystem::file_size(path, ec);
-    if (ec) {
-        out.reason = "animation stream file is unreadable";
-        return out;
-    }
-    out.file_size = static_cast<std::uint64_t>(sz);
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        out.reason = "animation stream file is unreadable";
-        return out;
-    }
+    out.file_size = static_cast<std::uint64_t>(size);
     const std::size_t n = static_cast<std::size_t>(
         std::min<std::uint64_t>(out.file_size, static_cast<std::uint64_t>(want)));
     out.bytes.resize(n);
+    in.seekg(0, std::ios::beg);
     if (n > 0u) {
         in.read(reinterpret_cast<char*>(out.bytes.data()), static_cast<std::streamsize>(n));
         if (static_cast<std::size_t>(in.gcount()) != n) {
-            out.reason = "animation stream file is unreadable";
             out.bytes.clear();
             return out;
         }
@@ -154,6 +146,11 @@ struct FilePrefix {
     out.ok = true;
     out.reason = nullptr;
     return out;
+}
+
+[[nodiscard]] inline FilePrefix read_file_prefix(const std::filesystem::path& path, std::size_t want) {
+    std::ifstream in(path, std::ios::binary);
+    return read_file_prefix(in, want);
 }
 
 [[nodiscard]] inline AnimValidateResult reject(const char* reason) noexcept {
@@ -824,7 +821,8 @@ inline void count_move_states(const uint8_t* data, std::size_t begin, std::size_
     out_reason = "zcd: file is unreadable";
     const std::filesystem::path path(
         std::u8string(reinterpret_cast<const char8_t*>(utf8_path.data()), utf8_path.size()));
-    const auto head = anim_detail::read_file_prefix(path, 16u);
+    std::ifstream in(path, std::ios::binary);
+    const auto head = anim_detail::read_file_prefix(in, 16u);
     if (!head.ok) {
         out_reason = head.reason;
         return false;
@@ -844,11 +842,6 @@ inline void count_move_states(const uint8_t* data, std::size_t begin, std::size_
     constexpr std::uint64_t kMaxSys = 32ull * 1024ull * 1024ull;
     if (static_cast<std::uint64_t>(checked.sys_size) > kMaxSys) {
         out_reason = "zcd: system page too large to parse";
-        return false;
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        out_reason = "zcd: file is unreadable";
         return false;
     }
     in.seekg(16, std::ios::beg);

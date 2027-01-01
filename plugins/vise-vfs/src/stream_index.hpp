@@ -185,15 +185,12 @@ struct MapLooseValidate {
 [[nodiscard]] inline const char* preflight_stream_file(std::string_view utf8_path,
                                                        std::string_view ext) {
     if (is_animation_loose_ext(ext)) {
-        const AnimValidateResult pre = validate_animation_loose_file(utf8_path, ext);
+        // The clip dictionary walk checks the header too, so each file is opened once.
+        const AnimValidateResult pre = anim_detail::ext_is(ext, "zcd")
+                                           ? validate_zcd_clip_dictionary(utf8_path)
+                                           : validate_animation_loose_file(utf8_path, ext);
         if (!pre.ok) {
             return pre.reason != nullptr ? pre.reason : "animation stream rejected";
-        }
-        if (anim_detail::ext_is(ext, "zcd")) {
-            const AnimValidateResult deep = validate_zcd_clip_dictionary(utf8_path);
-            if (!deep.ok) {
-                return deep.reason != nullptr ? deep.reason : "zcd: clip table rejected";
-            }
         }
         return nullptr;
     }

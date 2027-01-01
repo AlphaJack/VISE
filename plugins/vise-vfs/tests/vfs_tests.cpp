@@ -39,6 +39,14 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32) && !defined(_DLL)
+// This program's own import slots. The static C++ runtime looks for files through them.
+extern "C" {
+extern void* __imp_CreateFileW;
+extern void* __imp_GetFileAttributesExW;
+}
+#endif
+
 namespace {
 
 int g_passes = 0;
@@ -3575,6 +3583,94 @@ struct TempStreamFolder {
     std::filesystem::path path;
 };
 
+// A clip dictionary the checks refuse for its zero size nibbles.
+std::vector<uint8_t> make_refused_zcd() {
+    auto bytes = make_minimal_zcd();
+    put_u32(bytes, 8u, 0x380u);
+    put_u32(bytes, 12u, 0u);
+    return bytes;
+}
+
+void test_refused_clip_dictionaries_keep_their_reason() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_refused_clips");
+    const auto good = make_minimal_zcd();
+    auto no_magic = good;
+    no_magic[0] = 0u;
+    auto other_version = good;
+    other_version[4] = 0x40u;
+    const std::string removed = folder.write("removed.zcd", good);
+    std::filesystem::remove(folder.path / "removed.zcd");
+    std::filesystem::create_directories(folder.path / "folder.zcd");
+    const auto directory = (folder.path / "folder.zcd").u8string();
+    const std::pair<std::string, const char*> refused[] = {
+        {removed, "animation stream file is unreadable"},
+        {std::string(reinterpret_cast<const char*>(directory.data()), directory.size()),
+         "animation stream file is unreadable"},
+        {folder.write("empty.zcd", {}), "zcd: file smaller than 32 bytes"},
+        {folder.write("header.zcd", {good.begin(), good.begin() + 16}), "zcd: file truncated before RSC8 pages"},
+        {folder.write("truncated.zcd", {good.begin(), good.begin() + 40}), "zcd: file truncated before RSC8 pages"},
+        {folder.write("no_magic.zcd", no_magic), "zcd: missing RSC8 magic"},
+        {folder.write("version.zcd", other_version), "zcd: resource version byte is not 65"},
+        {folder.write("nibble.zcd", make_refused_zcd()), "zcd: RSC8 nibble version is not 65"},
+    };
+    for (const auto& [path, expected] : refused) {
+        const char* reason = preflight_stream_file(path, "zcd");
+        check(reason != nullptr && std::strcmp(reason, expected) == 0,
+              "a refused clip dictionary keeps the reason of its header check");
+    }
+}
+
+#if defined(_WIN32) && !defined(_DLL)
+std::atomic<int> g_file_lookups{0};
+decltype(&CreateFileW) g_create_file = nullptr;
+decltype(&GetFileAttributesExW) g_file_attributes = nullptr;
+
+HANDLE WINAPI counted_create_file(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
+                                  DWORD disposition, DWORD flags, HANDLE like) {
+    ++g_file_lookups;
+    return g_create_file(path, access, share, security, disposition, flags, like);
+}
+BOOL WINAPI counted_file_attributes(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID out) {
+    ++g_file_lookups;
+    return g_file_attributes(path, level, out);
+}
+
+void set_import(void*& slot, void* function) {
+    DWORD protection = 0u;
+    VirtualProtect(&slot, sizeof(slot), PAGE_READWRITE, &protection);
+    InterlockedExchangePointer(&slot, function);
+    VirtualProtect(&slot, sizeof(slot), protection, &protection);
+}
+
+// How often `work` opens a file or asks for its attributes. Each time goes through every file system filter.
+template <typename Work>
+int count_file_lookups(Work&& work) {
+    g_create_file = &CreateFileW;
+    g_file_attributes = &GetFileAttributesExW;
+    set_import(__imp_CreateFileW, reinterpret_cast<void*>(&counted_create_file));
+    set_import(__imp_GetFileAttributesExW, reinterpret_cast<void*>(&counted_file_attributes));
+    g_file_lookups = 0;
+    work();
+    const int lookups = g_file_lookups;
+    set_import(__imp_CreateFileW, reinterpret_cast<void*>(g_create_file));
+    set_import(__imp_GetFileAttributesExW, reinterpret_cast<void*>(g_file_attributes));
+    return lookups;
+}
+
+void test_stream_checks_open_a_file_once() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_one_open");
+    const std::string clip = folder.write("clip.zcd", make_minimal_zcd());
+    const std::string refused = folder.write("refused.zcd", make_refused_zcd());
+    bool good = false;
+    check(count_file_lookups([&] { good = preflight_stream_file(clip, "zcd") == nullptr; }) == 1 && good,
+          "the checks of a clip dictionary open it once");
+    check(count_file_lookups([&] { good = preflight_stream_file(refused, "zcd") == nullptr; }) == 1 && !good,
+          "the checks of a refused clip dictionary open it once");
+}
+#endif
+
 #if defined(_WIN32)
 void test_full_animation_catalog_reads_no_more_files() {
     using namespace vise_vfs;
@@ -5364,6 +5460,10 @@ int main() {
     test_libcxx_atomic_and_edge_hardening();
     test_readable_regions_cache();
     test_animation_preflight_and_catalog();
+    test_refused_clip_dictionaries_keep_their_reason();
+#if defined(_WIN32) && !defined(_DLL)
+    test_stream_checks_open_a_file_once();
+#endif
 #if defined(_WIN32)
     test_full_animation_catalog_reads_no_more_files();
 #endif
