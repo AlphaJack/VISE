@@ -23994,7 +23994,7 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
             return;
         }
 
-        // 3. Preserve original story protagonist handle (NEVER delete Jason/Lucia!).
+        // 3. Preserve original story protagonist handle & player personality (NEVER delete Jason/Lucia!).
         const bool old_is_temp = std::any_of(
             morphed_temp_peds_.begin(), morphed_temp_peds_.end(),
             [&](vise::NativeHandle h) { return handles_equal(h, old_ped); });
@@ -24006,14 +24006,48 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
                 pc_hash = story_protagonist_perschar_for_model(original_protagonist_model_hash_);
             }
             original_protagonist_perschar_hash_ = pc_hash;
+            const uint32_t p_hash = inv_.call<uint32_t>(natives::hash::GET_PED_PERSONALITY, old_ped);
+            if (p_hash != 0u) {
+                original_protagonist_personality_hash_ = p_hash;
+            }
+        } else if (original_protagonist_personality_hash_ == 0u && original_protagonist_ped_.valid() &&
+                   inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, original_protagonist_ped_)) {
+            original_protagonist_personality_hash_ =
+                inv_.call<uint32_t>(natives::hash::GET_PED_PERSONALITY, original_protagonist_ped_);
         }
 
-        // 4. Switch player control cleanly to the new ped.
+        // 3b. Snapshot target NPC relationship group (so other NPCs perceive you as that NPC)
+        // and apply the protagonist's player personality to humanoid NPCs so gun-holding
+        // animations, melee/punching, and combat locomotion stay player-grade.
+        const bool is_human = inv_.call<bool>(natives::hash::IS_PED_HUMAN, new_ped);
+        pending_ped_morph_.target_is_human = is_human;
+        uint32_t npc_rel = 0u;
+        if (pending_ped_morph_.source_outfit_ped.valid() &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_ped_morph_.source_outfit_ped)) {
+            npc_rel = inv_.call<uint32_t>(
+                natives::hash::GET_PED_RELATIONSHIP_GROUP_HASH, pending_ped_morph_.source_outfit_ped);
+        }
+        if (npc_rel == 0u) {
+            npc_rel = inv_.call<uint32_t>(natives::hash::GET_PED_RELATIONSHIP_GROUP_HASH, new_ped);
+        }
+        if (npc_rel == 0u) {
+            npc_rel = inv_.call<uint32_t>(natives::hash::GET_PED_RELATIONSHIP_GROUP_DEFAULT, new_ped);
+        }
+        pending_ped_morph_.target_rel_group_hash = npc_rel;
+
+        if (is_human && original_protagonist_personality_hash_ != 0u) {
+            if (!scarlett::apply_player_personality_override(new_ped, original_protagonist_personality_hash_)) {
+                inv_.call<void>(natives::hash::SET_PED_PERSONALITY, new_ped, original_protagonist_personality_hash_);
+            }
+        }
+
+        // 4. Switch player control cleanly to the new ped (bKeepTasks = false so NPC ambient
+        // tasks are cleared and player combat/melee control binds cleanly).
         const bool swapped = inv_.call<bool>(
             natives::hash::CHANGE_PLAYER_TO_PED,
             static_cast<int32_t>(0),
             new_ped,
-            true,
+            false,
             false,
             false);
 
@@ -24091,6 +24125,34 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
         inv_.call<void>(natives::hash::SET_ENTITY_DYNAMIC, np, true);
         inv_.call<void>(natives::hash::SET_ENTITY_HAS_GRAVITY, np, true);
         (void)scarlett::set_entity_visibility_safe(inv_, np, true);
+
+        // Re-assert player personality + clear NPC melee/weapon locks on humanoid morphs, then
+        // restore the NPC's relationship group so other NPCs treat you as that NPC.
+        if (!handles_equal(np, original_protagonist_ped_)) {
+            if (pending_ped_morph_.target_is_human) {
+                if (original_protagonist_personality_hash_ != 0u) {
+                    (void)scarlett::apply_player_personality_override(
+                        np, original_protagonist_personality_hash_);
+                }
+                inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, np,
+                                natives::ped_config_flag::DISABLE_MELEE, false);
+                inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, np,
+                                natives::ped_config_flag::BLOCK_WEAPON_SWITCHING, false);
+                inv_.call<void>(natives::hash::CLEAR_PED_MELEE_ACTION_DISABLE_FLAGS, np,
+                                static_cast<uint64_t>(0xFFFFFFFFFFFFFFFFULL));
+                inv_.call<void>(natives::hash::SET_PED_FLEE_ATTRIBUTES, np, 0, false);
+            }
+            constexpr uint32_t kPlayerRelGroupHash = 0x6F0783F5u; // joaat("PLAYER")
+            if (pending_ped_morph_.target_rel_group_hash != 0u &&
+                pending_ped_morph_.target_rel_group_hash != kPlayerRelGroupHash) {
+                inv_.call<void>(natives::hash::SET_PED_RELATIONSHIP_GROUP_HASH, np,
+                                pending_ped_morph_.target_rel_group_hash);
+                inv_.call<void>(natives::hash::SET_PED_RELATIONSHIP_GROUP_DEFAULT, np,
+                                pending_ped_morph_.target_rel_group_hash);
+                inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, np,
+                                natives::ped_config_flag::KEEP_RELATIONSHIP_GROUP_AFTER_CLEANUP, true);
+            }
+        }
 
         const uint64_t actual_model = inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, np);
         {
@@ -25265,6 +25327,14 @@ MenuPage Trainer::build_spawned_npc_outfit_page(std::size_t idx) {
     }
 
     const auto target_handle = spawned_npcs[idx].handle;
+    p.rows.push_back(make_action(
+        "Remove All Clothes",
+        "Removes all worn clothing slots while preserving or defaulting to modeled base anatomy parts when enabled.",
+        [this, idx, target_handle]() {
+            remove_spawned_npc_wardrobe_tag(
+                idx, target_handle, wardrobe_logic::kStripAllClothesTag, "All Clothes");
+        },
+        "ALL"));
     for (const auto& tag : kWardrobeStripTags) {
         const uint32_t h = tag.tag_hash;
         const std::string name = tag.display_name;
@@ -25892,6 +25962,14 @@ void Trainer::equip_catalog_wardrobe_item(uint32_t item_hash, const std::string&
                 const bool removed = !remove_cats.empty() &&
                     scarlett::remove_ped_metaped_categories(
                         inv_, ped, remove_cats.data(), remove_cats.size(), &rm_reason);
+                if (removed && target_ci != nullptr && wardrobe_default_modeled_base_parts()) {
+                    const auto pm = wardrobe_logic::wardrobe_category_places(target_ci->category_idx);
+                    const bool need_top = (pm.places & (wardrobe_logic::kPlaceTop | wardrobe_logic::kPlaceBra)) != 0u;
+                    const bool need_bottom = (pm.places & wardrobe_logic::kPlaceLegs) != 0u;
+                    if (need_top || need_bottom) {
+                        (void)scarlett::ensure_ped_modeled_base_parts(inv_, ped, need_top, need_bottom);
+                    }
+                }
                 char log_buf[160]{};
                 std::snprintf(log_buf, sizeof(log_buf),
                               "[wardrobe] live unequip: item=0x%08X cats=%zu ok=%d reason=%s",
@@ -26253,6 +26331,16 @@ bool Trainer::wardrobe_show_all_genders() const {
     return wardrobe_show_all_genders_;
 }
 
+void Trainer::set_wardrobe_default_modeled_base_parts(bool enabled) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    wardrobe_default_modeled_base_parts_ = enabled;
+}
+
+bool Trainer::wardrobe_default_modeled_base_parts() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return wardrobe_default_modeled_base_parts_;
+}
+
 bool Trainer::wardrobe_is_male() const {
     std::lock_guard<std::mutex> lk(state_mutex_);
     if (wardrobe_inventory_loaded_) {
@@ -26578,8 +26666,9 @@ void Trainer::remove_wardrobe_tag(uint32_t tag_hash, const std::string& label) {
             log(VISE_LOG_INFO, begin_buf);
         }
 
+        const bool preserve_base_parts = wardrobe_default_modeled_base_parts();
         const scarlett::OutfitSlotStripResult stripped =
-            scarlett::strip_ped_outfit_slot(inv_, ped, tag_hash);
+            scarlett::strip_ped_outfit_slot(inv_, ped, tag_hash, preserve_base_parts);
         if (!stripped.collection_ready) {
             log(VISE_LOG_ERROR, "[wardrobe] outfit collection was not allocated");
         }
@@ -26624,10 +26713,13 @@ void Trainer::remove_wardrobe_tag(uint32_t tag_hash, const std::string& label) {
         log(VISE_LOG_INFO, diag);
 
         const size_t n = unequipped + static_cast<size_t>(stripped.removed);
-        if (stripped.removed > 0u && !stripped.request_pending && unequipped == 0u && !stripped.knocked_props) {
+        if ((stripped.removed > 0u || stripped.base_parts_applied > 0u) &&
+            !stripped.request_pending && unequipped == 0u && !stripped.knocked_props) {
             notify("Outfit request not armed for " + resolved);
         } else if (n > 0u) {
             notify("Stripped " + resolved + " (" + std::to_string(n) + (n == 1u ? " item)" : " items)"));
+        } else if (stripped.base_parts_applied > 0u) {
+            notify("Applied modeled base parts for " + resolved);
         } else if (stripped.knocked_props) {
             notify("Stripped " + resolved);
         } else if (!stripped.collection_ready) {
@@ -26675,7 +26767,8 @@ void Trainer::remove_spawned_npc_wardrobe_tag(std::size_t idx,
             return;
         }
 
-        const auto stripped = scarlett::strip_ped_outfit_slot(inv_, target, tag_hash);
+        const bool preserve_base_parts = wardrobe_default_modeled_base_parts();
+        const auto stripped = scarlett::strip_ped_outfit_slot(inv_, target, tag_hash, preserve_base_parts);
         if (!stripped.collection_ready) {
             notify("Failed to create NPC outfit collection");
             return;
@@ -28446,6 +28539,21 @@ MenuPage Trainer::build_wardrobe_strip_page() {
     p.id = "wardrobe_strip";
     p.subtitle = "STRIP / REMOVE BY SLOT TAG";
     p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Remove All Clothes",
+        "Removes all worn clothing slots in one step while keeping or defaulting to modeled base anatomy parts when enabled.",
+        [this]() { remove_wardrobe_tag(wardrobe_logic::kStripAllClothesTag, "All Clothes"); },
+        "ALL"));
+    p.rows.push_back(make_toggle(
+        "Default to Modeled Base Parts",
+        "ON preserves existing nude NPC anatomy parts and defaults stripped top/bottom/full slots to modeled base parts instead of blank geometry.",
+        wardrobe_default_modeled_base_parts(),
+        [this](bool v) {
+            set_wardrobe_default_modeled_base_parts(v);
+            notify(v ? "Strip clothes: Default to modeled base parts ON"
+                     : "Strip clothes: Default to modeled base parts OFF");
+        }));
 
     for (const auto& tag : kWardrobeStripTags) {
         const uint32_t h = tag.tag_hash;

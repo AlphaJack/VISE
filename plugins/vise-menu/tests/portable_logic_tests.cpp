@@ -1885,11 +1885,19 @@ void test_wardrobe_logic() {
         CHECK(owners == 1);
     }
 
+    CHECK(strip_tag_affects_full_body(kStripAllClothesTag));
     CHECK(strip_tag_affects_full_body(natives::joaat32("outfits")));
     CHECK(strip_tag_affects_full_body(natives::joaat32("shirts_full")));
     CHECK(strip_tag_affects_full_body(natives::joaat32("pants")));
     CHECK(!strip_tag_affects_full_body(natives::joaat32("hats")));
     CHECK(!strip_tag_affects_full_body(natives::joaat32("coats")));
+    CHECK(wardrobe_category_matches_strip_tag(kStripAllClothesTag, 0u));
+    CHECK(wardrobe_category_matches_strip_tag(kStripAllClothesTag, 30u));
+    CHECK(!wardrobe_category_matches_strip_tag(kStripAllClothesTag, 31u));
+    CHECK(is_modeled_anatomy_category(kMetaCatBodyNipples));
+    CHECK(is_modeled_anatomy_category(kMetaCatBodyGenitalsFemale));
+    CHECK(is_modeled_anatomy_category(kMetaCatBodyGenitalsMale));
+    CHECK(!is_modeled_anatomy_category(natives::joaat32("pants")));
     CHECK(!wardrobe_category_matches_strip_tag(0u, 0u));
     CHECK(!wardrobe_category_matches_strip_tag(natives::joaat32("unknown_slot"), 8u));
 
