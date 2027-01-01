@@ -1,3 +1,4 @@
+#include "menu_i18n.hpp"
 #include "trainer.hpp"
 #include "menu_rows.hpp"
 
@@ -62,7 +63,7 @@ std::string format_story_node_label(uint32_t node) {
     const auto hash = format_hash32(node);
     if (const auto* mission = vise::story::find(node); mission && mission->title[0] != '\0')
         return std::string(mission->title) + " (" + hash + ")";
-    return "Flow node " + hash;
+    return global_menu_i18n().format("Flow node {}", {hash});
 }
 
 // The 1 Hz active-node walk is only useful while those rows are on screen.
@@ -93,7 +94,7 @@ void Trainer::add_story_flow_catalog_rows(MenuPage& page) {
     if (!available) {
         active_row.right_text = "INSPECT";
     } else {
-        active_row.right_text = std::to_string(active_count) + (running ? " | RUN" : " | PAUSED");
+        active_row.right_text = global_menu_i18n().format(running ? "{} | RUN" : "{} | PAUSED", {std::to_string(active_count)});
     }
     page.rows.push_back(std::move(active_row));
 
@@ -104,7 +105,7 @@ void Trainer::add_story_flow_catalog_rows(MenuPage& page) {
     page.rows.push_back(std::move(all));
     for (int chapter = 1; chapter <= 5; ++chapter) {
         const auto label = std::to_string(chapter);
-        page.rows.push_back(make_submenu("Chapter " + label, "Browse story nodes by category. Story jumps can skip side-task setup.",
+        page.rows.push_back(make_submenu(global_menu_i18n().format("Chapter {}", {label}), "Browse story nodes by category. Story jumps can skip side-task setup.",
                                         "story_flow_chapter_" + label));
     }
 }
@@ -192,7 +193,7 @@ MenuPage Trainer::build_story_flow_active_page() {
         const auto* mission = vise::story::find(node);
         const std::string title = (mission && mission->title[0] != '\0')
             ? std::string(mission->title)
-            : "Flow node " + hash;
+            : global_menu_i18n().format("Flow node {}", {hash});
         std::string description;
         if (mission) {
             description = "Chapter " + std::to_string(mission->chapter) + " / " +
@@ -287,7 +288,7 @@ MenuPage Trainer::build_story_flow_page(int chapter) {
                 if (page.rows.size() == group_start)
                     page.rows.push_back(make_section(group));
                 const auto hash = format_hash32(mission.node);
-                const std::string title = mission.title[0] ? mission.title : "Flow node " + hash;
+                const std::string title = mission.title[0] ? mission.title : global_menu_i18n().format("Flow node {}", {hash});
                 const std::string description = group + " | " + hash +
                     (mission.id[0] ? std::string(" | ") + mission.id : "");
                 auto row = make_submenu(title, description, "story_flow_node_" + std::to_string(i));

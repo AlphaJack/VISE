@@ -1,3 +1,4 @@
+#include "menu_i18n.hpp"
 #include "trainer.hpp"
 
 #include "menu_rows.hpp"
@@ -208,7 +209,7 @@ MenuPage Trainer::build_prop_sets_page(const std::string& menu_id) {
     page.rows.push_back(make_action("Clear Loaded Props", "Remove objects spawned by a saved set.",
         [this] { enqueue([this] { clear_loaded_props(); }); }));
     for (const auto& set : prop_sets_.entries()) {
-        page.rows.push_back(make_submenu(set.name, std::to_string(set.props.size()) + " props", std::string(kSetPrefix) + set.name));
+        page.rows.push_back(make_submenu(set.name, global_menu_i18n().format("{} props", {std::to_string(set.props.size())}), std::string(kSetPrefix) + set.name));
     }
     return page;
 }

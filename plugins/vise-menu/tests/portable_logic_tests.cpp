@@ -3846,6 +3846,12 @@ void test_community_locale_packs() {
     const std::filesystem::path locales_dir("plugins/vise-menu/locales");
 #endif
     CHECK(std::filesystem::is_directory(locales_dir));
+    vise_menu::MenuI18n turkish(locales_dir);
+    CHECK(turkish.set_language("tr"));
+    CHECK(turkish.format("Renamed to {}", {"A{}"}) == "Yeni ad: A{}");
+    CHECK(turkish.format("SAVED GARAGE ({} / {})", {"2", "8"}) == "KAYITLI GARAJ (8 araçtan 2 tanesi)");
+    CHECK(turkish.format("Missing {} / {}", {"one", "two"}) == "Missing one / two");
+    CHECK(turkish.format("Chapter {}", {"3"}) == "Bölüm 3");
 
     struct PackExpect {
         const char* code;

@@ -4173,6 +4173,49 @@ std::string MenuI18n::translate_locked(const std::string& code, std::string_view
     return std::string(key);
 }
 
+std::string MenuI18n::format(std::string_view pattern,
+                             std::initializer_list<std::string_view> args) const {
+    std::string localized;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto pack = overrides_.find(active_language_);
+        if (pack != overrides_.end()) {
+            const auto entry = pack->second.strings.find(std::string(pattern));
+            if (entry != pack->second.strings.end()) localized = entry->second;
+        }
+    }
+    if (!localized.empty()) pattern = localized;
+
+    std::string result;
+    size_t next = 0;
+    while (!pattern.empty()) {
+        const auto start = pattern.find('{');
+        if (start == std::string_view::npos) break;
+        result.append(pattern.substr(0, start));
+        pattern.remove_prefix(start);
+        const auto end = pattern.find('}');
+        if (end == std::string_view::npos) break;
+        const auto token = pattern.substr(1, end - 1);
+        size_t index = next;
+        if (token.empty()) {
+            ++next;
+        } else {
+            index = 0;
+            for (char digit : token) {
+                if (digit < '0' || digit > '9' || index >= args.size()) {
+                    index = args.size();
+                    break;
+                }
+                index = index * 10 + static_cast<size_t>(digit - '0');
+            }
+        }
+        if (index < args.size()) result.append(args.begin()[index]);
+        else result.append(pattern.substr(0, end + 1));
+        pattern.remove_prefix(end + 1);
+    }
+    return result.append(pattern);
+}
+
 std::string MenuI18n::translate(std::string_view key) const {
     std::lock_guard<std::mutex> lk(mutex_);
     auto text = translate_locked(active_language_, key);

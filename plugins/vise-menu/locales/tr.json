@@ -1,4 +1,13 @@
 {
+  "Renamed to {}": "Yeni ad: {}",
+  "Deleted garage vehicle: {}": "Garaj aracı silindi: {}",
+  "FACTORY PRESET | {}": "{} | FABRİKA AYARI",
+  "SAVED GARAGE ({} / {})": "KAYITLI GARAJ ({1} araçtan {0} tanesi)",
+  "{} | RUN": "{} | ÇALIŞIYOR",
+  "{} | PAUSED": "{} | DURAKLATILDI",
+  "Chapter {}": "Bölüm {}",
+  "Flow node {}": "Akış düğümü {}",
+  "{} props": "{} nesne",
   "_name": "Türkçe",
   "MAIN": "ANA MENÜ",
   "MAIN MENU": "ANA MENÜ",

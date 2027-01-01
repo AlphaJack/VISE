@@ -1,3 +1,4 @@
+#include "menu_i18n.hpp"
 #include "trainer.hpp"
 
 #include "menu_rows.hpp"
@@ -457,8 +458,7 @@ MenuPage Trainer::build_garage_page(const std::string& menu_id) {
     page.id = menu_id;
     page.searchable = menu_id == "veh_garage";
     std::lock_guard snapshot_lock(state_mutex_);
-    page.subtitle = "SAVED GARAGE (" + std::to_string(garage_.entries().size()) + " / " +
-                    std::to_string(garage_.limit()) + ")";
+    page.subtitle = global_menu_i18n().format("SAVED GARAGE ({} / {})", {std::to_string(garage_.entries().size()), std::to_string(garage_.limit())});
     constexpr std::string_view prefix = "veh_garage_presets/";
     if (menu_id.starts_with(prefix)) {
         const auto name = menu_id.substr(prefix.size());
@@ -469,7 +469,7 @@ MenuPage Trainer::build_garage_page(const std::string& menu_id) {
         const auto* base = find_catalog_vehicle_by_hash(hash);
         const auto* model = base ? factory::find_model(base->model) : nullptr;
         if (!model && !it->captured.complete()) return page;
-        page.subtitle = "FACTORY PRESET | " + name;
+        page.subtitle = global_menu_i18n().format("FACTORY PRESET | {}", {name});
         page.searchable = true;
         const auto add = [&](uint32_t key, std::string label) {
             if (key == it->factory_preset) label = "[Saved] " + label;
@@ -526,7 +526,7 @@ MenuPage Trainer::build_garage_page(const std::string& menu_id) {
                         std::lock_guard lock(state_mutex_);
                         renamed = garage_.rename(name, next);
                     }
-                    notify(renamed ? "Renamed to " + next : "Could not rename garage vehicle. Use a unique name.");
+                    notify(renamed ? global_menu_i18n().format("Renamed to {}", {next}) : "Could not rename garage vehicle. Use a unique name.");
                 });
             }));
         page.rows.push_back(make_action("Delete", "Remove this vehicle from your garage.", [this, name] {
@@ -536,7 +536,7 @@ MenuPage Trainer::build_garage_page(const std::string& menu_id) {
                     std::lock_guard lock(state_mutex_);
                     erased = garage_.erase(name);
                 }
-                notify(erased ? "Deleted garage vehicle: " + name : "Could not delete garage vehicle");
+                notify(erased ? global_menu_i18n().format("Deleted garage vehicle: {}", {name}) : "Could not delete garage vehicle");
             });
         }));
         return page;

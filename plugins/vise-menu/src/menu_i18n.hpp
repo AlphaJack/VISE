@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -142,6 +143,8 @@ public:
     //      JSON override prefix, then built-in stem/prefix rules
     //   3. Original English `key`
     [[nodiscard]] std::string translate(std::string_view key) const;
+    [[nodiscard]] std::string format(std::string_view pattern,
+                                     std::initializer_list<std::string_view> args) const;
     [[nodiscard]] std::string translate_in(std::string_view code, std::string_view key) const;
 
     // Looks `key` up in the active language without the embedded-ID expansion that
