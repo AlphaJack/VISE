@@ -8680,8 +8680,8 @@ type ViseVehicleDurabilityApi = {
     remove_crumple_rule: (id: string) -> (boolean, string?),
     -- Removes all crumple rules registered by this script (owner 0 declarative rules stay).
     clear_crumple_rules: () -> (boolean, string?),
-    -- Per-vehicle dent scale override (scale <= 0 clears this vehicle's override).
-    -- Automatically cleared on hot-reload and unload.
+    -- On 1.0.2.1 valid calls return false, "not_supported" until the
+    -- vehicle-to-metal offset is verified and linked.
     set_vehicle_dent_scale: (veh: number | string, scale: number) -> (boolean, string?),
     -- Owner-refcounted crash-glass protection for bulletproof vehicles.
     -- Automatically released on hot-reload and unload.

@@ -383,6 +383,9 @@ paths and traversal are rejected. Linux hosts return an unavailable error.
   `set_vehicle_dent_scale(veh, scale)`,
   `set_bulletproof_glass_crash_safe(enabled)`,
   `set_bulletproof_windscreen_eject_safe(enabled)`, and `stats()`.
+  On 1.0.2.1, `set_vehicle_dent_scale` returns `false, "not_supported"` for valid
+  arguments until the vehicle-to-metal offset is verified and linked.
+
   All crumple rules, refcounted glass/windscreen protection flags, and per-vehicle
   overrides are owner-scoped and automatically released when a script hot-reloads,
   unloads, or shuts down.
