@@ -863,6 +863,22 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Police Ignore Player", "警察无视玩家"},
         {"Everyone Ignore Player", "所有人无视玩家"},
         {"Acquire / Equip Weapon", "获取 / 装备武器"},
+        {"Customize Weapon", "改装武器"},
+        {"CUSTOMIZE WEAPON", "改装武器"},
+        {"NO FIREARM", "未持枪械"},
+        {"Rescan Weapon", "重扫武器"},
+        {"Scan", "扫描"},
+        {"Filter Mods (/ or Ctrl+F)", "筛选配件 (/ 或 Ctrl+F)"},
+        {"Search mods by name or category.", "按名称或分类搜索配件。"},
+        {"Strip All", "清空配件"},
+        {"Refresh List", "刷新列表"},
+        {"MODS", "配件"},
+        {"No Mods Available", "无可用配件"},
+        {"Stock", "原厂"},
+        {"Toggle attachments on your equipped firearm.", "开关当前手持枪械的配件。"},
+        {"Equip a firearm, then scan compatible mods.", "手持枪械后扫描可用配件。"},
+        {"Equip a firearm first, then return to customize.", "请先装备枪械再返回改装。"},
+        {"This weapon has no customizable mod slots.", "该武器没有可改装的配件槽位。"},
         {"Weapon Loadout Presets", "武器套装预设"},
         {"Refill Current Ammo", "补满当前武器弹药"},
         {"Refill All Ammo", "补满全部武器弹药"},
@@ -1374,6 +1390,16 @@ std::string zh_menu_fields(std::string_view key) {
     }
     if (auto x=between("Copies examples/"," into scripts/ to activate it live."); !x.empty())
         return "将示例 "+std::string(x)+" 复制到脚本目录并启用。";
+    if (auto x=between("Toggle ", ". Replaces conflicting slot parts."); !x.empty()) {
+        if (const auto sep = x.rfind(" on "); sep != V::npos && sep > 0u) {
+            return "在 " + std::string(x.substr(sep + 4u)) + " 上开关 " +
+                   std::string(x.substr(0u, sep)) + "。会替换同槽位冲突配件。";
+        }
+    }
+    if (auto x=between("Remove all active mods from ", "."); !x.empty())
+        return "移除 " + std::string(x) + " 上全部已装备配件。";
+    if (auto x=between("Re-scan mods on ", "."); !x.empty())
+        return "重新扫描 " + std::string(x) + " 的可用配件。";
     if (auto x=between(""," is already active in scripts/."); !x.empty()) return std::string(x)+" 已启用。";
     if (auto x=between(""," is already installed in scripts/.disabled/ - toggle it ON in Luau Scripts."); !x.empty())
         return std::string(x)+" 已安装，前往 Luau 脚本页面启用。";

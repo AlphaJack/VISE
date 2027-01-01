@@ -241,6 +241,28 @@ void clear_vehicle_theft_and_alarm_state(const natives::Invoker& inv,
                                                   const uint64_t weapon_guid[2],
                                                   bool is_active,
                                                   const std::vector<uint32_t>& component_hashes) noexcept;
+// Removes weapon components directly from the ped's live CWeaponObject via
+// WEAPON::_REMOVE_WEAPON_OBJECT_COMPONENTS (0x6F96CA1470CDD36D, stub 0x04A8D4A0)
+// with fallback to WEAPON::_REMOVE_WEAPON_OBJECT_COMPONENT (0x097C22FBD51D88D4).
+[[nodiscard]] bool remove_weapon_object_components(const natives::Invoker& inv,
+                                                   vise::NativeHandle ped,
+                                                   int32_t inv_id,
+                                                   const uint64_t weapon_guid[2],
+                                                   bool is_active,
+                                                   const std::vector<uint32_t>& component_hashes) noexcept;
+
+// Resolves a game text label via VISE::_GET_TEXT_LABEL (0x5649534554584C47).
+// Returns empty string when unavailable or unknown.
+[[nodiscard]] std::string resolve_game_text_label(const natives::Invoker& inv,
+                                                  uint32_t label_hash) noexcept;
+
+// Inspects the player's currently held weapon, discovers all compatible gun-shop
+// attachments via *0x0ABB8E50 (set 0x782D43DB) + ITEMDATABASE_GET_DEFAULT_ITEM_SLOT,
+// resolves localized names via *0x0ABB75A0 + VISE::_GET_TEXT_LABEL, and checks
+// owned/worn/mounted status on CInventory + CWeaponObject.
+[[nodiscard]] WeaponCustomizerSnapshot inspect_current_weapon_customizer(
+    const natives::Invoker& inv,
+    vise::NativeHandle ped) noexcept;
 
 // Weapon inventory GUID & attachment capture/lookup helpers (1.0.2.1).
 [[nodiscard]] bool resolve_ped_weapon_guid(const natives::Invoker& inv,
@@ -260,6 +282,15 @@ void clear_vehicle_theft_and_alarm_state(const natives::Invoker& inv,
                                              uint32_t item_hash,
                                              uint64_t out_child_guid[2],
                                              bool* out_worn = nullptr) noexcept;
+// Resolves the actual CInventory parent GUID under which weapon attachments live
+// (the worn/matching slot-0x8FC3C407 receiver child GUID when present, else weapon_guid).
+[[nodiscard]] bool resolve_weapon_attach_parent_guid(const natives::Invoker& inv,
+                                                     int32_t inv_id,
+                                                     const uint64_t weapon_guid[2],
+                                                     uint32_t item_hash,
+                                                     uint64_t out_parent_guid[2],
+                                                     uint32_t* out_receiver_item = nullptr,
+                                                     bool* out_parent_is_receiver = nullptr) noexcept;
 
 // ---------------------------------------------------------------------------
 // Entity Visibility (SET_ENTITY_ALPHA + visibility component safe wrapper)

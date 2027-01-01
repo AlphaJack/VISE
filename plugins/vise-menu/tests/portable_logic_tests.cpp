@@ -7250,6 +7250,119 @@ bool test_composition_resource_bound()
     return device.pending == 0 && device.peak == 1;
 }
 
+void test_weapon_customizer_logic() {
+    using namespace vise_menu;
+
+    CHECK(!is_customizable_weapon_key(0u));
+    CHECK(!is_customizable_weapon_key(kWeaponUnarmedSpecHash));
+    CHECK(!is_customizable_weapon_key(kWeaponUnarmedHash));
+    CHECK(is_customizable_weapon_key(0x9FCAD864u)); // Schlamm DRX
+
+    WeaponCustomizerSnapshot snap{};
+    snap.has_weapon = true;
+    snap.weapon_key = 0x9FCAD864u;
+    snap.weapon_name = "Schlamm DRX";
+    snap.options = {
+        {0x732A8F72u, 0xCD6D48B3u, 0xBF26DD9Fu, "Suppressor", "Muzzles & Suppressors", true, true, true},
+        {0xBCE722EEu, 0xCD6D48B3u, 0xBF26DD9Fu, "Compensator", "Muzzles & Suppressors", false, false, false},
+        {0x2A496CE7u, 0xFFA045CDu, 0xE86BF909u, "Micro Reflex", "Close Range", true, false, true},
+        {0x1F865C42u, 0u, 0u, "Custom Trigger", "", true, true, false},
+    };
+
+    CHECK(count_active_weapon_mods(snap) == 3u);
+
+    // Selecting Compensator conflicts with Suppressor (same muzzle slot), not Optic or 0-slot Trigger.
+    const auto muzzle_conflicts = collect_conflicting_slot_mods(snap, 0xBCE722EEu, 0xCD6D48B3u);
+    CHECK(muzzle_conflicts.size() == 1u);
+    CHECK(muzzle_conflicts[0].item_hash == 0x732A8F72u);
+
+    // Selecting already-active Suppressor does not conflict with itself.
+    CHECK(collect_conflicting_slot_mods(snap, 0x732A8F72u, 0xCD6D48B3u).empty());
+
+    // Unspecified/SLOTID_NONE slots never trigger conflicts.
+    CHECK(collect_conflicting_slot_mods(snap, 0x99999999u, 0u).empty());
+    CHECK(collect_conflicting_slot_mods(snap, 0x99999999u, kWeaponSlotIdNone).empty());
+
+    const auto groups = group_weapon_mod_categories(snap.options);
+    CHECK(groups.size() == 3u);
+    CHECK(groups[0].title == "Muzzles & Suppressors" && groups[0].option_indices.size() == 2u);
+    CHECK(groups[1].title == "Close Range" && groups[1].option_indices.size() == 1u);
+    CHECK(groups[2].title == "Mods" && groups[2].option_indices.size() == 1u);
+
+    // Cosmetic colors/finishes must always sort AFTER functional attachments even
+    // when encountered first in the gun-shop DB order.
+    std::vector<WeaponModOption> color_first = {
+        {0x8EE411BBu, 0x02474CD2u, 0xD1289586u, "Wasabi", "Classic", false, false, false},
+        {0x11111111u, 0x02474CD2u, 0x8DD51487u, "Matte Tan", "Modern Tactical", false, false, false},
+        {0x5F5BC59Fu, 0x155872EBu, 0x7986A5A2u, "30-Round", "Magwells", false, false, false},
+        {0x732A8F72u, 0xCD6D48B3u, 0xBF26DD9Fu, "Suppressor", "Muzzles & Suppressors", false, false, false},
+    };
+    const auto sorted_groups = group_weapon_mod_categories(color_first);
+    CHECK(sorted_groups.size() == 4u);
+    CHECK(sorted_groups[0].title == "Muzzles & Suppressors");
+    CHECK(sorted_groups[1].title == "Magwells");
+    CHECK(sorted_groups[2].title == "Classic");
+    CHECK(sorted_groups[3].title == "Modern Tactical");
+
+    // Sanitizer rejects HUD button prompts / input hints, strips benign markup,
+    // and truncates overly long strings cleanly so rows never overflow.
+    CHECK(sanitize_weapon_mod_label("Toggle view with ~INPUT_ACQUIRE_WEAPON_MOD~").empty());
+    CHECK(sanitize_weapon_mod_label("Toggle view with ~INPUT_ACQUIRE_WEAPON_").empty());
+    CHECK(sanitize_weapon_mod_label("Press ~PAD_A~ to equip attachment").empty());
+    CHECK(sanitize_weapon_mod_label("Hold to activate laser sight").empty());
+    CHECK(sanitize_weapon_mod_label("~b~Deever Tech~s~  Suppressor") == "Deever Tech Suppressor");
+    CHECK(sanitize_weapon_mod_label("Ultra Tactical Extended Competition Muzzle Brake", 26u) ==
+          "Ultra Tactical Extended...");
+    CHECK(compact_weapon_badge("Quarter Mile Girardi ES9", 16u) == "Quarter Mile...");
+    CHECK(compact_weapon_badge("Girardi ES9", 16u) == "Girardi ES9");
+    // UTF-8-aware truncation must never split a multibyte character.
+    {
+        const std::string cjk_short = sanitize_weapon_mod_label("微型反射式瞄准镜测试", 8u);
+        CHECK(cjk_short == "微型反射式...");
+        const std::string cjk_badge = compact_weapon_badge("微型反射式瞄准镜测试", 8u);
+        CHECK(cjk_badge == "微型反射式...");
+        // Verify every byte sequence is valid UTF-8 (no truncated lead bytes).
+        auto is_valid_utf8 = [](std::string_view s) noexcept -> bool {
+            for (std::size_t i = 0u; i < s.size();) {
+                const unsigned char b = static_cast<unsigned char>(s[i]);
+                std::size_t len = 1u;
+                if ((b & 0x80u) == 0u) len = 1u;
+                else if ((b & 0xE0u) == 0xC0u) len = 2u;
+                else if ((b & 0xF0u) == 0xE0u) len = 3u;
+                else if ((b & 0xF8u) == 0xF0u) len = 4u;
+                else return false;
+                if (i + len > s.size()) return false;
+                for (std::size_t k = 1u; k < len; ++k) {
+                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return false;
+                }
+                i += len;
+            }
+            return true;
+        };
+        CHECK(is_valid_utf8(cjk_short));
+        CHECK(is_valid_utf8(cjk_badge));
+        // 10 CJK chars (30 bytes) fits comfortably under 26-codepoint cap without truncation.
+        CHECK(sanitize_weapon_mod_label("微型反射式瞄准镜测试", 26u) == "微型反射式瞄准镜测试");
+    }
+    // Dynamic zh-CN translations preserve attachment and weapon names.
+    {
+        MenuI18n i18n;
+        CHECK(i18n.set_language("zh-CN"));
+        const std::string zh_toggle =
+            i18n.translate("Toggle 30-Round on Girardi ES9. Replaces conflicting slot parts.");
+        CHECK(zh_toggle.find("Girardi ES9") != std::string::npos);
+        CHECK(zh_toggle.find("30-Round") != std::string::npos);
+        CHECK(zh_toggle.find("替换同槽位冲突配件") != std::string::npos);
+        CHECK(i18n.translate("Remove all active mods from Girardi ES9.").find("Girardi ES9") !=
+              std::string::npos);
+        CHECK(i18n.translate("Re-scan mods on Girardi ES9.").find("Girardi ES9") !=
+              std::string::npos);
+    }
+    CHECK(fallback_weapon_mod_category_name(0x386173CCu) == "Muzzles");
+    CHECK(fallback_weapon_mod_category_name(0x155872EBu) == "Magazines");
+    CHECK(fallback_weapon_mod_item_name(0x5F5BC59Fu, 0x155872EBu) == "Mag #C59F");
+}
+
 int main() {
     if (!test_composition_resource_bound()) return 1;
     test_scarlett_image_cache();
@@ -7289,6 +7402,7 @@ int main() {
     test_first_person_controller();
     test_loadout_presets();
     test_weapon_loadout_attachments();
+    test_weapon_customizer_logic();
     test_saved_locations();
     test_object_ped_catalog();
     test_wardrobe_and_ped_catalog_data();

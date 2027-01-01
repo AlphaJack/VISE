@@ -19295,6 +19295,9 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
                 if (w.guid[0] == g[0] && w.guid[1] == g[1]) return &w;
                 for (auto& c : w.children) {
                     if (c.guid[0] == g[0] && c.guid[1] == g[1]) return &c;
+                    for (auto& gc : c.children) {
+                        if (gc.guid[0] == g[0] && gc.guid[1] == g[1]) return &gc;
+                    }
                 }
             }
             return nullptr;
@@ -19867,7 +19870,218 @@ void test_weapon_loadout_attachment_preserve_and_restore() {
     trainer.on_script_tick(0.016); // single tick with 5 missing attachments whose submit fails
     CHECK(s_failed_submit_calls == static_cast<int>(kMaxWeaponAttachmentGrantsPerTick));
 
+    // 12. Depth-2 weapon -> receiver (0x8FC3C407) -> suppressor capture & restore:
+    //     Save Loadout must capture nested suppressor + slot, exclude the receiver container,
+    //     and restore the suppressor under the destination weapon's receiver child GUID.
+    TrainerTestAccess::set_inventory_child_submit_fn(trainer, submit_child_mock);
+    constexpr uint32_t kKloseReceiver = 0x8926A49Bu;
+    mock.jason.weapons.clear();
+    {
+        InvItemRec klose{{0x1101u, 0xA1u}, kKlose, {0u, 0u}, 0u, true, {}};
+        InvItemRec recv{{0x1190u, 0xA1u}, kKloseReceiver, {0x1101u, 0xA1u}, kWeaponReceiverSlotHash, true, {}};
+        recv.children.push_back({{0x1191u, 0xA1u}, kPistolSupp, {0x1190u, 0xA1u}, kSlotMuzzle, true, {}});
+        klose.children.push_back(std::move(recv));
+        mock.jason.weapons.push_back(std::move(klose));
+        mock.jason.active_weapon = kKlose;
+    }
+    mock.lucia.weapons.clear();
+    {
+        InvItemRec dst_klose{{0x2101u, 0xB2u}, kKlose, {0u, 0u}, 0u, true, {}};
+        dst_klose.children.push_back(
+            {{0x2190u, 0xB2u}, kKloseReceiver, {0x2101u, 0xB2u}, kWeaponReceiverSlotHash, true, {}});
+        mock.lucia.weapons.push_back(std::move(dst_klose));
+        mock.lucia.active_weapon = kKlose;
+    }
+    mock.current_player_ped = mock.jason.ped;
+    TrainerTestAccess::save_current_weapon_loadout(trainer, mock.jason.ped);
+    const auto nested_saved = trainer.saved_weapon_loadout_entries_snapshot();
+    CHECK(nested_saved.size() == 1u);
+    if (nested_saved.size() == 1u) {
+        CHECK(nested_saved[0].weapon_key == kKlose);
+        CHECK(nested_saved[0].attachments.size() == 1u);
+        if (nested_saved[0].attachments.size() == 1u) {
+            CHECK(nested_saved[0].attachments[0] == (WeaponAttachment{kPistolSupp, kSlotMuzzle}));
+        }
+    }
+    mock.submitted.clear();
+    mock.current_player_ped = mock.lucia.ped;
+    TrainerTestAccess::apply_saved_weapon_loadout(trainer, mock.lucia.ped);
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped); // submits under receiver GUID 0x2190
+    TrainerTestAccess::apply_weapon_tick(trainer, mock.lucia.ped); // equips nested child
+    CHECK(mock.submitted.size() == 1u);
+    if (mock.submitted.size() == 1u) {
+        CHECK(mock.submitted[0].item_hash == kPistolSupp);
+        CHECK(mock.submitted[0].slot_hash == kSlotMuzzle);
+        CHECK(mock.submitted[0].parent_guid[0] == 0x2190u);
+    }
+    CHECK(mock.lucia.weapons[0].children.size() == 1u);
+    CHECK(mock.lucia.weapons[0].children[0].children.size() == 1u);
+    if (!mock.lucia.weapons[0].children.empty() &&
+        !mock.lucia.weapons[0].children[0].children.empty()) {
+        const auto& restored = mock.lucia.weapons[0].children[0].children[0];
+        CHECK(restored.item_hash == kPistolSupp && restored.slot_hash == kSlotMuzzle && restored.worn);
+    }
+
     s_active_mock = nullptr;
+    trainer.shutdown_restore();
+}
+
+void test_weapon_customizer_page_ui() {
+    using namespace vise_menu;
+
+    auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
+        for (const auto& r : page.rows) {
+            if (r.label == label) {
+                return &r;
+            }
+        }
+        return nullptr;
+    };
+
+    Trainer trainer;
+    {
+        const MenuPage weap_page = trainer.build_page("weapon");
+        const auto* cust_row = find_row(weap_page, "Customize Weapon");
+        CHECK(cust_row != nullptr);
+        if (cust_row) {
+            CHECK(cust_row->kind == RowKind::Submenu);
+            CHECK(cust_row->target_menu == "weap_customize");
+            CHECK(cust_row->right_text == "None");
+        }
+
+        const MenuPage empty_cust = trainer.build_page("weap_customize");
+        CHECK(empty_cust.id == "weap_customize");
+        CHECK(empty_cust.searchable);
+        CHECK(empty_cust.subtitle == "CUSTOMIZE WEAPON");
+        CHECK(find_row(empty_cust, "Rescan Weapon") != nullptr);
+        CHECK(find_row(empty_cust, "Acquire / Equip Weapon") != nullptr);
+    }
+
+    WeaponCustomizerSnapshot snap{};
+    snap.has_weapon = true;
+    snap.has_guid = true;
+    snap.has_object = true;
+    snap.weapon_key = 0x9FCAD864u;
+    snap.receiver_key = 0xB20F551Eu;
+    snap.weapon_name = "Schlamm DRX";
+    snap.options = {
+        {0x732A8F72u, 0xCD6D48B3u, 0xBF26DD9Fu, "Suppressor", "Muzzles & Suppressors", true, true, true},
+        {0xBCE722EEu, 0xCD6D48B3u, 0xBF26DD9Fu, "Compensator", "Muzzles & Suppressors", false, false, false},
+        {0x44441234u, 0xCD6D48B3u, 0xBF26DD9Fu, "Toggle view with ~INPUT_ACQUIRE_WEAPON_MOD~", "Muzzles & Suppressors", false, false, false},
+        {0x2A496CE7u, 0xFFA045CDu, 0xE86BF909u, "Micro Reflex", "Close Range", false, false, false},
+    };
+    trainer.set_weapon_customizer_snapshot_for_test(std::move(snap));
+
+    const MenuPage weap_page = trainer.build_page("weapon");
+    const auto* cust_row = find_row(weap_page, "Customize Weapon");
+    CHECK(cust_row != nullptr && cust_row->right_text == "Schlamm DRX");
+
+    const MenuPage cust = trainer.build_page("weap_customize");
+    CHECK(cust.subtitle == "Schlamm DRX (1 ON)");
+    const auto* strip_row = find_row(cust, "Strip All");
+    CHECK(strip_row != nullptr && strip_row->right_text == "1 ON");
+    CHECK(find_row(cust, "Refresh List") != nullptr);
+    CHECK(find_row(cust, "Muzzles & Suppressors (3)") != nullptr);
+    CHECK(find_row(cust, "Close Range (1)") != nullptr);
+
+    const auto* supp_row = find_row(cust, "Suppressor");
+    const auto* comp_row = find_row(cust, "Compensator");
+    const auto* fallback_row = find_row(cust, "Muzzle #1234");
+    const auto* optic_row = find_row(cust, "Micro Reflex");
+    CHECK(supp_row != nullptr && supp_row->kind == RowKind::Toggle && supp_row->bool_val);
+    CHECK(comp_row != nullptr && comp_row->kind == RowKind::Toggle && !comp_row->bool_val);
+    CHECK(fallback_row != nullptr && fallback_row->kind == RowKind::Toggle && !fallback_row->bool_val);
+    CHECK(optic_row != nullptr && optic_row->kind == RowKind::Toggle && !optic_row->bool_val);
+
+    // Exercise stale-weapon guard via retained UI callbacks: swap the live held weapon
+    // after the page was built, then invoke both a toggle and Strip All. Neither may
+    // submit or remove attachments, and both must report "Weapon changed — refreshed".
+    struct StaleGuardMock {
+        vise::NativeHandle ped{0xCAFEu, 0x1u};
+        uint32_t live_weapon = 0x5875B5DCu; // Klose K17 (differs from displayed Schlamm DRX)
+        int equip_calls = 0;
+        int remove_calls = 0;
+        int submit_calls = 0;
+
+        static void log_fn(void*, vise_log_level_t, vise_str_view_t) {}
+        static vise_status_t query_cap_fn(void*, vise_str_view_t, int32_t* out) {
+            if (out) *out = 1;
+            return VISE_OK;
+        }
+        static vise_status_t invoke_fn(void* ctx, uint64_t hash, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<StaleGuardMock*>(ctx);
+            nc->return_count = 0u;
+            if (hash == natives::hash::PLAYER_PED_ID || hash == natives::hash::GET_PLAYER_PED) {
+                nc->returns[0] = st->ped.lo;
+                nc->returns[1] = st->ped.hi;
+                nc->return_count = 2u;
+            } else if (hash == natives::hash::DOES_ENTITY_EXIST) {
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::GET_CURRENT_PED_WEAPON) {
+                if (nc->arg_count >= 3u && nc->args[2] != 0u) {
+                    *reinterpret_cast<uint32_t*>(nc->args[2]) = st->live_weapon;
+                }
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::INVENTORY_GET_INVENTORY_ID_FROM_PED) {
+                nc->returns[0] = static_cast<uint64_t>(static_cast<uint32_t>(0xC0000001u));
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::INVENTORY_EQUIP_ITEM_WITH_GUID) {
+                ++st->equip_calls;
+                nc->returns[0] = 0x00010000u;
+                nc->return_count = 1u;
+            } else if (hash == natives::hash::REMOVE_WEAPON_OBJECT_COMPONENTS ||
+                       hash == natives::hash::REMOVE_WEAPON_OBJECT_COMPONENT) {
+                ++st->remove_calls;
+                nc->returns[0] = 1u;
+                nc->return_count = 1u;
+            } else {
+                nc->returns[0] = 0u;
+                nc->return_count = 1u;
+            }
+            return VISE_OK;
+        }
+    };
+
+    static StaleGuardMock* s_stale_mock = nullptr;
+    StaleGuardMock stale_mock{};
+    s_stale_mock = &stale_mock;
+    auto stale_submit = [](vise::NativeHandle, const uint64_t[2], uint32_t, uint32_t, uint32_t) noexcept -> bool {
+        if (s_stale_mock) ++s_stale_mock->submit_calls;
+        return true;
+    };
+
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &stale_mock;
+    host.log = &StaleGuardMock::log_fn;
+    host.query_capability = &StaleGuardMock::query_cap_fn;
+    host.invoke_native = &StaleGuardMock::invoke_fn;
+
+    std::vector<std::string> stale_toasts;
+    trainer.set_toast_sink([&](std::string msg) { stale_toasts.push_back(std::move(msg)); });
+    trainer.attach_host(&host);
+    TrainerTestAccess::set_inventory_child_submit_fn(trainer, stale_submit);
+
+    if (comp_row && comp_row->on_toggle) {
+        comp_row->on_toggle(true);
+    }
+    if (strip_row && strip_row->on_activate) {
+        strip_row->on_activate();
+    }
+    trainer.on_script_tick(0.016);
+    CHECK(stale_mock.submit_calls == 0);
+    CHECK(stale_mock.equip_calls == 0);
+    CHECK(stale_mock.remove_calls == 0);
+    CHECK(stale_toasts.size() >= 2u);
+    if (stale_toasts.size() >= 2u) {
+        CHECK(stale_toasts[0] == "Weapon changed — refreshed");
+        CHECK(stale_toasts[1] == "Weapon changed — refreshed");
+    }
+    s_stale_mock = nullptr;
     trainer.shutdown_restore();
 }
 
@@ -19951,6 +20165,7 @@ int main() {
     test_trainer_uses_the_ini_vise_core_loaded();
     test_external_language_sync();
     test_weapon_loadout_attachment_preserve_and_restore();
+    test_weapon_customizer_page_ui();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_ui_tests FAILED (%d assertion failure(s))\n", g_failures);
