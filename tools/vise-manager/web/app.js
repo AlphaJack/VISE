@@ -1833,7 +1833,7 @@
       ]);
       return;
     }
-    const m = res.item;
+    const m = localizeHubItem(res.item);
     const installs = (state.data && state.data.installs) || [];
     const active = activeRunner();
     const buttons = [{ label: fromLink ? t("common.cancel") : t("common.close"), onClick: closeModal }];
@@ -1879,6 +1879,17 @@
     }
   }
 
+  function localizeHubItem(item) {
+    const meta = item?.locales?.[i18n?.getLocale()];
+    if (!meta) return item;
+    return {
+      ...item,
+      title: meta.title || item.title,
+      description: meta.description || item.description,
+      summary: meta.description || item.summary,
+    };
+  }
+
   function getVisibleHubItems() {
     const h = state.hub;
     const installedEntries = Array.isArray(h.installed) ? h.installed : [];
@@ -1913,7 +1924,7 @@
     // Include installed Hub mods from the local ledger even when they sit on another catalog page.
     for (const [slug, rec] of installedBySlug.entries()) {
       if (seen.has(slug)) continue;
-      const upd = h.updates && h.updates[slug] ? h.updates[slug] : null;
+      const upd = localizeHubItem(h.updates?.[slug]);
       const title = (upd && upd.title) || (typeof rec === "object" && rec.title) || slug;
       const summary = (upd && upd.summary) || "";
       const modType = (upd && upd.mod_type) || "";
@@ -1994,7 +2005,7 @@
       return;
     }
 
-    const visibleItems = getVisibleHubItems();
+    const visibleItems = getVisibleHubItems().map(localizeHubItem);
 
     if (!visibleItems.length) {
       if (h.installedOnly) {

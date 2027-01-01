@@ -271,6 +271,22 @@ fn install_config(item: &Value) -> ViseResult<Option<crate::mods::InstallConfig>
     Ok(Some(config))
 }
 
+fn localized_meta(item: &Value, locale: &str) -> Value {
+    let local = &item["locales"][locale];
+    let nonblank = |value: Option<&Value>| {
+        value_as_nonempty_str(value).filter(|text| !text.trim().is_empty())
+    };
+    let field = |key: &str| {
+        nonblank(local.get(key))
+            .or_else(|| (locale == "zh-CN").then(|| {
+                nonblank(item.get(format!("{key}_zh")))
+            }).flatten())
+            .or_else(|| value_as_nonempty_str(item.get(key)))
+            .unwrap_or_default()
+    };
+    json!({"title": field("title"), "description": field("description")})
+}
+
 fn normalize_mod(base: &str, raw_val: &Value) -> ViseResult<Value> {
     let raw_obj = raw_val
         .as_object()
@@ -430,7 +446,20 @@ fn normalize_mod(base: &str, raw_val: &Value) -> ViseResult<Value> {
     merged.insert("sha256".into(), Value::String(sha256));
     merged.insert("downloads".into(), json!(downloads));
 
-    Ok(Value::Object(merged))
+    let mut item = Value::Object(merged);
+    let mut languages: Vec<String> = item["locales"].as_object()
+        .map(|map| map.keys().cloned().collect()).unwrap_or_default();
+    if item.get("title_zh").is_some() || item.get("description_zh").is_some() {
+        languages.push("zh-CN".into());
+    }
+    for language in languages {
+        let meta = localized_meta(&item, &language);
+        if !item["locales"].is_object() {
+            item["locales"] = json!({});
+        }
+        item["locales"][language] = meta;
+    }
+    Ok(item)
 }
 
 // ---------------------------------------------------------------------------
@@ -3015,6 +3044,24 @@ mod tests {
         let mut archive = ZipArchive::new(Cursor::new(bomb)).unwrap();
         assert!(plan(&mut archive).is_err_and(|err| err.message.contains("limits")));
         assert!(plan_mod_archive(&mut crate::mods::asset_pack(2), "cards.zip", 2, 7).is_err());
+    }
+
+    #[test]
+    fn localized_catalog_uses_field_level_fallback() {
+        let mut item = json!({"slug":"mod", "title":"English", "description":"Details"});
+        let base = "https://vise.website";
+        let english = normalize_mod(base, &item).unwrap();
+        assert_eq!(localized_meta(&english, "zh-CN")["title"], "English");
+        item["title_zh"] = json!("标题");
+        item["description_zh"] = json!("说明");
+        let chinese = normalize_mod(base, &item).unwrap();
+        assert_eq!(chinese["locales"]["zh-CN"]["title"], "标题");
+        item["locales"] = json!({"zh-CN":{"title":"本地", "description":" "}, "fr":{"title":" "}});
+        let mixed = normalize_mod(base, &item).unwrap();
+        assert_eq!(mixed["locales"]["zh-CN"]["title"], "本地");
+        assert_eq!(mixed["locales"]["zh-CN"]["description"], "说明");
+        assert_eq!(mixed["locales"]["fr"]["title"], "English");
+        assert_eq!(mixed["locales"]["fr"]["description"], "Details");
     }
 
     #[test]
