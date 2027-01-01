@@ -164,9 +164,12 @@ fn hub_request(url: &str, timeout_secs: u64, body: Option<&Value>) -> Result<Val
     if body.is_some() {
         req = req.header("Content-Type", "application/json");
     }
-    let resp = req
-        .send()
-        .map_err(|e| HubHttpError::Other(format!("Hub request failed at {}: {}", url, e)))?;
+    let resp = if body.is_some() {
+        req.send()
+    } else {
+        crate::http_client::send_get(req, timeout_secs)
+    }
+        .map_err(|e| HubHttpError::Other(format!("Hub request failed at {}: {}", url, crate::http_client::format_reqwest_error(&e))))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(HubHttpError::Status {
@@ -770,12 +773,8 @@ pub fn download_and_verify_mod(
     }
 
     let client = build_client(timeout_secs)?;
-    let mut resp = client
-        .get(trimmed)
-        .send()
-        .map_err(|e| ViseError::hub(if e.is_timeout() {
-            "The Mod Hub timed out. Try again later.".to_string()
-        } else { format!("Download network error: {}", e) }))?;
+    let mut resp = crate::http_client::send_get(client.get(trimmed), timeout_secs)
+        .map_err(|e| ViseError::hub(format!("Download network error: {}", crate::http_client::format_reqwest_error(&e))))?;
     if resp.status().as_u16() == 404 {
         return Err(ViseError::hub("Mod package not found. Refresh the Mod Hub listing."));
     }

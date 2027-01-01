@@ -10,14 +10,93 @@ use std::time::Duration;
 /// automatically respecting the Windows system trusted root certificate store
 /// and user proxy configuration without bundled OpenSSL CA mismatches.
 pub fn build_client(timeout_secs: u64) -> ViseResult<Client> {
+    client_builder(timeout_secs).build()
+        .map_err(|e| ViseError::new("http", format_reqwest_error(&e)))
+}
+
+fn client_builder(timeout_secs: u64) -> reqwest::blocking::ClientBuilder {
     Client::builder()
         .user_agent(format!("VISE-Manager/{}", APP_VERSION))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| ViseError::new("http", format!("Failed to initialize HTTP client: {}", e)))
 }
 
+fn causes(mut err: &dyn std::error::Error) -> String {
+    let mut message = err.to_string();
+    while let Some(source) = err.source() {
+        message.push_str(": ");
+        message.push_str(&source.to_string());
+        err = source;
+    }
+    message
+}
+
+fn reset(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["connection reset", "forcibly closed", "10054", "os error 104", "handshake reset"]
+        .iter().any(|pattern| lower.contains(pattern))
+}
+
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut message = causes(err);
+    if reset(&message) {
+        message.push_str(" (possible ISP/router filtering; try a VPN or DNS over HTTPS)");
+    }
+    message
+}
+
+// Only replay GETs. Keep the original hostname for SNI and certificate validation.
+pub fn send_get(req: reqwest::blocking::RequestBuilder, timeout: u64)
+    -> reqwest::Result<reqwest::blocking::Response>
+{
+    let retry = req.try_clone();
+    let first = match req.send() {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    let Some(retry) = retry else { return Err(first) };
+    let reason = causes(&first);
+    if !reset(&reason) && !(first.is_connect() && !first.is_timeout()) {
+        return Err(first);
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    if first.url().and_then(|url| url.host_str()) == Some("vise.website") {
+        if let Some(client) = resolved_client(timeout) {
+            return client.execute(retry.build()?);
+        }
+    }
+    retry.send()
+}
+
+fn resolved_client(timeout: u64) -> Option<Client> {
+    let response = build_client(5).ok()?
+        .get("https://1.1.1.1/dns-query?name=vise.website&type=A")
+        .header("Accept", "application/dns-json")
+        .send().ok()?.error_for_status().ok()?;
+    let record: serde_json::Value = serde_json::from_reader(response.take(65536)).ok()?;
+    let addresses: Vec<_> = record["Answer"].as_array()?.iter()
+        .filter(|answer| answer["type"] == 1)
+        .filter_map(|answer| answer["data"].as_str()?.parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| std::net::SocketAddr::from((ip, 443)))
+        .collect();
+    if addresses.is_empty() { return None; }
+    client_builder(timeout).resolve_to_addrs("vise.website", &addresses).build().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_chain_and_classifies_resets() {
+        let err = build_client(1).unwrap().get("https://[").send().unwrap_err();
+        assert!(format_reqwest_error(&err).contains(": "));
+        assert!(reset("Connection reset by peer"));
+        assert!(reset("os error 10054"));
+        assert!(!reset("certificate expired"));
+        assert!(!reset("HTTP 403"));
+    }
+}
 pub fn download_to_file_verified(
     url: &str,
     dest: &Path,
@@ -26,8 +105,8 @@ pub fn download_to_file_verified(
     timeout_secs: u64,
 ) -> ViseResult<(u64, String)> {
     let client = build_client(timeout_secs)?;
-    let mut resp = client.get(url).send().map_err(|e| {
-        let raw = e.to_string();
+    let mut resp = send_get(client.get(url), timeout_secs).map_err(|e| {
+        let raw = format_reqwest_error(&e);
         let low = raw.to_ascii_lowercase();
         let hint = if low.contains("cert") || low.contains("expired") || low.contains("tls") {
             " (check your Windows date/time clock and Windows Update root certificates)"
