@@ -51,16 +51,37 @@ constexpr uintptr_t kRvaInventoryCbCopy      = 0x008D04C0u;
 constexpr uintptr_t kRvaInventoryCbDestroy   = 0x00004380u;
 constexpr uintptr_t kRvaWeaponTxSubmit       = 0x02EE4C60u;
 constexpr uintptr_t kRvaWeaponInvalidTx      = 0x0AB3CD80u;
-constexpr uintptr_t kRvaCreateInvItem        = 0x00D302C0u;
-constexpr uintptr_t kRvaEnqueueAddItem       = 0x02ED7000u;
+// Binary-verified 1.0.2.1 CInventory AddItemTx pipeline (used by 0x03EAE9C0).
+constexpr uintptr_t kRvaAddItemReqCtor       = 0x05A76220u;
+constexpr uintptr_t kRvaAddItemReqDtor       = 0x00BFE920u;
+constexpr uintptr_t kRvaAddItemSetParent     = 0x02ED9CF0u;
+constexpr uintptr_t kRvaAddItemSetSlot       = 0x02EDA0D0u;
+constexpr uintptr_t kRvaAddItemSetItem       = 0x02EB9FB0u;
+constexpr uintptr_t kRvaSubmitAddItemTx      = 0x01B111B0u;
 
-constexpr uint8_t kCreateInvItemPrologue[16] = {
-    0x48u, 0x83u, 0xECu, 0x38u, 0x89u, 0xD0u, 0x48u, 0x89u,
-    0xCAu, 0x48u, 0x8Bu, 0x49u, 0x10u, 0x44u, 0x89u, 0x4Cu,
+constexpr uint8_t kAddItemReqCtorPrologue[16] = {
+    0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x54u, 0x56u, 0x57u,
+    0x53u, 0x48u, 0x81u, 0xECu, 0x58u, 0x01u, 0x00u, 0x00u,
 };
-constexpr uint8_t kEnqueueAddItemPrologue[16] = {
-    0x41u, 0x57u, 0x41u, 0x56u, 0x56u, 0x57u, 0x55u, 0x53u,
-    0x48u, 0x83u, 0xECu, 0x58u, 0x49u, 0x8Bu, 0x00u, 0x44u,
+constexpr uint8_t kAddItemReqDtorPrologue[16] = {
+    0x41u, 0x57u, 0x41u, 0x56u, 0x56u, 0x57u, 0x53u, 0x48u,
+    0x83u, 0xECu, 0x20u, 0x48u, 0x8Du, 0x05u, 0xAEu, 0xB8u,
+};
+constexpr uint8_t kAddItemSetParentPrologue[16] = {
+    0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+    0x56u, 0x57u, 0x55u, 0x53u, 0x48u, 0x81u, 0xECu, 0xB8u,
+};
+constexpr uint8_t kAddItemSetSlotPrologue[16] = {
+    0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+    0x56u, 0x57u, 0x55u, 0x53u, 0x48u, 0x81u, 0xECu, 0xB8u,
+};
+constexpr uint8_t kAddItemSetItemPrologue[16] = {
+    0x56u, 0x57u, 0x53u, 0x48u, 0x83u, 0xECu, 0x20u, 0x89u,
+    0x51u, 0x30u, 0x48u, 0x89u, 0xCEu, 0x44u, 0x89u, 0xC3u,
+};
+constexpr uint8_t kSubmitAddItemTxPrologue[16] = {
+    0x41u, 0x56u, 0x56u, 0x57u, 0x53u, 0x48u, 0x81u, 0xECu,
+    0x18u, 0x02u, 0x00u, 0x00u, 0x4Cu, 0x8Du, 0x74u, 0x24u,
 };
 constexpr uintptr_t kRvaVehicleCreateSubmit  = 0x04ABE250u;
 constexpr uintptr_t kRvaVehiclePoolPtr       = 0x0ABBE8C8u;
@@ -809,13 +830,14 @@ bool seh_submit_weapon_acquire(uintptr_t base,
 
 bool seh_submit_inventory_child_item(uintptr_t base,
                                      vise::NativeHandle ped,
-                                     const uint64_t parent_guid[2],
+                                     const uint64_t script_parent_guid[2],
                                      uint32_t item_hash,
                                      uint32_t slot_hash,
                                      uint32_t reason,
                                      uint32_t invalid_tx) noexcept {
     alignas(16) vise::NativeHandle ped_copy = ped;
-    alignas(16) uint64_t aligned_parent[2]{parent_guid[0], parent_guid[1]};
+    alignas(16) uint64_t internal_parent_guid[2]{};
+    unpack_script_guid(script_parent_guid, internal_parent_guid);
     uint32_t tx = invalid_tx;
 #if defined(_MSC_VER)
     __try {
@@ -832,16 +854,34 @@ bool seh_submit_inventory_child_item(uintptr_t base,
         if (inv == nullptr) {
             return false;
         }
-        const auto create_item = reinterpret_cast<void* (*)(void*, uint32_t, const void*, uint32_t)>(
-            base + kRvaCreateInvItem);
-        const auto enqueue_add = reinterpret_cast<void (*)(void*, uint32_t*, void*, bool, uint32_t)>(
-            base + kRvaEnqueueAddItem);
-        void* const created =
-            create_item(inv, item_hash, aligned_parent, effective_attachment_slot(slot_hash));
-        if (created == nullptr) {
-            return false;
-        }
-        enqueue_add(inv, &tx, created, false, reason);
+
+        const auto req_ctor = reinterpret_cast<void* (*)(void*)>(base + kRvaAddItemReqCtor);
+        const auto req_dtor = reinterpret_cast<void (*)(void*)>(base + kRvaAddItemReqDtor);
+        const auto set_parent =
+            reinterpret_cast<void (*)(void*, const uint64_t*)>(base + kRvaAddItemSetParent);
+        const auto set_slot =
+            reinterpret_cast<void (*)(void*, uint32_t)>(base + kRvaAddItemSetSlot);
+        const auto set_item =
+            reinterpret_cast<void (*)(void*, uint32_t, bool)>(base + kRvaAddItemSetItem);
+        const auto submit_add =
+            reinterpret_cast<void (*)(void*, uint32_t*, void*, bool)>(base + kRvaSubmitAddItemTx);
+
+        // Mirrors INVENTORY::_INVENTORY_ADD_ITEM_BY_GUID (0x03EAE9C0 -> 0x03EA46A0).
+        alignas(16) uint8_t req[0x200]{};
+        req_ctor(req);
+        const uint64_t zero_u64 = 0u;
+        const int64_t quantity = 1;
+        const uint8_t active_flag = 1u;
+        std::memcpy(req + 0x08u, &zero_u64, sizeof(zero_u64));
+        std::memcpy(req + 0x10u, &reason, sizeof(reason));
+        std::memcpy(req + 0x14u, &active_flag, sizeof(active_flag));
+        std::memcpy(req + 0x18u, &quantity, sizeof(quantity));
+        set_parent(req, internal_parent_guid);
+        set_slot(req, effective_attachment_slot(slot_hash));
+        set_item(req, item_hash, true);
+
+        submit_add(inv, &tx, req, false);
+        req_dtor(req);
         return tx != invalid_tx;
 #if defined(_MSC_VER)
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -2283,19 +2323,44 @@ bool inventory_child_add_ready() noexcept {
     }
     bool ok = is_exec_rva(kRvaPedResolve) &&
               is_exec_rva(kRvaInventoryById) &&
-              is_exec_rva(kRvaCreateInvItem) &&
-              is_exec_rva(kRvaEnqueueAddItem);
+              is_exec_rva(kRvaAddItemReqCtor) &&
+              is_exec_rva(kRvaAddItemReqDtor) &&
+              is_exec_rva(kRvaAddItemSetParent) &&
+              is_exec_rva(kRvaAddItemSetSlot) &&
+              is_exec_rva(kRvaAddItemSetItem) &&
+              is_exec_rva(kRvaSubmitAddItemTx);
     if (ok) {
-        uint8_t create_bytes[16]{};
-        uint8_t enqueue_bytes[16]{};
-        ok = safe_read_bytes(base + kRvaCreateInvItem, create_bytes, sizeof(create_bytes)) &&
-             safe_read_bytes(base + kRvaEnqueueAddItem, enqueue_bytes, sizeof(enqueue_bytes)) &&
-             std::memcmp(create_bytes, kCreateInvItemPrologue, sizeof(kCreateInvItemPrologue)) == 0 &&
-             std::memcmp(enqueue_bytes, kEnqueueAddItemPrologue, sizeof(kEnqueueAddItemPrologue)) == 0;
+        ok = matches_code_prologue(base, kRvaAddItemReqCtor, kAddItemReqCtorPrologue,
+                                   sizeof(kAddItemReqCtorPrologue)) &&
+             matches_code_prologue(base, kRvaAddItemReqDtor, kAddItemReqDtorPrologue,
+                                   sizeof(kAddItemReqDtorPrologue)) &&
+             matches_code_prologue(base, kRvaAddItemSetParent, kAddItemSetParentPrologue,
+                                   sizeof(kAddItemSetParentPrologue)) &&
+             matches_code_prologue(base, kRvaAddItemSetSlot, kAddItemSetSlotPrologue,
+                                   sizeof(kAddItemSetSlotPrologue)) &&
+             matches_code_prologue(base, kRvaAddItemSetItem, kAddItemSetItemPrologue,
+                                   sizeof(kAddItemSetItemPrologue)) &&
+             matches_code_prologue(base, kRvaSubmitAddItemTx, kSubmitAddItemTxPrologue,
+                                   sizeof(kSubmitAddItemTxPrologue));
     }
     s_checked_ok.store(ok ? 1 : -1, std::memory_order_relaxed);
     s_checked_base.store(base, std::memory_order_release);
     return ok;
+}
+
+bool is_valid_inventory_tx(int32_t tx_id) noexcept {
+    if (tx_id == 0 || tx_id == -1) {
+        return false;
+    }
+    const uintptr_t base = game_image_base();
+    if (base != 0u) {
+        uint32_t invalid_tx = 0u;
+        if (safe_read(base + kRvaWeaponInvalidTx, invalid_tx) &&
+            static_cast<uint32_t>(tx_id) == invalid_tx) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool submit_inventory_child_item(vise::NativeHandle ped,
@@ -5505,24 +5570,77 @@ bool find_inventory_child_guid(const natives::Invoker& inv,
     return false;
 }
 
-bool weapon_guid_accepts_component(const natives::Invoker& inv,
-                                   int32_t inv_id,
-                                   const uint64_t weapon_guid[2],
-                                   uint32_t component_hash) noexcept {
-    if (!inv.ready() || inv_id == -1 || inv_id == 0 || weapon_guid == nullptr ||
-        (weapon_guid[0] == 0u && weapon_guid[1] == 0u) || component_hash == 0u) {
+// Note: Do NOT gate weapon attachments on 0xD7FA81D97726E299 (0x04ABBC80 -> 0x02EE4050,
+// misnamed CAN_WEAPON_GUID_ACCEPT_COMPONENT in vi-natives): disassembly proves 0x02EE4050
+// searches [CWeaponInfo->+0x28 + 0x110] (the ammo list), rejecting every real suppressor/optic.
+bool apply_weapon_object_components(const natives::Invoker& inv,
+                                    vise::NativeHandle ped,
+                                    int32_t inv_id,
+                                    const uint64_t weapon_guid[2],
+                                    bool is_active,
+                                    const std::vector<uint32_t>& component_hashes) noexcept {
+    if (!inv.ready() || !ped.valid() || component_hashes.empty()) {
         return false;
     }
-    alignas(16) uint64_t aligned_guid[4]{weapon_guid[0], weapon_guid[1], 0u, 0u};
-    vise::NativeCall nc{};
-    nc.push_i32(inv_id);
-    nc.push_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(aligned_guid)));
-    nc.push_u32(component_hash);
-    if (!inv.call_raw(natives::hash::CAN_WEAPON_GUID_ACCEPT_COMPONENT, nc)) {
-        // Native not exposed in this host/mock; do not falsely reject.
-        return true;
+    vise::NativeHandle weapon_obj{};
+    if (inv_id != -1 && inv_id != 0 && weapon_guid != nullptr &&
+        (weapon_guid[0] != 0u || weapon_guid[1] != 0u)) {
+        alignas(16) uint64_t aligned_guid[4]{weapon_guid[0], weapon_guid[1], 0u, 0u};
+        weapon_obj = inv.call<vise::NativeHandle>(
+            natives::hash::WEAPON_GET_OBJECT_FROM_INV_ITEM, inv_id, aligned_guid);
     }
-    return nc.return_bool();
+    if (!weapon_obj.valid() && is_active) {
+        weapon_obj = inv.call<vise::NativeHandle>(
+            natives::hash::GET_WEAPON_OBJECT_FROM_PED, ped);
+    }
+    if (!weapon_obj.valid()) {
+        return false;
+    }
+
+    // Binary-verified layout read by WEAPON::_ADD_WEAPON_OBJECT_COMPONENTS (0x04ABDAB0):
+    //   +0x08 u32 count, +0x10 u32 stride (4), +0x28 u32 hashes[count].
+    // No script GC header is validated by 0x04A7E7C0 / 0x04ABDAB0.
+    struct alignas(16) WeaponObjectComponentArray {
+        uint64_t reserved0 = 0u;
+        uint32_t count = 0u;
+        uint32_t reservedC = 0u;
+        uint32_t stride = sizeof(uint32_t);
+        uint32_t reserved14[5]{};
+        uint32_t hashes[kMaxWeaponAttachments]{};
+        uint64_t reserved_tail = 0u;
+    };
+    static_assert(offsetof(WeaponObjectComponentArray, count) == 0x08u);
+    static_assert(offsetof(WeaponObjectComponentArray, stride) == 0x10u);
+    static_assert(offsetof(WeaponObjectComponentArray, hashes) == 0x28u);
+    static_assert(sizeof(WeaponObjectComponentArray) == 0x70u);
+
+    WeaponObjectComponentArray arr{};
+    std::size_t already_mounted = 0u;
+    for (uint32_t h : component_hashes) {
+        if (h == 0u || arr.count >= kMaxWeaponAttachments) {
+            continue;
+        }
+        vise::NativeCall check_nc{};
+        check_nc.push_handle(weapon_obj);
+        check_nc.push_u32(h);
+        if (inv.call_raw(natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT, check_nc) &&
+            check_nc.return_bool()) {
+            ++already_mounted;
+            continue;
+        }
+        arr.hashes[arr.count++] = h;
+    }
+    if (arr.count == 0u) {
+        return already_mounted > 0u;
+    }
+
+    vise::NativeCall add_nc{};
+    add_nc.push_handle(weapon_obj);
+    add_nc.push_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&arr)));
+    if (!inv.call_raw(natives::hash::ADD_WEAPON_OBJECT_COMPONENTS, add_nc)) {
+        return false;
+    }
+    return add_nc.return_bool();
 }
 
 std::vector<WeaponAttachment> capture_ped_weapon_attachments(const natives::Invoker& inv,
@@ -5580,6 +5698,7 @@ std::vector<WeaponAttachment> capture_ped_weapon_attachments(const natives::Invo
         }
 
         std::vector<uint32_t> object_mounted_mods;
+        bool object_inspected = false;
         if (weapon_obj.valid()) {
             std::vector<uint32_t> candidates;
             for (const auto& child : inv_children) {
@@ -5599,13 +5718,20 @@ std::vector<WeaponAttachment> capture_ped_weapon_attachments(const natives::Invo
                 }
             }
             for (uint32_t mod_hash : candidates) {
-                if (inv.call<bool>(natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT, weapon_obj, mod_hash)) {
-                    object_mounted_mods.push_back(mod_hash);
+                vise::NativeCall nc{};
+                nc.push_handle(weapon_obj);
+                nc.push_u32(mod_hash);
+                if (inv.call_raw(natives::hash::IS_WEAPON_MOD_ON_WEAPON_OBJECT, nc)) {
+                    object_inspected = true;
+                    if (nc.return_bool()) {
+                        object_mounted_mods.push_back(mod_hash);
+                    }
                 }
             }
         }
 
-        return select_captured_attachments(weapon_key, inv_children, object_mounted_mods);
+        return select_captured_attachments(
+            weapon_key, inv_children, object_mounted_mods, object_inspected);
     } catch (...) {
         return {};
     }

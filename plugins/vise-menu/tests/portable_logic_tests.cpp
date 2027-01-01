@@ -1275,17 +1275,21 @@ void test_weapon_loadout_attachments() {
         CHECK(selected[2] == (WeaponAttachment{kOptic, 0u})); // object-only mod preserved
     }
 
-    // 3. select_captured_attachments: holstered weapon with no worn bits and no live object falls back to non-ammo children.
+    // 3. select_captured_attachments: holstered weapon with no worn bits and no inspectable object falls back to non-ammo children;
+    //    when object_inspected is true with an empty mounted list, unworn shop purchases are excluded.
     {
         const std::vector<ObservedInventoryChild> holstered = {
             {kAmmo9mm, 0u, false, true},
             {kSupp, kSlotMuzzle, false, false},
             {kOptic, kSlotOptic, false, false},
         };
-        const auto selected = select_captured_attachments(kKlose, holstered, {});
-        CHECK(selected.size() == 2u);
-        CHECK(selected[0] == (WeaponAttachment{kSupp, kSlotMuzzle}));
-        CHECK(selected[1] == (WeaponAttachment{kOptic, kSlotOptic}));
+        const auto fallback_selected = select_captured_attachments(kKlose, holstered, {}, false);
+        CHECK(fallback_selected.size() == 2u);
+        CHECK(fallback_selected[0] == (WeaponAttachment{kSupp, kSlotMuzzle}));
+        CHECK(fallback_selected[1] == (WeaponAttachment{kOptic, kSlotOptic}));
+
+        const auto confirmed_empty = select_captured_attachments(kKlose, holstered, {}, true);
+        CHECK(confirmed_empty.empty());
     }
 
     // 4. LoadoutPresetStore JSON round-trip with primary_weapon_attachments + backward compatibility.
@@ -1327,6 +1331,23 @@ void test_weapon_loadout_attachments() {
         no_weap.primary_weapon_hash = 0u;
         no_weap.primary_weapon_attachments = {{kSupp, kSlotMuzzle}};
         CHECK(sanitize_loadout_preset(no_weap).primary_weapon_attachments.empty());
+    }
+
+    // 5. Script GUID <-> internal CInventory GUID word-order conversion (0x010FF7B0 / 0x01079700).
+    {
+        const uint32_t script_dwords[4] = {0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u};
+        uint64_t script_guid[2]{};
+        std::memcpy(script_guid, script_dwords, sizeof(script_guid));
+
+        uint64_t internal_guid[2]{};
+        unpack_script_guid(script_guid, internal_guid);
+        CHECK(internal_guid[0] == 0x1122334455667788ULL);
+        CHECK(internal_guid[1] == 0x99AABBCCDDEEFF00ULL);
+
+        uint64_t repacked[2]{};
+        pack_script_guid(internal_guid, repacked);
+        CHECK(repacked[0] == script_guid[0]);
+        CHECK(repacked[1] == script_guid[1]);
     }
 }
 
