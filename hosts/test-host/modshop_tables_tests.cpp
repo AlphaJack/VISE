@@ -2123,6 +2123,16 @@ static void test_modshop_items_from_template()
         ModShopRegistry reg;
         ModShopMod m{};
         m.id = "items_only";
+        // First item sorts BEFORE kTemplate, shifting kTemplate before the second clone reads it.
+        const uint32_t kEarlierItem = kTemplate - 1u;
+        const uint32_t kEarlierKit = kNewKit + 1u;
+        ModShopItem earlier{};
+        earlier.id = "mycar_earlier";
+        earlier.item = kEarlierItem;
+        earlier.copy = kTemplate;
+        earlier.prices = kPriceTemplate;
+        earlier.kit = kEarlierKit;
+        m.items.push_back(earlier);
         ModShopItem it{};
         it.id = "mycar_item";
         it.item = kNewItem;
@@ -2137,15 +2147,21 @@ static void test_modshop_items_from_template()
         CHECK(reg.has_work(tbl, &rk) && rk == kPsoRootItems);
         auto c = reg.apply(tbl, kPsoRootItems, &BumpArena::alloc, &bump, false);
         CHECK(c.size() == 1u);
-        CHECK(rd_u16(rbuf.data() + 8u) == 3u);
-        CHECK(rd_u16(rbuf.data() + 24u) == 2u);
+        CHECK(rd_u16(rbuf.data() + 8u) == 4u);
+        CHECK(rd_u16(rbuf.data() + 24u) == 3u);
 
         PsoTableEditor inspect(tbl);
         uint32_t idx = 0u;
-        CHECK(inspect.find_key(kModShopItemContainer, 0, 0u, kModShopItemRows, kNewItem, &idx));
         PsoListView lv{};
         CHECK(inspect.list_view(kModShopItemContainer, 0, 0u, kModShopItemRows, lv));
         uint8_t row[16]{};
+        CHECK(inspect.find_key(kModShopItemContainer, 0, 0u, kModShopItemRows, kEarlierItem, &idx));
+        CHECK(inspect.read_now(lv.elem_block, lv.elem_off + static_cast<uint64_t>(idx) * 16u, row,
+                               16u));
+        CHECK(rd_u64(row) == kEarlierItem);
+        CHECK(rd_u32(row + 12u) == kEarlierKit);
+
+        CHECK(inspect.find_key(kModShopItemContainer, 0, 0u, kModShopItemRows, kNewItem, &idx));
         CHECK(inspect.read_now(lv.elem_block, lv.elem_off + static_cast<uint64_t>(idx) * 16u, row,
                                16u));
         CHECK(rd_u64(row) == kNewItem);
@@ -2238,6 +2254,14 @@ static void test_modshop_items_from_template()
         priced.price = 4500u;
         priced.has_price = true;
         m.items.push_back(priced);
+        // Second priced item relocates the earlier item's rows in all 3 price lists.
+        ModShopItem priced2{};
+        priced2.item = kNewItem + 2u;
+        priced2.copy = kTemplate;
+        priced2.prices = kPriceTemplate;
+        priced2.price = 7200u;
+        priced2.has_price = true;
+        m.items.push_back(priced2);
         std::string err;
         CHECK(reg.add(std::move(m), err));
         auto c = reg.apply(tbl, kPsoRootPrices, &BumpArena::alloc, &bump, true);
@@ -2247,7 +2271,7 @@ static void test_modshop_items_from_template()
         for (std::size_t i = 0u; i < 4u; ++i) {
             PsoListView counted{};
             CHECK(inspect.list_view(kPsoRootPrices, 0, 0u, kModShopPriceLists[i], counted));
-            CHECK(counted.count == (i == 3u ? 1u : 3u));
+            CHECK(counted.count == (i == 3u ? 1u : 4u));
         }
         PsoListView lv{};
         CHECK(inspect.list_view(kPsoRootPrices, 0, 0u, kModShopPriceLists[0], lv));
@@ -2263,6 +2287,18 @@ static void test_modshop_items_from_template()
         CHECK(rd_u32(row + 12u) == 4500u);
         uint32_t live = 0u;
         CHECK(reg.get_price(kNewItem + 1u, live) && live == 4500u);
+        CHECK(reg.get_price(kNewItem + 2u, live) && live == 7200u);
+        // Live set_price on the earlier item must update its relocated row in all active lists.
+        CHECK(reg.set_price(kNewItem + 1u, 12345u));
+        for (std::size_t i = 0u; i < 3u; ++i) {
+            PsoListView plv{};
+            CHECK(inspect.list_view(kPsoRootPrices, 0, 0u, kModShopPriceLists[i], plv));
+            CHECK(inspect.find_key(kPsoRootPrices, 0, 0u, kModShopPriceLists[i], kNewItem + 1u,
+                                   &idx));
+            CHECK(inspect.read_now(plv.elem_block,
+                                   plv.elem_off + static_cast<uint64_t>(idx) * 16u, row, 16u));
+            CHECK(rd_u32(row + 12u) == 12345u);
+        }
         c[0].put_back(false);
     }
 

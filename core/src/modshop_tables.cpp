@@ -1455,8 +1455,13 @@ void PsoTableEditor::insert(uint32_t shape_hash, int block, uint64_t record_off,
             grown_[static_cast<std::size_t>(view.elem_block - static_cast<int>(table_.block_count))]
                 .data.size();
 
+    const int old_grown_idx = view.elem_block >= static_cast<int>(table_.block_count)
+                                  ? (view.elem_block - static_cast<int>(table_.block_count))
+                                  : -1;
+    uint64_t relocated_base_off = view.elem_off;
+
     if (can_extend_in_place) {
-        target_grown_idx = view.elem_block - static_cast<int>(table_.block_count);
+        target_grown_idx = old_grown_idx;
         auto& g = grown_[static_cast<std::size_t>(target_grown_idx)];
         if (add_bytes64 > std::numeric_limits<uint32_t>::max() - g.data.size()) {
             fail("insert: grown buffer size overflow");
@@ -1498,7 +1503,24 @@ void PsoTableEditor::insert(uint32_t shape_hash, int block, uint64_t record_off,
         uint64_t noff = 0u;
         pso_ref_decode(new_ref, nb, noff);
         target_grown_idx = nb - static_cast<int>(table_.block_count);
+        relocated_base_off = noff;
         target_elem_off = noff + split_bytes;
+    }
+
+    // Remap any previously staged live price sites whose rows moved when this
+    // list shifted in place or relocated into a newly appended grown array.
+    if (old_grown_idx >= 0 && old_bytes64 > 0u && target_grown_idx >= 0) {
+        const uint64_t old_start = view.elem_off;
+        const uint64_t old_end = view.elem_off + old_bytes64;
+        for (auto& site : staged_price_sites_) {
+            if (site.grown_index == old_grown_idx &&
+                site.grown_offset >= old_start && site.grown_offset < old_end) {
+                const uint64_t rel = site.grown_offset - old_start;
+                site.grown_index = target_grown_idx;
+                site.grown_offset = relocated_base_off +
+                                    (rel < split_bytes ? rel : (rel + add_bytes64));
+            }
+        }
     }
 
     if (!current_record_prices_.empty() && count == 1u && target_grown_idx >= 0) {
@@ -3598,16 +3620,24 @@ bool ModShopRegistry::build_item_rows(const ModShopMod& mod, PsoTableEditor& ed)
         return false;
     }
 
-    // Reads the u32 at byte `at` of the item row keyed `key`.
+    // Reads the u32 at byte `at` of the item row keyed `key`, refreshing the
+    // list view each time because earlier clones may shift or relocate rows.
     const auto row_word = [&](uint32_t key, uint32_t at, uint32_t& out) -> bool {
+        PsoListView cur_rows{};
+        if (!ed.list_view(container.shape, container.block, container.offset, kModShopItemRows,
+                          cur_rows) ||
+            cur_rows.empty || cur_rows.stride < at + 4u) {
+            return false;
+        }
         uint32_t idx = 0u;
         if (!ed.find_key(container.shape, container.block, container.offset, kModShopItemRows,
                          key, &idx)) {
             return false;
         }
         uint8_t word[4]{};
-        if (!ed.read_now(rows.elem_block,
-                         rows.elem_off + static_cast<uint64_t>(idx) * rows.stride + at, word, 4u)) {
+        if (!ed.read_now(cur_rows.elem_block,
+                         cur_rows.elem_off + static_cast<uint64_t>(idx) * cur_rows.stride + at,
+                         word, 4u)) {
             return false;
         }
         out = load_u32(word);
