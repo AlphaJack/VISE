@@ -62,6 +62,8 @@ void picture_gpu_set_execute_lists_fn(PictureGpuExecuteListsFn fn) noexcept;
 bool picture_gpu_execute_lists(void* queue, unsigned int count, void* const* lists) noexcept;
 bool picture_gpu_submit_lock_for(void* queue) noexcept;
 void picture_gpu_submit_unlock() noexcept;
+void picture_gpu_ignore_creates_enter() noexcept;
+void picture_gpu_ignore_creates_leave() noexcept;
 
 // Defined in code_locator.cpp. Clancy's spin-fix detour at a verified entry.
 bool clancy_spin_detour_matches(const void* entry, std::size_t readable,
@@ -3432,6 +3434,7 @@ std::atomic<void*> g_gpu_queue{nullptr};
 std::atomic<bool> g_gpu_submit_armed{false};
 std::atomic<int> g_gpu_hook_state{0};
 std::atomic<int> g_gpu_hook_failed{0};
+thread_local uint32_t g_gpu_ignore_create_depth = 0u;
 
 vise::core::VtableSlotHook g_gpu_placed_hook;
 vise::core::VtableSlotHook g_gpu_committed_hook;
@@ -3463,6 +3466,8 @@ bool gpu_desc_usable(const D3D12_RESOURCE_DESC& d) noexcept
     return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
            d.Format == DXGI_FORMAT_R8G8B8A8_UNORM &&  // matches the copy footprint
            d.MipLevels == 1u && d.DepthOrArraySize == 1u && d.SampleDesc.Count == 1u &&
+           (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                       D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == D3D12_RESOURCE_FLAG_NONE &&
            d.Width >= kGpuMinTextureSide && d.Height >= kGpuMinTextureSide &&
            d.Width <= 16384u && d.Height <= 16384u;
 }
@@ -3587,7 +3592,7 @@ HRESULT WINAPI gpu_create_committed(void* self, const void* heap, uint32_t flags
     if (original == nullptr)
         return E_FAIL;
     const HRESULT hr = original(self, heap, flags, desc, state, clear, iid, out);
-    if (SUCCEEDED(hr) && out != nullptr)
+    if (SUCCEEDED(hr) && out != nullptr && g_gpu_ignore_create_depth == 0u)
         gpu_note_created(desc, *out);
     return hr;
 }
@@ -3600,7 +3605,7 @@ HRESULT WINAPI gpu_create_placed(void* self, void* heap, uint64_t offset, const 
     if (original == nullptr)
         return E_FAIL;
     const HRESULT hr = original(self, heap, offset, desc, state, clear, iid, out);
-    if (SUCCEEDED(hr) && out != nullptr)
+    if (SUCCEEDED(hr) && out != nullptr && g_gpu_ignore_create_depth == 0u)
         gpu_note_created(desc, *out);
     return hr;
 }
@@ -3612,7 +3617,7 @@ HRESULT WINAPI gpu_create_reserved(void* self, const void* desc, uint32_t layout
     if (original == nullptr)
         return E_FAIL;
     const HRESULT hr = original(self, desc, layout, clear, iid, out);
-    if (SUCCEEDED(hr) && out != nullptr)
+    if (SUCCEEDED(hr) && out != nullptr && g_gpu_ignore_create_depth == 0u)
         gpu_note_created(desc, *out);
     return hr;
 }
@@ -3708,6 +3713,7 @@ struct GpuUploadBlock {
 };
 
 struct GpuUploadState {
+    void* device = nullptr;
     GpuUploadSlot slots[kGpuUploadSlots];
     std::size_t next = 0u;
     ID3D12Resource* arena_buffer = nullptr;
@@ -3819,9 +3825,11 @@ bool gpu_ensure_arena(ID3D12Device* device, UINT64 need) noexcept
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     ID3D12Resource* buffer = nullptr;
+    ++g_gpu_ignore_create_depth;
     const HRESULT hr = device->CreateCommittedResource(
         &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
         IID_PPV_ARGS(&buffer));
+    --g_gpu_ignore_create_depth;
     if (FAILED(hr) || buffer == nullptr)
         return false;
     D3D12_RANGE read_range{0u, 0u};
@@ -3863,6 +3871,47 @@ bool gpu_ensure_slot(ID3D12Device* device, GpuUploadSlot& slot) noexcept
     return true;
 }
 
+void gpu_reset_upload_state_locked() noexcept
+{
+    (void)gpu_wait_idle();
+    if (g_gpu_upload.arena_buffer != nullptr) {
+        g_gpu_upload.arena_buffer->Release();
+        g_gpu_upload.arena_buffer = nullptr;
+        g_gpu_upload.arena_mapped = nullptr;
+    }
+    g_gpu_upload.arena.reset(0u);
+    g_gpu_upload.broken = false;
+    g_gpu_upload.untracked_texture.store(nullptr, std::memory_order_release);
+    for (auto& slot : g_gpu_upload.slots) {
+        if (slot.list != nullptr) {
+            slot.list->Release();
+            slot.list = nullptr;
+        }
+        if (slot.allocator != nullptr) {
+            slot.allocator->Release();
+            slot.allocator = nullptr;
+        }
+        slot.fence_value = 0u;
+    }
+    if (g_gpu_upload.fence != nullptr) {
+        g_gpu_upload.fence->Release();
+        g_gpu_upload.fence = nullptr;
+    }
+    if (g_gpu_upload.event != nullptr) {
+        CloseHandle(g_gpu_upload.event);
+        g_gpu_upload.event = nullptr;
+    }
+    g_gpu_upload.fence_value = 0u;
+    g_gpu_upload.next = 0u;
+    g_gpu_upload.device = nullptr;
+    for (auto& entry : g_gpu_textures) {
+        if (entry.resource != nullptr)
+            entry.resource->Release();
+    }
+    g_gpu_textures.clear();
+    g_gpu_pending.clear();
+}
+
 bool gpu_update_texture(void* texture, const uint8_t* pixels, std::size_t bytes, uint32_t width,
                         uint32_t height) noexcept
 {
@@ -3881,10 +3930,13 @@ bool gpu_update_texture(void* texture, const uint8_t* pixels, std::size_t bytes,
     } catch (...) {
         return false;
     }
+    if (g_gpu_upload.device != nullptr && g_gpu_upload.device != device)
+        gpu_reset_upload_state_locked();
     // A copy went out without a fence value to track it by: its slot and its
     // arena range must never be touched again, so the slow path takes over.
     if (g_gpu_upload.broken)
         return false;
+    g_gpu_upload.device = device;
 
     GpuTextureEntry* entry = nullptr;
     for (auto& candidate : g_gpu_textures) {
@@ -4057,41 +4109,7 @@ void gpu_shutdown() noexcept
 {
     try {
         std::lock_guard<std::recursive_mutex> lock(g_gpu_mutex);
-        (void)gpu_wait_idle();
-        if (g_gpu_upload.arena_buffer != nullptr) {
-            g_gpu_upload.arena_buffer->Release();
-            g_gpu_upload.arena_buffer = nullptr;
-            g_gpu_upload.arena_mapped = nullptr;
-        }
-        g_gpu_upload.arena.reset(0u);
-        g_gpu_upload.broken = false;
-        g_gpu_upload.untracked_texture.store(nullptr, std::memory_order_release);
-        for (auto& slot : g_gpu_upload.slots) {
-            if (slot.list != nullptr) {
-                slot.list->Release();
-                slot.list = nullptr;
-            }
-            if (slot.allocator != nullptr) {
-                slot.allocator->Release();
-                slot.allocator = nullptr;
-            }
-            slot.fence_value = 0u;
-        }
-        if (g_gpu_upload.fence != nullptr) {
-            g_gpu_upload.fence->Release();
-            g_gpu_upload.fence = nullptr;
-        }
-        if (g_gpu_upload.event != nullptr) {
-            CloseHandle(g_gpu_upload.event);
-            g_gpu_upload.event = nullptr;
-        }
-        g_gpu_upload.fence_value = 0u;
-        for (auto& entry : g_gpu_textures) {
-            if (entry.resource != nullptr)
-                entry.resource->Release();
-        }
-        g_gpu_textures.clear();
-        g_gpu_pending.clear();
+        gpu_reset_upload_state_locked();
         g_gpu_submit_armed.store(false, std::memory_order_release);
     } catch (...) {
     }
@@ -29730,6 +29748,21 @@ void picture_gpu_submit_unlock() noexcept
 {
 #ifdef _WIN32
     g_gpu_submit_mutex.unlock();
+#endif
+}
+
+void picture_gpu_ignore_creates_enter() noexcept
+{
+#ifdef _WIN32
+    ++g_gpu_ignore_create_depth;
+#endif
+}
+
+void picture_gpu_ignore_creates_leave() noexcept
+{
+#ifdef _WIN32
+    if (g_gpu_ignore_create_depth > 0u)
+        --g_gpu_ignore_create_depth;
 #endif
 }
 

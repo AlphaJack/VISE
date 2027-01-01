@@ -14241,6 +14241,35 @@ VISE_CORE_API int VISE_CALL vise_core_set_language_v1(const char* code)
     }
 }
 
+} // extern "C"
+
+namespace vise::core {
+bool picture_gpu_submit_lock_for(void* queue) noexcept;
+void picture_gpu_submit_unlock() noexcept;
+void picture_gpu_ignore_creates_enter() noexcept;
+void picture_gpu_ignore_creates_leave() noexcept;
+} // namespace vise::core
+
+extern "C" {
+
+VISE_CORE_API int32_t VISE_CALL vise_core_picture_gpu_submit_lock_for_v1(void* queue)
+{
+    return vise::core::picture_gpu_submit_lock_for(queue) ? 1 : 0;
+}
+
+VISE_CORE_API void VISE_CALL vise_core_picture_gpu_submit_unlock_v1(void)
+{
+    vise::core::picture_gpu_submit_unlock();
+}
+
+VISE_CORE_API void VISE_CALL vise_core_picture_gpu_ignore_creates_v1(int32_t enter)
+{
+    if (enter != 0)
+        vise::core::picture_gpu_ignore_creates_enter();
+    else
+        vise::core::picture_gpu_ignore_creates_leave();
+}
+
 VISE_CORE_API int VISE_CALL vise_core_early_register_hook_v1(
     const vise_early_hook_desc_v1* desc, uint32_t* out_id)
 {

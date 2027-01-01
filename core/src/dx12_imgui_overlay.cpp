@@ -51,6 +51,8 @@ using PictureGpuExecuteListsFn =
 void picture_gpu_set_execute_lists_fn(PictureGpuExecuteListsFn fn) noexcept;
 bool picture_gpu_submit_lock_for(void* queue) noexcept;
 void picture_gpu_submit_unlock() noexcept;
+void picture_gpu_ignore_creates_enter() noexcept;
+void picture_gpu_ignore_creates_leave() noexcept;
 
 Dx12ImGuiOverlay* g_active_overlay = nullptr;
 
@@ -234,6 +236,96 @@ bool overlay_picture_gpu_execute_lists(void* queue, unsigned int count,
     return true;
 }
 
+// Resolve vise_core.dll's shared picture-GPU synchronization hooks dynamically
+// (KERNEL32-only) so plugin copies of Dx12ImGuiOverlay (such as vise-menu.asi)
+// serialize queue submissions/signals and suppress CreateCommittedResource
+// interception against vise_core.dll's active picture GPU state rather than an
+// isolated static copy.
+struct SharedPictureGpuBridge {
+    using LockForFn = int32_t(__cdecl*)(void*);
+    using UnlockFn = void(__cdecl*)();
+    using IgnoreCreatesFn = void(__cdecl*)(int32_t);
+
+    LockForFn lock_for = nullptr;
+    UnlockFn unlock = nullptr;
+    IgnoreCreatesFn ignore_creates = nullptr;
+};
+
+const SharedPictureGpuBridge& shared_picture_gpu_bridge() noexcept
+{
+    static const SharedPictureGpuBridge bridge = []() noexcept {
+        SharedPictureGpuBridge resolved{};
+        if (HMODULE core_mod = GetModuleHandleW(L"vise_core.dll")) {
+            resolved.lock_for = reinterpret_cast<SharedPictureGpuBridge::LockForFn>(
+                GetProcAddress(core_mod, "vise_core_picture_gpu_submit_lock_for_v1"));
+            resolved.unlock = reinterpret_cast<SharedPictureGpuBridge::UnlockFn>(
+                GetProcAddress(core_mod, "vise_core_picture_gpu_submit_unlock_v1"));
+            resolved.ignore_creates = reinterpret_cast<SharedPictureGpuBridge::IgnoreCreatesFn>(
+                GetProcAddress(core_mod, "vise_core_picture_gpu_ignore_creates_v1"));
+        }
+        return resolved;
+    }();
+    return bridge;
+}
+
+bool shared_picture_gpu_submit_lock_for(void* queue) noexcept
+{
+    const auto& b = shared_picture_gpu_bridge();
+    if (b.lock_for != nullptr && b.unlock != nullptr)
+        return b.lock_for(queue) != 0;
+    return picture_gpu_submit_lock_for(queue);
+}
+
+void shared_picture_gpu_submit_unlock() noexcept
+{
+    const auto& b = shared_picture_gpu_bridge();
+    if (b.lock_for != nullptr && b.unlock != nullptr) {
+        b.unlock();
+        return;
+    }
+    picture_gpu_submit_unlock();
+}
+
+void shared_picture_gpu_ignore_creates_enter() noexcept
+{
+    const auto& b = shared_picture_gpu_bridge();
+    if (b.ignore_creates != nullptr) {
+        b.ignore_creates(1);
+        return;
+    }
+    picture_gpu_ignore_creates_enter();
+}
+
+void shared_picture_gpu_ignore_creates_leave() noexcept
+{
+    const auto& b = shared_picture_gpu_bridge();
+    if (b.ignore_creates != nullptr) {
+        b.ignore_creates(0);
+        return;
+    }
+    picture_gpu_ignore_creates_leave();
+}
+
+struct ScopedPictureSubmitLock {
+    bool locked = false;
+    explicit ScopedPictureSubmitLock(ID3D12CommandQueue* queue) noexcept
+        : locked(shared_picture_gpu_submit_lock_for(queue)) {}
+    ~ScopedPictureSubmitLock() noexcept
+    {
+        if (locked)
+            shared_picture_gpu_submit_unlock();
+    }
+    ScopedPictureSubmitLock(const ScopedPictureSubmitLock&) = delete;
+    ScopedPictureSubmitLock& operator=(const ScopedPictureSubmitLock&) = delete;
+};
+
+struct ScopedPictureIgnoreCreates {
+    ScopedPictureIgnoreCreates() noexcept { shared_picture_gpu_ignore_creates_enter(); }
+    ~ScopedPictureIgnoreCreates() noexcept { shared_picture_gpu_ignore_creates_leave(); }
+    ScopedPictureIgnoreCreates(const ScopedPictureIgnoreCreates&) = delete;
+    ScopedPictureIgnoreCreates& operator=(const ScopedPictureIgnoreCreates&) = delete;
+};
+
 // Game submissions and the picture upload share one command queue; only gate
 // submissions on that specific queue once dynamic picture updates are armed so
 // unrelated queues (copy, async compute, frame-gen proxies) and boot/loading
@@ -245,12 +337,8 @@ void picture_submit_call(QueueExecuteCommandListsFn original,
 {
     if (original == nullptr)
         return;
-    if (picture_gpu_submit_lock_for(queue)) {
-        original(queue, count, lists);
-        picture_gpu_submit_unlock();
-    } else {
-        original(queue, count, lists);
-    }
+    ScopedPictureSubmitLock submit_lock(queue);
+    original(queue, count, lists);
 }
 std::atomic<bool> g_execute_lists_latched{false};
 std::atomic<uint32_t> g_overlay_active_detours{0u};
@@ -2704,9 +2792,12 @@ void Dx12ImGuiOverlay::process_pending_screenshot(bool for_pre_overlay) noexcept
             rb_desc.SampleDesc.Count = 1u;
             rb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-            hr = device_->CreateCommittedResource(
-                &rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&screenshot_readback_));
+            {
+                ScopedPictureIgnoreCreates ignore_creates;
+                hr = device_->CreateCommittedResource(
+                    &rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&screenshot_readback_));
+            }
             if (FAILED(hr) || !screenshot_readback_) {
                 result.error = "failed to allocate DX12 readback buffer";
                 finish(std::move(result));
@@ -2766,10 +2857,12 @@ void Dx12ImGuiOverlay::process_pending_screenshot(bool for_pre_overlay) noexcept
         }
 
         ID3D12CommandList* lists[] = {screenshot_cmd_list_.Get()};
-        command_queue_->ExecuteCommandLists(1u, lists);
-
         const UINT64 target = ++screenshot_fence_value_;
-        hr = command_queue_->Signal(screenshot_fence_.Get(), target);
+        {
+            ScopedPictureSubmitLock submit_lock(command_queue_.Get());
+            command_queue_->ExecuteCommandLists(1u, lists);
+            hr = command_queue_->Signal(screenshot_fence_.Get(), target);
+        }
         if (FAILED(hr)) {
             result.error = "failed to signal DX12 screenshot fence";
             finish(std::move(result));
@@ -2936,9 +3029,12 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
         default_heap.VisibleNodeMask = 1u;
 
         ComPtr<ID3D12Resource> resource;
-        hr = device_->CreateCommittedResource(
-            &default_heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&resource));
+        {
+            ScopedPictureIgnoreCreates ignore_creates;
+            hr = device_->CreateCommittedResource(
+                &default_heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&resource));
+        }
         if (FAILED(hr) || !resource)
             return false;
 
@@ -2971,9 +3067,12 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
         upload_heap.VisibleNodeMask = 1u;
 
         ComPtr<ID3D12Resource> upload;
-        hr = device_->CreateCommittedResource(
-            &upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+        {
+            ScopedPictureIgnoreCreates ignore_creates;
+            hr = device_->CreateCommittedResource(
+                &upload_heap, D3D12_HEAP_FLAG_NONE, &upload_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+        }
         if (FAILED(hr) || !upload)
             return false;
 
@@ -3660,9 +3759,13 @@ bool Dx12ImGuiOverlay::create_canvas_upload(UINT64 bytes, CanvasUpload& out) noe
     heap.VisibleNodeMask = 1u;
 
     ComPtr<ID3D12Resource> buffer;
-    HRESULT hr = device_->CreateCommittedResource(
-        &heap, D3D12_HEAP_FLAG_NONE, &desc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer));
+    HRESULT hr = E_FAIL;
+    {
+        ScopedPictureIgnoreCreates ignore_creates;
+        hr = device_->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer));
+    }
     if (FAILED(hr) || !buffer)
         return false;
     const D3D12_RANGE read_none{0u, 0u};
@@ -3738,9 +3841,13 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
     default_heap.VisibleNodeMask = 1u;
 
     ComPtr<ID3D12Resource> texture;
-    HRESULT hr = device_->CreateCommittedResource(
-        &default_heap, D3D12_HEAP_FLAG_NONE, &desc,
-        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture));
+    HRESULT hr = E_FAIL;
+    {
+        ScopedPictureIgnoreCreates ignore_creates;
+        hr = device_->CreateCommittedResource(
+            &default_heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture));
+    }
     if (FAILED(hr) || !texture) {
         canvas.gpu_failed = true;
         return false;
@@ -4827,6 +4934,7 @@ HRESULT Dx12ImGuiOverlay::initialize_renderer(IDXGISwapChain3* swap_chain,
     if (resolved_count == 0u)
         return E_INVALIDARG;
 
+    ScopedPictureIgnoreCreates ignore_creates;
     swap_chain_ = swap_chain;
     command_queue_ = command_queue;
     device_ = sc_device;
@@ -5582,18 +5690,25 @@ HRESULT Dx12ImGuiOverlay::ensure_hdr_targets(uint32_t width,
     ui_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_CLEAR_VALUE clear{};
     clear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    HRESULT hr = device_->CreateCommittedResource(
-        &heap_props, D3D12_HEAP_FLAG_NONE, &ui_desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
-        &clear, IID_PPV_ARGS(&hdr_ui_target_));
+    HRESULT hr = E_FAIL;
+    {
+        ScopedPictureIgnoreCreates ignore_creates;
+        hr = device_->CreateCommittedResource(
+            &heap_props, D3D12_HEAP_FLAG_NONE, &ui_desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            &clear, IID_PPV_ARGS(&hdr_ui_target_));
+    }
     if (FAILED(hr))
         return hr;
 
     D3D12_RESOURCE_DESC copy_desc = ui_desc;
     copy_desc.Format = dst_format;
     copy_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    hr = device_->CreateCommittedResource(
-        &heap_props, D3D12_HEAP_FLAG_NONE, &copy_desc, D3D12_RESOURCE_STATE_COPY_DEST,
-        nullptr, IID_PPV_ARGS(&hdr_dst_copy_));
+    {
+        ScopedPictureIgnoreCreates ignore_creates;
+        hr = device_->CreateCommittedResource(
+            &heap_props, D3D12_HEAP_FLAG_NONE, &copy_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, IID_PPV_ARGS(&hdr_dst_copy_));
+    }
     if (FAILED(hr))
         return hr;
 
@@ -5818,6 +5933,7 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
 
     bool has_gpu_work = false;
     {
+        ScopedPictureIgnoreCreates ignore_creates;
         CriticalSectionGuard imgui_guard(imgui_lock_);
         ImGui::SetCurrentContext(imgui_ctx_);
         if (imgui_format != imgui_rtv_format_) {
@@ -6048,10 +6164,12 @@ HRESULT Dx12ImGuiOverlay::render_imgui_frame() noexcept
         return hr;
 
     ID3D12CommandList* lists[] = {command_list_.Get()};
-    command_queue_->ExecuteCommandLists(1u, lists);
-
     const UINT64 signal_value = next_fence_value_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-    hr = command_queue_->Signal(fence_.Get(), signal_value);
+    {
+        ScopedPictureSubmitLock submit_lock(command_queue_.Get());
+        command_queue_->ExecuteCommandLists(1u, lists);
+        hr = command_queue_->Signal(fence_.Get(), signal_value);
+    }
     if (FAILED(hr))
         return hr;
 
