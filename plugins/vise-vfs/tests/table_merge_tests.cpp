@@ -1166,13 +1166,18 @@ void test_handling_clone() {
             }
             const auto it = done ? handling_item(z, "new") : std::nullopt;
             bool right = it.has_value() && get32(*it->block, it->at + 16u) == 2u;
+            std::size_t bodies = 0u;
+            std::size_t engines = 0u;
             for (std::size_t i = 0; right && i < 2u; ++i) {
                 const auto rec = handling_record(z, *it, i);
+                bodies += rec.first == 3u ? 1u : 0u;
+                engines += rec.first == 4u ? 1u : 0u;
                 right = rec.first == 3u ? f32_at(z.blocks[3], rec.second + 20u) == 2.0f &&
                                               f32_at(z.blocks[3], rec.second) == 1295.0f
                                         : rec.first == 4u && f32_at(z.blocks[4], rec.second) == 0.5f &&
                                               f32_at(z.blocks[4], rec.second + 4u) == 0.0f;
             }
+            right = right && bodies == 1u && engines == 1u;
             check(right, engine_first ? "engine first: akane's body gets fShared, base's engine fForce"
                                       : "fShared first: the same records and values");
         }
