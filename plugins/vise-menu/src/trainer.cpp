@@ -2307,8 +2307,18 @@ void Trainer::on_script_tick(double dt_seconds) {
                 "INPUT_GAME_MENU_TAB_LEFT", "INPUT_GAME_MENU_TAB_RIGHT",
                 "INPUT_FRONTEND_UP", "INPUT_FRONTEND_DOWN", "INPUT_FRONTEND_LEFT", "INPUT_FRONTEND_RIGHT",
                 "INPUT_FRONTEND_ACCEPT", "INPUT_FRONTEND_CANCEL", "INPUT_FRONTEND_X", "INPUT_FRONTEND_Y",
-                "INPUT_PHONE", "INPUT_CELLPHONE_CANCEL", "INPUT_HUD_SPECIAL", "INPUT_SPECIAL_ABILITY",
-                "INPUT_REVEAL_HUD", "INPUT_SELECT_RADAR_MODE", "INPUT_SHOW_SWITCH_CHARACTER", "INPUT_PHONE_CAMERA",
+                "INPUT_FRONTEND_LB", "INPUT_FRONTEND_RB",
+                "INPUT_PHONE", "INPUT_OPEN_PHONE", "INPUT_PHONE_CAMERA",
+                "INPUT_PHONE_UP", "INPUT_PHONE_DOWN", "INPUT_PHONE_LEFT", "INPUT_PHONE_RIGHT",
+                "INPUT_PHONE_SELECT", "INPUT_PHONE_CANCEL", "INPUT_PHONE_OPTION", "INPUT_PHONE_EXTRA_OPTION",
+                "INPUT_CELLPHONE_UP", "INPUT_CELLPHONE_DOWN", "INPUT_CELLPHONE_LEFT", "INPUT_CELLPHONE_RIGHT",
+                "INPUT_CELLPHONE_SELECT", "INPUT_CELLPHONE_CANCEL", "INPUT_CELLPHONE_OPTION", "INPUT_CELLPHONE_EXTRA_OPTION",
+                "INPUT_CELLPHONE_CAMERA_FOCUS_LOCK", "INPUT_CELLPHONE_CAMERA_GRID", "INPUT_CELLPHONE_CAMERA_SELFIE",
+                "INPUT_CELLPHONE_CAMERA_DOF", "INPUT_CELLPHONE_CAMERA_EXPRESSION",
+                "INPUT_DPAD_UP", "INPUT_DPAD_DOWN", "INPUT_DPAD_LEFT", "INPUT_DPAD_RIGHT",
+                "INPUT_SCRIPT_PAD_UP", "INPUT_SCRIPT_PAD_DOWN", "INPUT_SCRIPT_PAD_LEFT", "INPUT_SCRIPT_PAD_RIGHT",
+                "INPUT_HUD_SPECIAL", "INPUT_SPECIAL_ABILITY",
+                "INPUT_REVEAL_HUD", "INPUT_SELECT_RADAR_MODE", "INPUT_SHOW_SWITCH_CHARACTER",
                 "INPUT_TOGGLE_HOLSTER", "INPUT_INTERACT_LOCKON",
                 "INPUT_JUMP", "INPUT_SPRINT", "INPUT_ENTER", "INPUT_VEH_EXIT", "INPUT_ATTACK", "INPUT_AIM",
                 "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY", "INPUT_RELOAD", "INPUT_OPEN_WHEEL_MENU",
@@ -22538,6 +22548,17 @@ MenuPage Trainer::build_settings_page() {
             set_menu_settings(s);
             maybe_auto_save_profile();
             notify(v ? "Gamepad Nav ON" : "Gamepad Nav OFF");
+        }));
+
+    p.rows.push_back(make_toggle("Gamepad Open Shortcut",
+        "Allows the controller button chord to open and close the menu. Turn off to open via keyboard only while still browsing with a gamepad.",
+        cfg.gamepad_shortcut_enabled,
+        [this](bool v) {
+            auto s = menu_settings();
+            s.gamepad_shortcut_enabled = v;
+            set_menu_settings(s);
+            maybe_auto_save_profile();
+            notify(v ? "Gamepad Shortcut ON" : "Gamepad Shortcut OFF");
         }));
 
     {
