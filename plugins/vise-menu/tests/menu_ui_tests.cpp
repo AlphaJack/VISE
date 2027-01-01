@@ -8717,8 +8717,8 @@ void test_wave7_objects_models_wardrobe_and_text_input() {
         CHECK(navigate_to_row_label("Strip / Remove by Slot Tag"));
         ui.nav_select();
         CHECK(ui.current_menu_id() == "wardrobe_strip");
-        CHECK(ui.filtered_row_count() == static_cast<int>(kWardrobeStripTags.size()));
-        ui.nav_select(); // Remove Hat / Headwear
+        CHECK(ui.filtered_row_count() == static_cast<int>(kWardrobeStripTags.size()) + 2);
+        ui.nav_select(); // Remove All Clothes
         ui.nav_back();
 
         // Grooming sliders + Facial Mood + Clean All
