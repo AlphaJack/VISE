@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -244,6 +245,7 @@ enum class StreamEventKind : uint8_t {
     SyncError = 6,
     RequestedMapTypes = 7,
     TextureList = 8,  // a new model took its donor's texture list (`<file>.like`)
+    PassFinished = 9,
 };
 
 inline constexpr char kAnimGraphRegisteredEvent[] = "vise.vfs.animgraph_registered";
@@ -270,6 +272,7 @@ inline constexpr char kAnimGraphRegisteredEvent[] = "vise.vfs.animgraph_register
         case StreamEventKind::SyncError:          return "sync_error";
         case StreamEventKind::RequestedMapTypes:  return "requested_map_types";
         case StreamEventKind::TextureList:        return "texture_list";
+        case StreamEventKind::PassFinished:       return "pass_finished";
         default:                                  return "unknown";
     }
 }
@@ -1634,6 +1637,34 @@ struct StreamSyncSummary {
     const char* map_types_not_ready_reason = nullptr;
 };
 
+// Where one bind-and-register pass spent its time. The game waits for the first one.
+struct StreamPassTimes {
+    using Clock = std::chrono::steady_clock;
+
+    Clock::duration checks{};    // File checks.
+    Clock::duration raw_binds{}; // RawStreamer opening the files.
+    Clock::duration registration{};
+
+    template <typename Work>
+    static auto timed(Clock::duration& total, Work&& work) {
+        const auto begin = Clock::now();
+        auto result = work();
+        total += Clock::now() - begin;
+        return result;
+    }
+};
+
+[[nodiscard]] inline std::string describe_stream_pass(const StreamPassTimes& times, std::size_t files,
+                                                      const StreamSyncSummary& summary) {
+    const auto ms = [](StreamPassTimes::Clock::duration time) {
+        return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(time).count()) + " ms";
+    };
+    return "bound " + std::to_string(summary.bound_now) + " of " + std::to_string(files) +
+           " files (checks " + ms(times.checks) + "; RawStreamer " + ms(times.raw_binds) + "), registered " +
+           std::to_string(summary.addons_registered) + " add-ons (" + ms(times.registration) + "), " +
+           std::to_string(summary.not_ready) + " to retry";
+}
+
 enum class MapTypesRequestResult {
     Requested,
     NotReady,
@@ -1876,10 +1907,12 @@ public:
         : index_(index), backend_(backend), log_fn_(log_fn), log_user_(log_user) {}
 
     // Binds all `Pending` entries in `index_` via `backend_->bind_raw_file`.
-    std::size_t bind_pending(std::size_t* out_failures = nullptr) {
+    std::size_t bind_pending(std::size_t* out_failures = nullptr, StreamPassTimes* out_times = nullptr) {
         if (out_failures != nullptr) {
             *out_failures = 0u;
         }
+        StreamPassTimes unused{};
+        StreamPassTimes& times = out_times != nullptr ? *out_times : unused;
         if (index_ == nullptr || backend_ == nullptr) {
             return 0u;
         }
@@ -1894,7 +1927,8 @@ public:
             if (entry.state != StreamEntryState::Pending) {
                 continue;
             }
-            if (const char* rejected = preflight_stream_file(entry.local_utf8_path, entry.ext)) {
+            if (const char* rejected = StreamPassTimes::timed(
+                    times.checks, [&] { return preflight_stream_file(entry.local_utf8_path, entry.ext); })) {
                 index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                 index_->record_bind_failure();
                 ++failed;
@@ -1902,7 +1936,9 @@ public:
                 continue;
             }
             StreamAssetMeta meta{};
-            const uint16_t raw_idx = backend_->bind_raw_file(entry.local_utf8_path.c_str(), meta);
+            const uint16_t raw_idx = StreamPassTimes::timed(times.raw_binds, [&] {
+                return backend_->bind_raw_file(entry.local_utf8_path.c_str(), meta);
+            });
             if (raw_idx == kInvalidRawEntryIndex ||
                 meta.file_type_id >= kInvalidFileTypeId ||
                 (meta.hash32 == 0u && meta.hash64 == 0u)) {
@@ -2064,14 +2100,17 @@ public:
             return summary;
         }
 
+        StreamPassTimes times{};
         if (!early_addons_only || !early_addon_retry_.prepared(*index_)) {
-            summary.bound_now = bind_pending(&summary.failures);
+            summary.bound_now = bind_pending(&summary.failures, &times);
         }
         if (!early_addons_only) {
             for (const DeferredDonor& d : index_->take_deferred_donors()) {
                 (void)give_donor_texture_list(d);
             }
         }
+        const std::size_t files = summary.bound_now + summary.failures;
+        const auto registration_begin = StreamPassTimes::Clock::now();
 
         const auto reconcile = [&](uint64_t gen, std::size_t i, const StreamEntry& entry) {
 
@@ -2221,6 +2260,11 @@ public:
                 [&](StreamEventKind kind, const char* path, const char* detail) {
                     emit_log(kind, path, detail);
                 });
+        }
+        if (files != 0u) {
+            times.registration = StreamPassTimes::Clock::now() - registration_begin;
+            emit_log(StreamEventKind::PassFinished, nullptr,
+                     describe_stream_pass(times, files, summary).c_str());
         }
         return summary;
     }

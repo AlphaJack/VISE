@@ -3533,6 +3533,35 @@ void test_animation_preflight_and_catalog() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_stream_pass_is_reported_once() {
+    using namespace vise_vfs;
+    StreamIndex index;
+    MockStreamBackend backend;
+    check(index.add_entry("D:/mods/known.zft", "known", "zft"), "pass report: add a file");
+    check(index.add_entry("D:/mods/unknown.zft", "unknown", "zft"), "pass report: add a file the game refuses");
+    check(index.add_entry("D:/mods/early.zft", "early", "zft"), "pass report: add a file that is too early");
+    backend.raw_files["D:/mods/known.zft"] = {1u, {7u, 21u, 21u, true}};
+    backend.raw_files["D:/mods/early.zft"] = {2u, {7u, 22u, 22u, true}};
+    backend.existing_slots[MockStreamBackend::slot_key(7u, 22u)] = {false};
+    using Events = std::vector<std::pair<StreamEventKind, std::string>>;
+    Events events;
+    StreamRouter router(&index, &backend, [](StreamEventKind kind, const char*, const char* detail, void* user) {
+        static_cast<Events*>(user)->emplace_back(kind, detail != nullptr ? detail : "");
+    }, &events);
+    const auto reports = [&events] {
+        return std::count_if(events.begin(), events.end(),
+                             [](const auto& event) { return event.first == StreamEventKind::PassFinished; });
+    };
+    router.sync_pending();
+    check(reports() == 1 && events.back().first == StreamEventKind::PassFinished &&
+              events.back().second.find("bound 2 of 3") != std::string::npos &&
+              events.back().second.find("registered 1") != std::string::npos &&
+              events.back().second.find("1 to retry") != std::string::npos,
+          "pass report: a pass that binds files ends with one report");
+    router.sync_pending();
+    check(reports() == 1, "pass report: a pass without new files is not reported");
+}
+
 void append_u8(std::vector<uint8_t>& bytes, uint8_t value) {
     bytes.push_back(value);
 }
@@ -5251,6 +5280,7 @@ int main() {
     test_libcxx_atomic_and_edge_hardening();
     test_readable_regions_cache();
     test_animation_preflight_and_catalog();
+    test_stream_pass_is_reported_once();
     test_mrf_network_catalog();
     test_stream_path_and_map_guardrails();
     test_streaming_pool_headroom();

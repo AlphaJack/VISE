@@ -543,6 +543,13 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
     if (rt == nullptr || rt->host == nullptr) {
         return;
     }
+    if (kind == vise_vfs::StreamEventKind::PassFinished) {
+        const auto startup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - rt->startup).count();
+        log_hook_event(*rt, VISE_LOG_INFO, "[vise-vfs] [stream] startup_ms=" + std::to_string(startup_ms) +
+                       " " + (detail != nullptr ? detail : ""));
+        return;
+    }
     note_anim_registration(*rt, kind, asset_path);
     if (kind == vise_vfs::StreamEventKind::RegisteredAddon) {
         // Ensure the next title tick runs MapTypesStore permanent requests promptly
