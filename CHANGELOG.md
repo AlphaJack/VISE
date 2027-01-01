@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Handling clones and typed `set` (`plugins/vise-vfs/`, #625):** `tables.json` `clone` takes `table: handling` (the donor's handling item and its records under the new name, with the record a `set` needs taken from the nearest parent), and `set` takes 32-bit floats, 64-bit keys, paths into inline structures (`inner.field`), and a row or record type (`preset/year`, `<record type>/fMass`), so a cloned vehicle's handling row and preset fields need no binary fragment.
+
 ## [1.2.6] - 2027-01-01
 
 [Full release notes](docs/releases/v1.2.6.md)

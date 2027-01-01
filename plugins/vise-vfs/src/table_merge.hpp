@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1366,18 +1367,19 @@ inline void psin_fragment(Psin& p, View f) {
 // a package names a donor instead of shipping rows a builder made.
 
 // A value a clone's `set` gives a field: a name (an enum entry, or a key), a whole number,
-// or a colour (red, green, blue).
+// a number with a fraction, or a colour (red, green, blue).
 struct SetValue {
-    enum class Type : std::uint8_t { Name, Number, Rgb };
+    enum class Type : std::uint8_t { Name, Number, Rgb, Real };
     Type type = Type::Name;
     std::string name;
     std::int64_t number = 0;
+    double real = 0.0;
     std::array<std::uint8_t, 3> rgb{};
 };
 
-// `as` gets a copy of `from`'s rows. Register only: `set` writes fields by the register's
-// own field names, and `sheets` are the vehicle's own sheets (`<as>_<sheet>`), named in
-// place of the donor's.
+// `as` gets a copy of `from`'s rows. `set` writes fields by the table's own field names
+// (register and handling), and `sheets` are the vehicle's own sheets (`<as>_<sheet>`), named
+// in place of the donor's (register only).
 struct CloneSpec {
     std::string from;
     std::string as;
@@ -1440,10 +1442,80 @@ namespace detail {
     return true;
 }
 
+// `0x` and 16 hex digits (either case): a 64-bit key given as it is.
+[[nodiscard]] inline bool parse_hash64(std::string_view s, std::uint64_t& out) noexcept {
+    std::uint32_t hi = 0u;
+    std::uint32_t lo = 0u;
+    if (s.size() != 18u || !parse_hash32(s.substr(0u, 10u), hi) ||
+        !parse_hash32("0x" + std::string(s.substr(10u)), lo)) {
+        return false;
+    }
+    out = (static_cast<std::uint64_t>(hi) << 32u) | lo;
+    return true;
+}
+
 // The hash a field or enum entry is named by: `0x` and 8 hex digits as it is, else the name's.
 [[nodiscard]] inline std::uint32_t schema_name(std::string_view name) noexcept {
     std::uint32_t h = 0u;
     return parse_hash32(name, h) ? h : joaat_exact(name);
+}
+
+// A `set` name: `<row>/<path>` or `<path>`, the path a field name or names joined by `.`
+// (a field of an inline structure). For the register the row is `appearance`, `preset` or
+// `model`; for the handling list a record type.
+struct SetName {
+    std::string row;  // empty: not given
+    std::vector<std::string> path;
+};
+
+[[nodiscard]] inline SetName split_set_name(std::string_view name) {
+    SetName out;
+    if (const auto slash = name.find('/'); slash != std::string_view::npos) {
+        out.row = std::string(name.substr(0u, slash));
+        name.remove_prefix(slash + 1u);
+    }
+    for (;;) {
+        const auto dot = name.find('.');
+        out.path.emplace_back(name.substr(0u, dot));
+        if (dot == std::string_view::npos) {
+            break;
+        }
+        name.remove_prefix(dot + 1u);
+    }
+    return out;
+}
+
+// A `set` name is well formed: no empty part, at most one `/`, a row only from `rows` (any
+// row when `rows` is empty).
+[[nodiscard]] inline bool valid_set_name(std::string_view name, std::initializer_list<std::string_view> rows) {
+    if (std::count(name.begin(), name.end(), '/') > 1) {
+        return false;
+    }
+    const SetName n = split_set_name(name);
+    if (name.find('/') != std::string_view::npos &&
+        (n.row.empty() || (rows.size() != 0u && std::find(rows.begin(), rows.end(), n.row) == rows.end()))) {
+        return false;
+    }
+    return std::none_of(n.path.begin(), n.path.end(), [](const std::string& p) { return p.empty(); });
+}
+
+// A `set` number as a 32-bit float: a whole number or one with a fraction, in range.
+[[nodiscard]] inline std::optional<std::uint32_t> f32_bits(const SetValue& v) {
+    double x = 0.0;
+    if (v.type == SetValue::Type::Real) {
+        x = v.real;
+    } else if (v.type == SetValue::Type::Number) {
+        x = static_cast<double>(v.number);
+    } else {
+        return std::nullopt;
+    }
+    if (!std::isfinite(x) || std::fabs(x) > static_cast<double>(std::numeric_limits<float>::max())) {
+        return std::nullopt;
+    }
+    const auto f = static_cast<float>(x);
+    std::uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof bits);
+    return bits;
 }
 
 }  // namespace detail
@@ -1468,6 +1540,7 @@ using namespace table_merge::detail;
 inline constexpr std::uint32_t kTypeStruct = 0x05u;
 inline constexpr std::uint32_t kTypeI32 = 0x14u;
 inline constexpr std::uint32_t kTypeColour = 0x15u;
+inline constexpr std::uint32_t kTypeF32 = 0x21u;
 inline constexpr std::uint32_t kTypeString = 0x42u;
 inline constexpr std::uint32_t kTypeHash = 0x4au;
 inline constexpr std::uint32_t kTypeArray = 0x5cu;
@@ -1638,28 +1711,61 @@ inline void check_layout(const Schemas& s) {
     return values.front();
 }
 
-// Writes the `set` values whose field `type`'s schema has into `row`; marks them used.
-// A field at one of the `managed` offsets (keys and links the clone writes) is refused.
-inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
-                       const std::vector<std::pair<std::string, SetValue>>& set, Bytes& row, std::vector<bool>& used,
-                       const std::vector<std::size_t>& managed) {
-    const Schema& schema = s.at(type);
-    for (std::size_t i = 0; i < set.size(); ++i) {
-        const std::string& name = set[i].first;
-        const SetValue& value = set[i].second;
-        const std::uint32_t h = schema_name(name);
+// The field `path` names in the schema of `type`: its offset in the row and its schema entry,
+// through inline structures. None when `type` has no field of the path's first name.
+[[nodiscard]] inline std::optional<std::pair<std::size_t, std::array<std::uint32_t, 4>>>
+find_path(const Schemas& s, std::uint32_t type, const std::vector<std::string>& path, const std::string& name) {
+    std::size_t base = 0u;
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        const auto it = s.find(type);
+        ensure(it != s.end(), "a structure the register has no schema of");
+        const std::uint32_t h = schema_name(path[i]);
         std::vector<const std::array<std::uint32_t, 4>*> hits;
-        for (const auto& f : schema.fields) {
+        for (const auto& f : it->second.fields) {
             if (f[0] == h && f[0] != 0x100u) {
                 hits.push_back(&f);
             }
         }
         if (hits.empty()) {
-            continue;
+            if (i == 0u) {
+                return std::nullopt;
+            }
+            fail("field '" + name + "': no '" + path[i] + "' in its structure");
         }
         ensure(hits.size() == 1u, "a field name given twice in the schema");
         const auto& f = *hits.front();
-        const std::size_t at = f[1];
+        base += f[1];
+        if (i + 1u == path.size()) {
+            return std::pair{base, f};
+        }
+        if (f[2] != kTypeStruct) {
+            fail("field '" + name + "': '" + path[i] + "' is not an inline structure");
+        }
+        type = f[3];
+    }
+    return std::nullopt;
+}
+
+// Writes the `set` values whose field `type`'s schema has into `row` (the rows of kind `kind`:
+// appearance, preset or model); marks them used. A name without a row goes to the appearances
+// and the model, one with a row only to that row. A field at one of the `managed` offsets
+// (keys and links the clone writes) is refused.
+inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string_view kind,
+                       const std::vector<std::pair<std::string, SetValue>>& set, Bytes& row, std::vector<bool>& used,
+                       const std::vector<std::size_t>& managed) {
+    for (std::size_t i = 0; i < set.size(); ++i) {
+        const std::string& name = set[i].first;
+        const SetValue& value = set[i].second;
+        const SetName n = split_set_name(name);
+        if (n.row.empty() ? kind == "preset" : n.row != kind) {
+            continue;
+        }
+        const auto hit = find_path(s, type, n.path, name);
+        if (!hit) {
+            continue;
+        }
+        const std::size_t at = hit->first;
+        const auto& f = hit->second;
         if (std::find(managed.begin(), managed.end(), at) != managed.end()) {
             fail("field '" + name + "': the clone sets it itself");
         }
@@ -1678,6 +1784,14 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
             }
             put32(row, at, static_cast<std::uint32_t>(static_cast<std::int32_t>(value.number)));
             break;
+        case kTypeF32: {
+            const auto bits = f32_bits(value);
+            if (!bits) {
+                wrong();
+            }
+            put32(row, at, *bits);
+            break;
+        }
         case kTypeColour:
             if (value.type != SetValue::Type::Rgb) {
                 wrong();
@@ -1693,8 +1807,16 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
             put32(row, at, parse_hash32(value.name, key) ? key : vc::joaat(value.name));
             break;
         }
+        case kTypeHash64: {
+            if (value.type != SetValue::Type::Name) {
+                wrong();
+            }
+            std::uint64_t key = 0u;
+            put64(row, at, parse_hash64(value.name, key) ? key : name64(value.name));
+            break;
+        }
         default:
-            fail("field '" + name + "': clone sets enums, 32-bit numbers, colours and keys, not this type (0x" +
+            fail("field '" + name + "': clone sets enums, 32-bit numbers and floats, colours and keys, not this type (0x" +
                  hex32(f[2]) + ")");
         }
         used[i] = true;
@@ -1857,7 +1979,7 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
         if (own_handling) {
             managed.push_back(kAppearanceHandling);
         }
-        apply_sets(d, s, kAppearance, spec.set, row, used, managed);
+        apply_sets(d, s, kAppearance, "appearance", spec.set, row, used, managed);
         append(appearance_block, row);
     }
     Bytes preset_block;
@@ -1870,6 +1992,11 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
             put32(row, kPresetParent, parent->second);
         }
         handling(row, kPresetHandling, "preset");
+        std::vector<std::size_t> managed{kKey, kPresetFamily, kPresetModel, kPresetParent};
+        if (own_handling) {
+            managed.push_back(kPresetHandling);
+        }
+        apply_sets(d, s, kPreset, "preset", spec.set, row, used, managed);
         append(preset_block, row);
     }
     Bytes group_block = slice(d, group.front(), 208u);
@@ -1925,10 +2052,12 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
     if (own_handling) {
         model_managed.push_back(kModelHandling);
     }
-    apply_sets(d, s, kModel, spec.set, model_row, used, model_managed);
+    apply_sets(d, s, kModel, "model", spec.set, model_row, used, model_managed);
     for (std::size_t i = 0; i < used.size(); ++i) {
         if (!used[i]) {
-            fail("set: no field '" + spec.set[i].first + "' in the model or appearance rows");
+            const std::string row = split_set_name(spec.set[i].first).row;
+            fail("set: no field '" + spec.set[i].first + "' in the " +
+                 (row.empty() ? std::string("model or appearance") : row) + " rows");
         }
     }
     Bytes name(spec.as.begin(), spec.as.end());
@@ -2006,6 +2135,423 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type,
 }
 
 }  // namespace reg
+
+// ---- rows cloned from a stock handling item ----------------------------------------------
+//
+// Written for vise-vfs. The handling list is a PSIN file (vc::parse): blocks of one structure
+// each (the head names each block's structure), references `block + 1 | offset << 20`, and
+// the structures' layout in the LSCH chunk after the blocks. Its root holds a list of
+// references to the handling items. An item has its name (joaat), its parent's name and a
+// list of references to its records, one per record type, each holding what differs from its
+// parent's. A clone copies the donor's item and its records under a new name, so the new
+// vehicle's handling id (`clone register` with `sheets: [handlinginfo]`) has a row.
+
+namespace handling {
+
+// Member names of the root's list and of an item, checked against the LSCH before use.
+inline constexpr std::uint32_t kList = 0xd7d2768du;     // root: the items (0x52, references)
+inline constexpr std::uint32_t kName = 0x93db5464u;     // item: its name (0x4a)
+inline constexpr std::uint32_t kParent = 0x49a01a86u;   // item: its parent's name (0x4a)
+inline constexpr std::uint32_t kRecords = 0x41c8dec7u;  // item: its records (0x5c, references)
+inline constexpr std::size_t kMaxParents = 32u;
+
+struct Member {
+    std::uint32_t name = 0u;
+    std::uint32_t offset = 0u;
+    std::uint8_t type = 0u;
+    std::uint32_t extra = 0u;  // an inline structure's or an enum's name
+};
+
+struct Struct {
+    std::uint32_t size = 0u;
+    std::vector<Member> members;
+};
+
+// The structures (LSCH) and enums (LENM) of a PSIN file.
+struct Layout {
+    std::map<std::uint32_t, Struct> structs;
+    std::map<std::uint32_t, std::vector<std::pair<std::int64_t, std::uint32_t>>> enums;  // value, name
+};
+
+namespace detail {
+
+using namespace table_merge::detail;
+
+inline constexpr std::uint8_t kTypeI32 = 0x14u;
+inline constexpr std::uint8_t kTypeF32 = 0x21u;
+inline constexpr std::uint8_t kTypeHash = 0x4au;
+inline constexpr std::uint8_t kTypeStruct = 0x05u;
+inline constexpr std::uint8_t kTypePointers = 0x52u;  // { u64 reference, u16 count, u16 capacity }
+inline constexpr std::uint8_t kTypeArray = 0x5cu;     // { u32 count, u32 capacity, u64 reference }
+inline constexpr std::uint8_t kTypeEnum = 0x62u;
+// Member names below this are the schema's own entries (an array's element), not fields.
+inline constexpr std::uint32_t kMarkerLimit = 0x1000u;
+
+struct Chunk {
+    std::size_t at = 0u;  // its payload, in `rest`
+    std::size_t size = 0u;
+};
+
+// The chunks after the blocks: a tag, a big-endian length with its 8-byte head.
+[[nodiscard]] inline std::map<std::string, Chunk> chunks(View rest) {
+    std::map<std::string, Chunk> out;
+    std::size_t at = 0u;
+    while (at + 8u <= rest.size()) {
+        const std::string tag(rest.begin() + static_cast<std::ptrdiff_t>(at),
+                              rest.begin() + static_cast<std::ptrdiff_t>(at + 4u));
+        const std::size_t n = be32(rest, at + 4u);
+        ensure(n >= 8u && n <= rest.size() - at, "a PSIN chunk of a bad length");
+        out.emplace(tag, Chunk{at + 8u, n - 8u});
+        at += n;
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::uint32_t block_type(const vc::Psin& p, std::size_t block) {
+    return u32(p.head, 8u + 16u * block);
+}
+
+struct Where {
+    std::size_t block = 0u;  // 0-based
+    std::size_t offset = 0u;
+};
+
+// Where reference `v` points, with `n` bytes there.
+[[nodiscard]] inline Where deref(const vc::Psin& p, std::uint64_t v, std::size_t n) {
+    const std::size_t b = static_cast<std::size_t>(v & 0xfffffu);
+    ensure(b >= 1u && b <= p.blocks.size(), "a reference outside the blocks");
+    const std::size_t o = static_cast<std::size_t>(v >> 20u);
+    ensure(o <= p.blocks[b - 1u].size() && p.blocks[b - 1u].size() - o >= n, "a reference past its block's end");
+    return Where{b - 1u, o};
+}
+
+[[nodiscard]] inline std::uint64_t reference(std::size_t block, std::size_t offset) {
+    return (static_cast<std::uint64_t>(block) + 1u) | (static_cast<std::uint64_t>(offset) << 20u);
+}
+
+// The member of `s` named `name` (not an element entry), when there is exactly one.
+[[nodiscard]] inline const Member* member(const Struct& s, std::uint32_t name) {
+    const Member* hit = nullptr;
+    for (const Member& m : s.members) {
+        if (m.name == name && m.name >= kMarkerLimit) {
+            if (hit != nullptr) {
+                return nullptr;
+            }
+            hit = &m;
+        }
+    }
+    return hit;
+}
+
+// Pads block `b` to a multiple of `align` and appends `bytes`; returns where they start.
+inline std::size_t put_at_end(vc::Psin& p, std::size_t b, View bytes, std::size_t align) {
+    Bytes& z = p.blocks[b];
+    z.resize(round_up(z.size(), align), 0u);
+    const std::size_t at = z.size();
+    append(z, bytes);
+    return at;
+}
+
+}  // namespace detail
+
+// The structures and enums of the PSIN file `p`. Throws MergeError.
+[[nodiscard]] inline Layout layout(const vc::Psin& p) {
+    using namespace detail;
+    const auto c = chunks(p.rest);
+    const auto lsch = c.find("LSCH");
+    const auto lenm = c.find("LENM");
+    const auto lrsc = c.find("LRSC");
+    ensure(lsch != c.end() && lenm != c.end() && lrsc != c.end(), "no LSCH, LENM or LRSC chunk");
+    View rest = p.rest;
+    ensure(lrsc->second.size >= 0x3cu, "LRSC chunk cut short");
+    const std::size_t n_structs = u16(rest, lrsc->second.at + 0x38u);
+    const std::size_t n_enums = u16(rest, lrsc->second.at + 0x3au);
+    Layout out;
+    const std::size_t s0 = lsch->second.at;
+    const std::size_t s_end = s0 + lsch->second.size;
+    ensure(n_structs * 0x20u <= lsch->second.size, "LSCH chunk cut short");
+    std::size_t m = s0 + n_structs * 0x20u;
+    for (std::size_t i = 0; i < n_structs; ++i) {
+        const std::size_t at = s0 + 0x20u * i;
+        Struct st;
+        st.size = u32(rest, at + 0x18u);
+        const std::size_t count = u16(rest, at + 0x1eu);
+        ensure(count * 16u <= s_end - m, "LSCH members cut short");
+        for (std::size_t k = 0; k < count; ++k, m += 16u) {
+            st.members.push_back(Member{u32(rest, m), u32(rest, m + 4u), rest[m + 8u], u32(rest, m + 12u)});
+        }
+        out.structs[u32(rest, at)] = std::move(st);
+    }
+    const std::size_t e0 = lenm->second.at;
+    const std::size_t e_end = e0 + lenm->second.size;
+    ensure(n_enums * 0x18u <= lenm->second.size, "LENM chunk cut short");
+    std::size_t v = e0 + n_enums * 0x18u;
+    for (std::size_t i = 0; i < n_enums; ++i) {
+        const std::size_t at = e0 + 0x18u * i;
+        const std::size_t count = u16(rest, at + 0x10u);
+        ensure(count * 16u <= e_end - v, "LENM values cut short");
+        auto& values = out.enums[u32(rest, at)];
+        for (std::size_t k = 0; k < count; ++k, v += 16u) {
+            values.emplace_back(static_cast<std::int64_t>(u64(rest, v)), u32(rest, v + 8u));
+        }
+    }
+    return out;
+}
+
+// Copies the item named `spec.from` of the handling list `p` (with the layout `l`) under the
+// name `spec.as`, with its records, into `p`, and sets `spec.set` on the copied records. A
+// `set` name is `<record type>/<path>` or `<path>`: the field of the donor's records, else of
+// the nearest parent's that has it (that record is then copied for the clone too). Whatever
+// the copied records point at stays shared with the donor. Throws MergeError and leaves `p`
+// unspecified on error: apply it to a copy.
+inline void clone(vc::Psin& p, const Layout& l, const CloneSpec& spec) {
+    using namespace detail;
+    // The root and item layouts this is written for.
+    const Member* list = nullptr;
+    std::uint32_t root_type = 0u;
+    std::uint32_t item_type = 0u;
+    const Struct* item = nullptr;
+    const auto has = [](const Member* m, std::uint8_t type) { return m != nullptr && m->type == type; };
+    for (const auto& [type, st] : l.structs) {
+        if (const Member* m = member(st, kList); has(m, kTypePointers)) {
+            ensure(list == nullptr, "two structures hold the handling items");
+            list = m;
+            root_type = type;
+        }
+        if (has(member(st, kName), kTypeHash) && has(member(st, kParent), kTypeHash) &&
+            has(member(st, kRecords), kTypeArray)) {
+            ensure(item == nullptr, "two structures are handling items");
+            item = &st;
+            item_type = type;
+        }
+    }
+    ensure(list != nullptr && item != nullptr, "the handling list is laid out otherwise (another game version?)");
+    const std::size_t name_at = member(*item, kName)->offset;
+    const std::size_t parent_at = member(*item, kParent)->offset;
+    const std::size_t records_at = member(*item, kRecords)->offset;
+    ensure(name_at + 4u <= item->size && parent_at + 4u <= item->size && records_at + 16u <= item->size,
+           "the handling list is laid out otherwise (another game version?)");
+    std::optional<std::size_t> root;
+    for (std::size_t b = 0; b < p.blocks.size(); ++b) {
+        if (block_type(p, b) == root_type) {
+            ensure(!root.has_value(), "two roots of the handling list");
+            root = b;
+        }
+    }
+    ensure(root.has_value() && list->offset + 12u <= p.blocks[*root].size(), "no root of the handling list");
+    const std::size_t lo = list->offset;
+
+    // The items, by name.
+    const Bytes& rb = p.blocks[*root];
+    const std::size_t count = u16(rb, lo + 8u);
+    const Where refs = deref(p, u64(rb, lo), 8u * count);
+    std::map<std::uint32_t, std::vector<Where>> items;
+    for (std::size_t i = 0; i < count; ++i) {
+        const Where w = deref(p, u64(p.blocks[refs.block], refs.offset + 8u * i), item->size);
+        ensure(block_type(p, w.block) == item_type, "a handling item in a block of another structure");
+        items[u32(p.blocks[w.block], w.offset + name_at)].push_back(w);
+    }
+    const std::uint32_t from_id = vc::joaat(spec.from);
+    const std::uint32_t as_id = vc::joaat(spec.as);
+    if (items.find(as_id) != items.end()) {
+        fail("the handling list has a row named '" + spec.as + "' already");
+    }
+    const auto one = [&items](std::uint32_t id, const std::string& what) -> const Where& {
+        const auto it = items.find(id);
+        if (it == items.end() || it->second.size() != 1u) {
+            fail(it == items.end() ? "the handling list has no row " + what : "the handling list has two rows " + what);
+        }
+        return it->second.front();
+    };
+    const Where donor = one(from_id, "'" + spec.from + "'");
+
+    struct Record {
+        std::uint32_t type;
+        std::size_t block;
+        Bytes bytes;
+    };
+    // The records of the item at `w`.
+    const auto records_of = [&](const Where& w) {
+        const Bytes& z = p.blocks[w.block];
+        const std::size_t n = u32(z, w.offset + records_at);
+        std::vector<Record> out;
+        if (n == 0u) {
+            return out;
+        }
+        const Where r = deref(p, u64(z, w.offset + records_at + 8u), 8u * n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint64_t v = u64(p.blocks[r.block], r.offset + 8u * i);
+            const std::size_t b = static_cast<std::size_t>(v & 0xfffffu);
+            ensure(b >= 1u && b <= p.blocks.size(), "a reference outside the blocks");
+            const std::uint32_t type = block_type(p, b - 1u);
+            const auto st = l.structs.find(type);
+            ensure(st != l.structs.end(), "a handling record of a structure the file does not describe");
+            const Where at = deref(p, v, st->second.size);
+            out.push_back(Record{type, at.block, slice(p.blocks[at.block], at.offset, st->second.size)});
+        }
+        return out;
+    };
+    std::vector<Record> records = records_of(donor);
+
+    // The sets, on the donor's records or the nearest parent's.
+    for (const auto& [name, value] : spec.set) {
+        const SetName n = split_set_name(name);
+        const std::uint32_t want_type = n.row.empty() ? 0u : schema_name(n.row);
+        const auto fits = [&](const Record& r) {
+            if (!n.row.empty()) {
+                return r.type == want_type;
+            }
+            return member(l.structs.at(r.type), schema_name(n.path.front())) != nullptr;
+        };
+        std::size_t target = records.size();
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            if (fits(records[i])) {
+                if (target != records.size()) {
+                    fail("field '" + name + "': in more than one record type; name it as <record type>/" + name);
+                }
+                target = i;
+            }
+        }
+        if (target == records.size()) {
+            // Not in the donor's records: the nearest parent's record with it, copied.
+            std::set<std::uint32_t> seen{from_id};
+            std::uint32_t parent = u32(p.blocks[donor.block], donor.offset + parent_at);
+            for (std::size_t depth = 0; depth < kMaxParents && target == records.size(); ++depth) {
+                if (seen.count(parent) != 0u || items.find(parent) == items.end()) {
+                    break;
+                }
+                seen.insert(parent);
+                const Where w = one(parent, "0x" + hex32(parent));
+                std::vector<Record> theirs = records_of(w);
+                std::optional<std::size_t> hit;
+                for (std::size_t i = 0; i < theirs.size(); ++i) {
+                    if (fits(theirs[i])) {
+                        if (hit) {
+                            fail("field '" + name + "': in more than one record type; name it as <record type>/" + name);
+                        }
+                        hit = i;
+                    }
+                }
+                if (hit) {
+                    records.push_back(std::move(theirs[*hit]));
+                    target = records.size() - 1u;
+                }
+                parent = u32(p.blocks[w.block], w.offset + parent_at);
+            }
+        }
+        if (target == records.size()) {
+            fail("set: no field '" + name + "' in the handling records of '" + spec.from + "' or its parents");
+        }
+        // The field, through inline structures.
+        Record& r = records[target];
+        const Struct* st = &l.structs.at(r.type);
+        std::size_t at = 0u;
+        const Member* f = nullptr;
+        for (std::size_t i = 0; i < n.path.size(); ++i) {
+            f = member(*st, schema_name(n.path[i]));
+            if (f == nullptr) {
+                fail("field '" + name + "': no '" + n.path[i] + "' in its structure");
+            }
+            at += f->offset;
+            if (i + 1u < n.path.size()) {
+                if (f->type != kTypeStruct) {
+                    fail("field '" + name + "': '" + n.path[i] + "' is not an inline structure");
+                }
+                const auto inner = l.structs.find(f->extra);
+                ensure(inner != l.structs.end(), "an inline structure the file does not describe");
+                st = &inner->second;
+            }
+        }
+        need(r.bytes, at, 4u);
+        const auto wrong = [&name]() { fail("field '" + name + "': not a value of its type"); };
+        switch (f->type) {
+        case kTypeF32: {
+            const auto bits = f32_bits(value);
+            if (!bits) {
+                wrong();
+            }
+            put32(r.bytes, at, *bits);
+            break;
+        }
+        case kTypeI32:
+            if (value.type != SetValue::Type::Number || value.number < std::numeric_limits<std::int32_t>::min() ||
+                value.number > std::numeric_limits<std::int32_t>::max()) {
+                wrong();
+            }
+            put32(r.bytes, at, static_cast<std::uint32_t>(static_cast<std::int32_t>(value.number)));
+            break;
+        case kTypeHash: {
+            if (value.type != SetValue::Type::Name) {
+                wrong();
+            }
+            std::uint32_t key = 0u;
+            put32(r.bytes, at, parse_hash32(value.name, key) ? key : vc::joaat(value.name));
+            break;
+        }
+        case kTypeEnum: {
+            if (value.type != SetValue::Type::Name) {
+                wrong();
+            }
+            const auto e = l.enums.find(f->extra);
+            ensure(e != l.enums.end(), "the field's enum is not in the file");
+            const std::uint32_t h = schema_name(value.name);
+            std::vector<std::int64_t> hits;
+            for (const auto& [v, entry] : e->second) {
+                if (entry == h) {
+                    hits.push_back(v);
+                }
+            }
+            if (hits.size() != 1u) {
+                fail("'" + value.name + "' is not an entry of the field's enum");
+            }
+            put32(r.bytes, at, static_cast<std::uint32_t>(static_cast<std::int32_t>(hits.front())));
+            break;
+        }
+        default:
+            fail("field '" + name + "': clone sets 32-bit floats, whole numbers, keys and enum entries, not this type (0x" +
+                 hex32(f->type) + ")");
+        }
+    }
+
+    // The copies go at their blocks' ends: the records, their list, the item, then the
+    // root's list of items (moved to its block's end when it is not there).
+    const Bytes donor_item = slice(p.blocks[donor.block], donor.offset, item->size);
+    Bytes new_item = donor_item;
+    put32(new_item, name_at, as_id);
+    if (!records.empty()) {
+        Bytes refs_out;
+        for (const Record& r : records) {
+            const std::size_t align = r.bytes.size() % 16u == 0u ? 16u : 8u;
+            const std::size_t at = put_at_end(p, r.block, r.bytes, align);
+            push64(refs_out, reference(r.block, at));
+        }
+        std::size_t list_block = refs.block;
+        if (u32(donor_item, records_at) != 0u) {
+            list_block = deref(p, u64(donor_item, records_at + 8u), 8u).block;
+        }
+        const std::size_t at = put_at_end(p, list_block, refs_out, 16u);
+        put32(new_item, records_at, static_cast<std::uint32_t>(records.size()));
+        put32(new_item, records_at + 4u, static_cast<std::uint32_t>(records.size()));
+        put64(new_item, records_at + 8u, reference(list_block, at));
+    }
+    const std::size_t item_at = put_at_end(p, donor.block, new_item, item->size % 16u == 0u ? 16u : 8u);
+    ensure(count < 0xffffu, "the handling list is full");
+    Bytes one_ref;
+    push64(one_ref, reference(donor.block, item_at));
+    Bytes& list_blk = p.blocks[refs.block];
+    std::size_t list_at = refs.offset;
+    if (list_at + 8u * count != list_blk.size()) {
+        const Bytes old = slice(list_blk, refs.offset, 8u * count);
+        list_at = put_at_end(p, refs.block, old, 16u);
+    }
+    append(p.blocks[refs.block], one_ref);
+    Bytes& r0 = p.blocks[*root];
+    put64(r0, lo, reference(refs.block, list_at));
+    put16(r0, lo + 8u, static_cast<std::uint16_t>(count + 1u));
+    put16(r0, lo + 10u, static_cast<std::uint16_t>(count + 1u));
+}
+
+}  // namespace handling
 
 // ---- the tables vise-vfs serves --------------------------------------------------------------
 
@@ -2414,8 +2960,9 @@ using JsonValue = xml_patch::detail::JsonValue;
             const JsonValue* table = detail::field(item, "table");
             const TableInfo* info =
                 table != nullptr && table->type == JsonValue::Type::String ? find_table(table->text) : nullptr;
-            if (info == nullptr || (info->kind != Kind::Register && info->kind != Kind::Walk)) {
-                return fail(where + "table: register or walk");
+            if (info == nullptr ||
+                (info->kind != Kind::Register && info->kind != Kind::Walk && info->kind != Kind::Handling)) {
+                return fail(where + "table: register, walk or handling");
             }
             decl.kind = info->kind;
             for (const auto& [key, out] : {std::pair<const char*, std::string*>{"from", &decl.spec.from},
@@ -2437,8 +2984,11 @@ using JsonValue = xml_patch::detail::JsonValue;
             }
             const JsonValue* set = detail::field(item, "set");
             const JsonValue* sheets = detail::field(item, "sheets");
-            if (decl.kind != Kind::Register && (set != nullptr || sheets != nullptr)) {
-                return fail(where + "set, sheets: only for the register");
+            if (decl.kind == Kind::Walk && set != nullptr) {
+                return fail(where + "set: only for the register and the handling list");
+            }
+            if (decl.kind != Kind::Register && sheets != nullptr) {
+                return fail(where + "sheets: only for the register");
             }
             if (set != nullptr) {
                 if (set->type != JsonValue::Type::Object || set->object.size() > 64u) {
@@ -2450,6 +3000,14 @@ using JsonValue = xml_patch::detail::JsonValue;
                     const std::string at = where + "set." + name + ": ";
                     if (name.empty() || name.size() > 255u) {
                         return fail(where + "set: a field name of 1 to 255 bytes");
+                    }
+                    const bool well_formed = decl.kind == Kind::Register
+                                                 ? detail::valid_set_name(name, {"appearance", "preset", "model"})
+                                                 : detail::valid_set_name(name, {});
+                    if (!well_formed) {
+                        return fail(at + (decl.kind == Kind::Register
+                                              ? "a field name or path (a.b), after appearance/, preset/ or model/"
+                                              : "a field name or path (a.b), after <record type>/"));
                     }
                     const bool again = std::any_of(decl.spec.set.begin(), decl.spec.set.end(),
                                                    [&name](const auto& x) { return x.first == name; });
@@ -2463,6 +3021,9 @@ using JsonValue = xml_patch::detail::JsonValue;
                     } else if (value.type == JsonValue::Type::Number && value.number_is_int) {
                         v.type = SetValue::Type::Number;
                         v.number = value.int_value;
+                    } else if (value.type == JsonValue::Type::Number && std::isfinite(value.number)) {
+                        v.type = SetValue::Type::Real;
+                        v.real = value.number;
                     } else if (value.type == JsonValue::Type::Array && value.array.size() == 3u &&
                                std::all_of(value.array.begin(), value.array.end(), [](const JsonValue& c) {
                                    return c.type == JsonValue::Type::Number && c.number_is_int && c.int_value >= 0 &&
@@ -2473,7 +3034,7 @@ using JsonValue = xml_patch::detail::JsonValue;
                             v.rgb[c] = static_cast<std::uint8_t>(value.array[c].int_value);
                         }
                     } else {
-                        return fail(at + "a name (1 to 255 bytes), a whole number or [red, green, blue]");
+                        return fail(at + "a name (1 to 255 bytes), a number or [red, green, blue]");
                     }
                     decl.spec.set.emplace_back(name, std::move(v));
                 }
@@ -2775,7 +3336,8 @@ inline std::string StockRef::describe() const {
             t.diffs.push_back(Contribution{where + " (" + diff.data + ")", pkg.id, std::move(b),
                                            StockRef{diff.file, diff.nested, diff.entry}, diff.ext, {}});
         }
-        // Clones go with the register's fragments and the walk list's parts, in package order.
+        // Clones go with the register's fragments and the walk and handling lists' parts, in
+        // package order.
         for (const CloneDecl& clone : m.clones) {
             const TableInfo& info = *find_table(clone.kind);
             const std::string where = pkg.id + " clone[" + std::to_string(clone.index) + "] " + std::string(info.name) +
@@ -3014,10 +3576,18 @@ inline std::string StockRef::describe() const {
             try {
                 if (info->kind == Kind::Models || info->kind == Kind::Rims || info->kind == Kind::Handling) {
                     vc::Psin p = vc::parse(cur);
+                    std::optional<handling::Layout> layout;  // read at the first clone
                     for (const Contribution& part : t.parts) {
                         vc::Psin next = p;
                         try {
-                            vc::psin_fragment(next, part.bytes);
+                            if (part.clone) {
+                                if (!layout) {
+                                    layout = handling::layout(p);
+                                }
+                                handling::clone(next, *layout, *part.clone);
+                            } else {
+                                vc::psin_fragment(next, part.bytes);
+                            }
                             p = std::move(next);
                             from.push_back(part.package);
                             ++ok;
