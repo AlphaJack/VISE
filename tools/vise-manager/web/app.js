@@ -1720,15 +1720,16 @@
     renderHubCatalog();
   }
 
-  async function installFromHub(slug, release = null) {
+  async function installFromHub(slug, release = null, forceOverwrite = false) {
     if (!activeRunner()) return showToast(t("mods.select_on_play"), "warn");
     if (state.hub.installingSlug) return showToast(t("hub.another_installing"), "info");
     closeModal();
+    state.hub.installingRelease = release;
     state.hub.installingSlug = slug;
     showToast(t("hub.downloading", { name: release?.title || slug }), "info");
     renderHubCatalogPreservingScroll();
     const res = await callApi("install_hub_mod", slug, release?.download_url || "",
-      release?.sha256 || "", release?.file_name || "", activeRunner().id);
+      release?.sha256 || "", release?.file_name || "", activeRunner().id, forceOverwrite);
     if (!res.ok) {
       state.hub.installingSlug = "";
       showToast(res.error || t("hub.install_failed"), "error");
@@ -3762,6 +3763,16 @@
       paintHubBadge();
     } else if (event === "hub_install_failed" && payload) {
       state.hub.installingSlug = "";
+      if (payload.modified?.length && payload.runner === activeRunner()?.id) {
+        const release = state.hub.installingRelease;
+        openModal("Overwrite local changes?",
+          `<p>These files will be backed up with a .bak extension before updating.</p><pre>${esc(payload.modified.join("\n"))}</pre>`, [
+            { label: t("common.cancel"), onClick: closeModal },
+            { label: "Back up and overwrite", onClick: () => {
+              if (payload.runner === activeRunner()?.id) installFromHub(payload.slug, release, true);
+            } },
+          ]);
+      }
       renderHubCatalogPreservingScroll();
     } else if (event === "deep_link" && payload && payload.slug) {
       openInstallPrompt(payload.slug);

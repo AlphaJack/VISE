@@ -2346,7 +2346,8 @@ impl ManagerBridge {
         file_name: &str,
         work_dir: &Path,
         keep_archive: bool,
-    ) -> Result<HubInstallOutcome, String> {
+        force_overwrite: bool,
+    ) -> ViseResult<HubInstallOutcome> {
         let item = hub::fetch_hub_mod(base, slug).map_err(|e| e.to_string())?;
         let item_dl = item
             .get("download_url")
@@ -2366,7 +2367,7 @@ impl ManagerBridge {
                 && !item_sha.is_empty()
                 && !expected_sha256.eq_ignore_ascii_case(item_sha))
         {
-            return Err("Mod details changed. Refresh the Hub and try again.".into());
+            return Err(ViseError::hub("Mod details changed. Refresh the Hub and try again."));
         }
         fs::create_dir_all(work_dir).map_err(|e| {
             format!(
@@ -2399,8 +2400,9 @@ impl ManagerBridge {
             300,
         )
         .map_err(|e| e.to_string())?;
-        let record = hub::install_hub_package(&install.runner_dir, &item, &staged)
-            .map_err(|e| e.to_string())?;
+        let record = hub::install_hub_package_with_options(
+            &install.runner_dir, &item, &staged, force_overwrite,
+        )?;
         let (saved_path, retention_warning) = if keep_archive {
             match Self::retain_hub_download(work_dir, &staged, &record.slug, &record.version, item_fn) {
                 Ok(path) => (Some(path), None),
@@ -2423,6 +2425,7 @@ impl ManagerBridge {
         expected_sha256: String,
         file_name: String,
         runner_id: Option<String>,
+        force_overwrite: bool,
     ) -> Value {
         let Some(install) = self.get_install(runner_id.as_deref()) else {
             return json!({ "ok": false, "error": "Select a GTA VI installation first." });
@@ -2446,6 +2449,7 @@ impl ManagerBridge {
                 &file_name,
                 &work_dir,
                 keep_archive,
+                force_overwrite,
             );
 
             match res {
@@ -2487,7 +2491,14 @@ impl ManagerBridge {
                     }
                     me.emit("hub_installed", rec_val);
                 }
+                Err(err) if err.kind == "hub_modified" => {
+                    let files: Value = serde_json::from_str(&err.message).unwrap_or_default();
+                    me.emit("hub_install_failed", json!({
+                        "slug": slug, "modified": files, "runner": install.id
+                    }));
+                }
                 Err(err) => {
+                    let err = err.to_string();
                     me.log(format!("Failed to install {}: {}", slug, err), "error");
                     me.emit("toast", json!({ "tone": "error", "message": err }));
                     me.emit("hub_install_failed", json!({ "slug": slug, "error": err }));
@@ -2996,7 +3007,8 @@ impl ManagerBridge {
                             "",
                             &work_dir,
                             keep_archive,
-                        )?;
+                            false,
+                        ).map_err(|e| e.to_string())?;
                         if let Some(saved_file) = outcome.saved_path {
                             self.log(
                                 format!("Saved downloaded mod file to {}", saved_file.display()),
@@ -3185,6 +3197,7 @@ impl ManagerBridge {
                 str_arg(2).unwrap_or("").to_string(),
                 str_arg(3).unwrap_or("").to_string(),
                 str_arg(4).map(|s| s.to_string()),
+                bool_arg(5, false),
             ),
             "get_presets" => self.get_presets(str_arg(0)),
             "toggle_preset" => self.toggle_preset(
@@ -3472,6 +3485,7 @@ mod tests {
             "",
             &download_dir,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(out1.record.slug, "hello-hub");
@@ -3492,6 +3506,7 @@ mod tests {
             "",
             &download_dir,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(out2.record.slug, "hello-hub");
@@ -3521,6 +3536,7 @@ mod tests {
             "",
             &blocked_dir,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(out3.record.slug, "hello-hub");

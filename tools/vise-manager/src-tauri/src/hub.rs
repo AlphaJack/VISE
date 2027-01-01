@@ -1726,6 +1726,7 @@ pub fn uninstall_hub_mod(runner_dir: &Path, slug: &str) -> ViseResult<Vec<String
         None,
         &BTreeMap::new(),
         stage.path(),
+        false,
     )
 }
 
@@ -2682,8 +2683,10 @@ fn commit_ledger_change(
     new_record: Option<HubInstalledEntry>,
     planned: &BTreeMap<String, PathBuf>,
     stage: &Path,
+    force_overwrite: bool,
 ) -> ViseResult<Vec<String>> {
-    let previous = ledger.remove(slug);
+    let mut modified = Vec::new();
+    let previous = ledger.get(slug);
     let mut old: HashMap<String, PathBuf> = HashMap::new();
 
     if let Some(prev) = &previous {
@@ -2703,7 +2706,7 @@ fn commit_ledger_change(
                 }
                 if let Some(expected_hash) = prev.hashes.get(name) {
                     if !expected_hash.is_empty() && sha256_file(&path)? != *expected_hash {
-                        return Err(ViseError::hub(format!("Locally modified file: {}", name)));
+                        modified.push(name.clone());
                     }
                 }
                 old.insert(name.clone(), path);
@@ -2711,6 +2714,23 @@ fn commit_ledger_change(
         }
     }
 
+    if !modified.is_empty() {
+        if new_record.is_none() {
+            return Err(ViseError::hub(format!("Locally modified file: {}", modified.join(", "))));
+        }
+        if !force_overwrite {
+            return Err(ViseError::new("hub_modified", serde_json::to_string(&modified)?));
+        }
+        for name in modified {
+            let path = &old[&name];
+            let mut backup = path.as_os_str().to_owned();
+            backup.push(".bak");
+            let mut output = File::create_new(&backup)?;
+            std::io::copy(&mut File::open(path)?, &mut output)?;
+            output.sync_all()?;
+        }
+    }
+    ledger.remove(slug);
     let old_paths: HashSet<PathBuf> = old.values().cloned().collect();
     let mut targets: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned.len());
     let mut target_set: HashSet<PathBuf> = HashSet::with_capacity(planned.len());
@@ -2801,6 +2821,15 @@ pub fn install_hub_package(
     item: &Value,
     package_path: &Path,
 ) -> ViseResult<HubInstalledEntry> {
+    install_hub_package_with_options(runner_dir, item, package_path, false)
+}
+
+pub fn install_hub_package_with_options(
+    runner_dir: &Path,
+    item: &Value,
+    package_path: &Path,
+    force_overwrite: bool,
+) -> ViseResult<HubInstalledEntry> {
     let item_obj = item
         .as_object()
         .ok_or_else(|| ViseError::hub("Invalid Hub item metadata."))?;
@@ -2862,6 +2891,7 @@ pub fn install_hub_package(
         Some(record.clone()),
         &planned,
         stage.path(),
+        force_overwrite,
     )?;
     Ok(record)
 }
@@ -3210,6 +3240,16 @@ mod tests {
         assert!(runner.join("plugins/BetterExhaust.ini").is_file());
         assert!(runner.join("plugins/locales/en.json").is_file());
         assert!(!runner.join("plugins/build.py").exists());
+
+        let edited = runner.join("plugins/BetterExhaust.asi");
+        fs::write(&edited, b"local edits").unwrap();
+        let err = install_hub_package(&runner, &item, &zip_path).unwrap_err();
+        assert_eq!(err.kind, "hub_modified");
+        assert!(uninstall_hub_mod(&runner, "better-exhaust").is_err());
+        assert_eq!(fs::read(&edited).unwrap(), b"local edits");
+        install_hub_package_with_options(&runner, &item, &zip_path, true).unwrap();
+        assert_eq!(fs::read(edited.with_extension("asi.bak")).unwrap(), b"local edits");
+        assert_ne!(fs::read(&edited).unwrap(), b"local edits");
 
         // Move one file to .disabled and ensure uninstall still cleans it up!
         fs::create_dir_all(runner.join("plugins/.disabled")).unwrap();
