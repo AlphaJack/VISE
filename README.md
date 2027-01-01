@@ -26,6 +26,7 @@
 [Fluxer Community](https://fluxer.gg/qVj9nZUv) &nbsp;&middot;&nbsp;
 [Native DB Portal](https://letilav0.github.io/VISE/) &nbsp;&middot;&nbsp;
 [Changelog](CHANGELOG.md) &nbsp;&middot;&nbsp;
+[Security](SECURITY.md) &nbsp;&middot;&nbsp;
 [Technical Details](#technical-overview)
 
 </div>
