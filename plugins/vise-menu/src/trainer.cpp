@@ -5591,6 +5591,9 @@ void Trainer::chaos_sweep_weapons(vise::NativeHandle ped) {
         }
         if (armed) {
             chaos_apply_ped_weapon_flags(ambient);
+            inv_.call<void>(chaos_logic::kTaskCombatPed, ambient, ped, int32_t{0}, int32_t{0},
+                            static_cast<int32_t>(chaos_logic::kAmbushCombatMs), int32_t{0});
+            inv_.call<void>(natives::hash::SET_PED_KEEP_TASK, ambient, true);
             if (chaos_logic::TouchSlot* touch = chaos_rt_.find(ambient.lo, ambient.hi)) {
                 if (granted_async) {
                     (void)chaos_rt_.arm_ammo_pending(ambient.lo, ambient.hi, weapon.key);
@@ -5721,6 +5724,9 @@ void Trainer::chaos_sweep_arm(vise::NativeHandle ped) {
             continue;
         }
         chaos_apply_ped_weapon_flags(ambient);
+        inv_.call<void>(chaos_logic::kTaskCombatPed, ambient, ped, int32_t{0}, int32_t{0},
+                        static_cast<int32_t>(chaos_logic::kAmbushCombatMs), int32_t{0});
+        inv_.call<void>(natives::hash::SET_PED_KEEP_TASK, ambient, true);
         if (chaos_logic::TouchSlot* touch = chaos_rt_.find(ambient.lo, ambient.hi)) {
             if (granted_async) {
                 (void)chaos_rt_.arm_ammo_pending(ambient.lo, ambient.hi, weapon.key);

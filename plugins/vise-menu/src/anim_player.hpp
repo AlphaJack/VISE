@@ -69,6 +69,7 @@ static_assert(offsetof(ScriptedAnimParams, b_flag)             == 0x88u);
 // Standard RAGE eAnimFlags bit positions for ScriptedAnimParams+0x38.
 inline constexpr uint64_t kAnimFlagLoop          = 1ULL << 0u; // Repeat animation continuously
 inline constexpr uint64_t kAnimFlagHoldLastFrame = 1ULL << 1u; // Hold final pose when clip ends
+inline constexpr uint64_t kAnimFlagUpperBodyOnly = 1ULL << 21u;
 inline constexpr uint64_t kAnimFlagUpperBody     = 1ULL << 4u; // Restrict animation to upper body
 inline constexpr uint64_t kAnimFlagSecondary     = 1ULL << 5u; // Play on secondary slot (allows walking/movement)
 
@@ -119,7 +120,7 @@ struct AnimPlaybackOptions {
         flags |= kAnimFlagHoldLastFrame;
     }
     if (opts.upper_body) {
-        flags |= kAnimFlagUpperBody;
+        flags |= kAnimFlagUpperBody | kAnimFlagUpperBodyOnly;
     }
     if (opts.movable) {
         flags |= kAnimFlagSecondary;

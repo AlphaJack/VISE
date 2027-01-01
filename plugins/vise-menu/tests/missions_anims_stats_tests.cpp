@@ -1349,7 +1349,7 @@ void test_anim_player_state_machine_and_catalog() {
     opts.upper_body = true;
     opts.movable = true;
     opts.playback_rate = 5.0f; // clamps to 2.50f
-    CHECK(compute_anim_flags(opts) == (kAnimFlagLoop | kAnimFlagUpperBody | kAnimFlagSecondary));
+    CHECK(compute_anim_flags(opts) == (kAnimFlagLoop | kAnimFlagUpperBody | kAnimFlagUpperBodyOnly | kAnimFlagSecondary));
     CHECK(sanitize_playback_rate(std::numeric_limits<float>::quiet_NaN()) == 1.0f);
     CHECK(sanitize_playback_rate(0.01f) == kMinPlaybackRate);
     CHECK(sanitize_playback_rate(9.0f) == kMaxPlaybackRate);
@@ -1366,7 +1366,7 @@ void test_anim_player_state_machine_and_catalog() {
     CHECK(params.blend_out_duration == 0.25f);
     CHECK(params.duration_ms == -1);
     CHECK(params.blend_in_override == -1.0f);
-    CHECK(params.anim_flags == (kAnimFlagLoop | kAnimFlagUpperBody | kAnimFlagSecondary));
+    CHECK(params.anim_flags == (kAnimFlagLoop | kAnimFlagUpperBody | kAnimFlagUpperBodyOnly | kAnimFlagSecondary));
     CHECK(params.secondary_flags == 1ULL);
     CHECK(params.initial_pos[0] == 1.0f && params.initial_pos[2] == 3.0f);
 
