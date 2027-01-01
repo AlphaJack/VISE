@@ -1029,6 +1029,13 @@ public:
                 return;
             }
         }
+        // A full catalog only takes updates, so do not open and parse a file it would drop.
+        if (std::shared_lock lock(mutex_);
+            entries_.size() >= kMaxCatalogEntries &&
+            std::none_of(entries_.begin(), entries_.end(),
+                         [&path](const AnimCatalogEntry& existing) { return existing.path == path; })) {
+            return;
+        }
 
         AnimCatalogEntry item{};
         item.file_type_id = type_id;

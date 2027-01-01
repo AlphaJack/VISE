@@ -3541,6 +3541,70 @@ void test_animation_preflight_and_catalog() {
     std::filesystem::remove_all(root, ec);
 }
 
+#if defined(_WIN32)
+// Read calls this process has made. Opening a file without reading it does not count.
+uint64_t process_read_calls() {
+    IO_COUNTERS io{};
+    check(GetProcessIoCounters(GetCurrentProcess(), &io) != 0, "process I/O counters are readable");
+    return io.ReadOperationCount;
+}
+#endif
+
+// A folder of stream files for one test, removed again at the end.
+struct TempStreamFolder {
+    explicit TempStreamFolder(const char* name)
+        : path(std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) / name) {
+        remove();
+        std::filesystem::create_directories(path);
+    }
+    ~TempStreamFolder() { remove(); }
+    TempStreamFolder(const TempStreamFolder&) = delete;
+    TempStreamFolder& operator=(const TempStreamFolder&) = delete;
+
+    void remove() const {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    std::string write(const char* name, const std::vector<uint8_t>& bytes) const {
+        std::ofstream(path / name, std::ios::binary)
+            .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        const auto u8 = (path / name).u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    }
+
+    std::filesystem::path path;
+};
+
+#if defined(_WIN32)
+void test_full_animation_catalog_reads_no_more_files() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_full_catalog");
+    const std::string kept = folder.write("kept.zcd", make_minimal_zcd());
+    const std::string late = folder.write("late.zcd", make_minimal_zcd());
+
+    AnimStreamCatalog catalog;
+    catalog.record(kClipDictFileTypeId, "zcd", "kept", 0u, 1u, true, kept);
+    // Frame filters take up a place without being read.
+    for (std::size_t i = 1u; i < kMaxCatalogEntries; ++i) {
+        const std::string name = "filter" + std::to_string(i);
+        catalog.record(kFrameFilterFileTypeId, "zfd", name, static_cast<uint32_t>(i), 1u, true, name);
+    }
+    check(catalog.entries().size() == kMaxCatalogEntries, "animation catalog is full");
+
+    const uint64_t generation = catalog.generation();
+    const uint64_t reads = process_read_calls();
+    catalog.record(kClipDictFileTypeId, "zcd", "late", 0u, 2u, true, late);
+    check(process_read_calls() == reads, "a file the full catalog cannot keep is not read");
+    check(catalog.generation() == generation && catalog.entries().size() == kMaxCatalogEntries,
+          "a file the full catalog cannot keep leaves it unchanged");
+
+    catalog.record(kClipDictFileTypeId, "zcd", "kept", 0u, 77u, true, kept);
+    const auto updated = catalog.entries().front();
+    check(updated.str_index == 77u && updated.name == "custom@bone" && updated.clips.size() == 1u,
+          "a file already in the full catalog is still read and updated");
+}
+#endif
+
 void test_stream_pass_is_reported_once() {
     using namespace vise_vfs;
     StreamIndex index;
@@ -5300,6 +5364,9 @@ int main() {
     test_libcxx_atomic_and_edge_hardening();
     test_readable_regions_cache();
     test_animation_preflight_and_catalog();
+#if defined(_WIN32)
+    test_full_animation_catalog_reads_no_more_files();
+#endif
     test_stream_pass_is_reported_once();
     test_mrf_network_catalog();
     test_stream_path_and_map_guardrails();
