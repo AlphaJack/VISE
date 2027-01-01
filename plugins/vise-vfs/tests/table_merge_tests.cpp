@@ -1472,6 +1472,8 @@ void test_stock_entries_by_name() {
     rejects(R"({"name":"my/car","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})", "a name with a slash");
     rejects(R"({"name":"0x0000000000000001","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
             "a name that is a key");
+    rejects(R"({"name":"0x0000000000000000","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
+            "a name that is the zero key");
     rejects(std::string(R"({"name":")") + std::string(81u, 'a') + R"(","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
             "a name over 80 bytes");
     check(se::parse_manifest(std::string(R"({"schema":"vise.stock_entries.v1","entries":[{"name":")") +

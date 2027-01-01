@@ -38,8 +38,10 @@ inline constexpr std::uint64_t kMaxTotalBytes = 512ull << 20;
 inline constexpr std::size_t kMaxNameBytes = 80u;
 
 [[nodiscard]] inline bool valid_name(std::string_view s) noexcept {
-    std::uint64_t n = 0u;
-    return !s.empty() && s.size() <= kMaxNameBytes && !table_merge::parse_entry_number(s, n) &&
+    const bool numbered = s.size() == 18u && s.substr(0u, 2u) == "0x" &&
+                          std::all_of(s.begin() + 2, s.end(),
+                                      [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    return !s.empty() && s.size() <= kMaxNameBytes && !numbered &&
            std::all_of(s.begin(), s.end(),
                        [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
 }
