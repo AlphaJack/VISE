@@ -209,7 +209,7 @@ The tables, the entries they replace and how the merged entry is served:
 | `rig` | `anim.rpf` | `0x27b40c11f3f04259` | plain `RBF0` | `0x<entry>.zmt` |
 | `rims` | `levels.rpf` (`0xa82304007614c489`) | `0xa95e3468b8ac9fca` | plain `PSIN` | `0x<entry>.zmt` |
 | `handling` | `data.rpf` | `0xffa84d3f6db63be3` | plain `PSIN` | `platform:/data/vehiclehandling.zmt` (Layer 1) |
-| `tints` | `common.rpf` | `0x247939e0c7e03c72` | not served | |
+| `tints` | `common.rpf` | `0x247939e0c7e03c72` | XML | in a rebuilt `common.rpf` (opt-in) |
 
 Rules:
 
@@ -223,7 +223,13 @@ Rules:
 
   The stream folder is the first package stream root, so a merged table wins over a package's whole copy in `stream/` under its name or number, and a loose copy in `mods/stream/` wins over it (logged as a collision). A loose `mods/platform/data/vehiclehandling.zmt` wins over the merged handling. A table the game has already loaded is not replaced (`already loaded in memory`).
 - **Live Rescan** rebuilds every merged table and removes the ones no longer served. When one of them cannot be removed, or a table cannot be written in full, no merged table is served and the log says why. A table the game has already loaded keeps its old rows until the next start.
-- **Tints** are not served. The list is an untyped entry of `common.rpf` (218 zlib chunks in `1.0.2.1`), not a streaming entry, so no entry number reaches it. Serving it means serving a rebuilt `common.rpf`, and the TOC has to change with the entry: its chunk table is in the TOC, and new contents would have to compress to the same stored length in each of the 218 chunks. The executable holds only the decrypting direction of the TOC keys, so a rebuilt TOC is written in the clear. vicerpf-core notes that the title then loads the archive only with its archive signature check off. s21carloader switches that check off in memory. `vise-vfs` does neither, so tints parts are skipped with one log line. #611's byte ranges would not change that: the bytes to splice in are the same rebuilt TOC.
+- **Tints** are served only when `vise-vfs.ini` sets `allow_unsigned_archives = 1`; otherwise tints parts are skipped with one log line. The list is an untyped entry of `common.rpf` (218 zlib chunks in `1.0.2.1`), not a streaming entry, so no entry number reaches it, and its chunk table is in the archive's TOC. So at the initial scan `vise-vfs`:
+  1. builds the list: the diffs on the stock list as the game has it (with its indentation), then that list without its lines' indentation, then every package's items after the last one (each part one or more `<Item>` elements). The result must not be larger than the stock list;
+  2. rebuilds `common.rpf` (in the companion `vise_table_merge.dll`, `vise_table_merge_run_v3`; a helper without that export serves no tints, with one log line) from the game folder's copy into `mods/.vise_cache/archives/g/common.rpf` (`src/rpf9_write.hpp`): every byte stays where it is, the list is stored after the archive's end in 64 KiB chunks as they are, unencrypted, and the TOC is written in the clear without the chunk that holds its key (the executable holds only the decrypting direction of the TOC keys). The new archive is read back before it is used;
+  3. serves that folder as the first package `overrides/` root, so the title opens `g:/common.rpf` from it (`allow_rpf_overrides` must be on). A loose `mods/g/common.rpf` wins over it: then the rebuilt one is not served and the check stays on;
+  4. once the scan has indexed the rebuilt archive as `g:/common.rpf` (not with the VFS off or `max_files` reached), asks `vise_core.dll` to switch the title's archive signature check off in memory (`vise_core_archive_signature_check_off_v1`): the core finds the one place in the game's code with the bytes s21carloader switches off and writes it with its own patcher, other threads suspended (logged with its RVA). The rebuilt archive no longer matches its signature. The check stays off for every archive until the game exits; nothing on disk changes. When the check cannot be switched off, the folder is dropped and the scan runs again without it.
+
+  When a step fails, the tints are not served and the log says why. The title keeps `common.rpf` open, so a Rescan does not rebuild it: when the tints changed, the log says they apply after a restart. Several tools that each rebuild `common.rpf` still exclude each other; with this, every package's tints go into one rebuild.
 
 One summary line per scan, the merged tables, then one line per skip (at most 64). From the loader test (`tests/table_merge_tests.cpp`, packages `aaa`, `bbb` and `ccc`):
 
@@ -238,7 +244,7 @@ One summary line per scan, the merged tables, then one line per skip (at most 64
 [vise-vfs] table merge: bbb parts[0] handling (bad.s21psin): the array is not at its block's end; skipped
 ```
 
-The file formats and the merges are those of the builder of s21carloader by S21 (`S21DIFF1`, `S21REG01`, `S21PSIN1`; MIT, see [its notice](../../docs/licenses/s21carloader.txt)), ported to C++ in `src/table_merge.hpp`. Reading the title's archives is a port of the reading half of vicerpf-core 0.2.1 by Ethan Aldrich, as bundled with that builder (MIT, see [its notice](../../docs/licenses/vicerpf-core.txt)), in `src/rpf9.hpp`. A car made for s21carloader has the same files: its `register`, its `parts` (same table names) and its name go in `register`, `parts` and `vehicles`. Its grafts and `S21PTCH1` patches are not covered: a graft is a new archive entry (some are built from a stock entry with `S21DIFF1` and a `like` / `from` entry), and such a diff does not belong in `diffs`, which replaces the stock entry it names. A new entry goes in `stream/`.
+The file formats and the merges are those of the builder of s21carloader by S21 (`S21DIFF1`, `S21REG01`, `S21PSIN1`; MIT, see [its notice](../../docs/licenses/s21carloader.txt)), ported to C++ in `src/table_merge.hpp`. Reading the title's archives is a port of the reading half of vicerpf-core 0.2.1 by Ethan Aldrich, as bundled with that builder (MIT, see [its notice](../../docs/licenses/vicerpf-core.txt)), in `src/rpf9.hpp`; the rebuilt `common.rpf` follows its writing half (`src/rpf9_write.hpp`), and the signature check's bytes are those of s21carloader's loader (`src/unsigned_archives.hpp`). A car made for s21carloader has the same files: its `register`, its `parts` (same table names) and its name go in `register`, `parts` and `vehicles`. Its grafts and `S21PTCH1` patches are not covered: a graft is a new archive entry (some are built from a stock entry with `S21DIFF1` and a `like` / `from` entry), and such a diff does not belong in `diffs`, which replaces the stock entry it names. A new entry goes in `stream/`.
 
 #### Clones (`clone`)
 
@@ -326,6 +332,7 @@ max_files = 65536
 enable_byte_ranges = true
 enable_table_merge = true
 enable_stock_entries = true
+allow_unsigned_archives = false
 ```
 
 ## In-Game Controls (`vise-menu.asi`)

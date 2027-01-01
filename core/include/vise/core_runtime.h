@@ -247,6 +247,15 @@ typedef int (VISE_CALL *vise_core_poll_external_hud_v1_fn)(vise_external_hud_pol
  * Returns 1 on valid call (inspect out_active / out_cmd_count), 0 on invalid arg. */
 VISE_CORE_API int VISE_CALL vise_core_poll_external_hud_v1(vise_external_hud_poll_v1_t* io_poll);
 
+/* Switches the title's archive signature check off in memory, for vise-vfs's
+ * opt-in rebuilt archives (allow_unsigned_archives in vise-vfs.ini). Finds the
+ * check by its bytes in the matched game image's executable code (exactly one
+ * place, read under the fault guard) and writes it with the core's patcher
+ * (other threads suspended, bytes compared first). Copies a NUL-terminated line
+ * into out_detail, up to cap bytes: the RVA, or why the check stays on. Returns
+ * 1 when the check is off (now or already), 0 otherwise. Windows x64 only. */
+VISE_CORE_API int VISE_CALL vise_core_archive_signature_check_off_v1(char* out_detail, uint32_t cap);
+
 /* Copies the active resolved BCP-47 language code (e.g. "zh-CN", "en") into
  * out_code (NUL-terminated) up to cap bytes. Returns the byte length written
  * (excluding the NUL terminator), or 0 on invalid arguments or insufficient

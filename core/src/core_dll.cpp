@@ -7082,6 +7082,94 @@ vise::core::LocatorResult locate_in_game(std::span<const vise::core::LocatorStep
     return std::move(call.result);
 }
 
+// ---------------------------------------------------------------------------
+// Archive signature check, for vise-vfs's opt-in rebuilt archives
+// (`allow_unsigned_archives` in vise-vfs.ini; vise_core_archive_signature_check_off_v1).
+//
+// The title asks whether to check an archive's signature here:
+//   mov al, [rdx+8]; test al, 1; sete dl; jmp ...
+// These are the bytes s21carloader switches off (src/loader/s21carloader.c,
+// `signature_check_off`; MIT, see docs/licenses/s21carloader.txt). `sete dl` becomes
+// `xor dl, dl; nop`: never. The place is found by its bytes in the game's code
+// (locate_in_game: readable executable sections only, exactly one match, under the
+// fault guard) and written with hook_memory::patch_code (other threads suspended,
+// all nine bytes compared first, one compare-exchange). Nothing on disk changes.
+namespace archive_signature {
+
+constexpr const char* check_on = "8A 42 08 A8 01 0F 94 C2 E9";
+constexpr const char* check_off = "8A 42 08 A8 01 30 D2 90 E9";
+constexpr std::array<uint8_t, 9> on_bytes{0x8Au, 0x42u, 0x08u, 0xA8u, 0x01u, 0x0Fu, 0x94u, 0xC2u, 0xE9u};
+// Four bytes from `sete`: patch_code writes a span that crosses an 8-byte boundary
+// only when it is four bytes long. The jmp opcode is written as it was.
+constexpr std::size_t patch_at = 5u;
+constexpr std::array<uint8_t, 4> patch{0x30u, 0xD2u, 0x90u, 0xE9u};
+
+// The matched game image; set before plugins load, cleared when the runtime stops.
+std::atomic<uint64_t> image_base{0u};
+std::atomic<uint32_t> image_size{0u};
+std::mutex switch_mutex;
+
+// Switches the check off. `detail` gives its RVA, or why it stays on.
+bool switch_off(std::string& detail)
+{
+#if VISE_NEAR_HOOK_WIN64
+    std::scoped_lock lock(switch_mutex);
+    const uint64_t base = image_base.load(std::memory_order_acquire);
+    const uint32_t size = image_size.load(std::memory_order_acquire);
+    if (base == 0u || size == 0u) {
+        detail = "the game image is not matched";
+        return false;
+    }
+    std::string problem;
+    const auto code = game_code_ranges(base, size, problem);
+    if (code.empty()) {
+        detail = problem;
+        return false;
+    }
+    const auto find = [&](const char* pattern) {
+        std::array<vise::core::LocatorStep, 1> steps{};
+        steps[0].name = "archive_signature";
+        steps[0].scan = pattern;
+        return locate_in_game(steps, base, size, code);
+    };
+    const auto off = find(check_off);
+    const auto on = find(check_on);
+    if (off.ok && on.ok) {
+        detail = "the check was found both on and off in the game's code";
+        return false;
+    }
+    if (off.ok) {
+        detail = "+" + format_hex_u32(off.rva("archive_signature").value_or(0u)) + ", already off";
+        return true;
+    }
+    if (!on.ok) {
+        detail = on.error;
+        return false;
+    }
+    const uint32_t rva = on.rva("archive_signature").value_or(0u);
+    auto* const site = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(base + rva));
+    GuardedCompare cmp{site, on_bytes.data(), on_bytes.size(), false};
+    if (vise::core::invoke_guarded(guarded_compare_thunk, &cmp).faulted || !cmp.equal) {
+        detail = "the check's bytes at +" + format_hex_u32(rva) + " changed";
+        return false;
+    }
+    const auto result = vise::core::hook_memory::patch_code(site, on_bytes, patch_at, patch);
+    if (!result.committed) {
+        detail = result.error != nullptr ? result.error : "the patch was not written";
+        return false;
+    }
+    detail = "+" + format_hex_u32(rva);
+    if (result.error != nullptr)
+        detail += " (" + std::string(result.error) + ")";
+    return true;
+#else
+    detail = "the archive signature check is switched off on Windows x64 only";
+    return false;
+#endif
+}
+
+} // namespace archive_signature
+
 // ViceHook nativeWatch delivery. The bridge passes a post-call trampoline.
 // Game-script calls reach it only through the verified interpreter hook below
 // (ScriptTraceHook, build 1.0.2.1). No watch is reported as installed unless
@@ -8550,6 +8638,8 @@ public:
         g_failed_plugins.store(0u, std::memory_order_relaxed);
         g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
+        archive_signature::image_base.store(0u, std::memory_order_release);
+        archive_signature::image_size.store(0u, std::memory_order_release);
         reset_runtime_tick_count();
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
@@ -8640,6 +8730,8 @@ public:
         g_failed_plugins.store(0u, std::memory_order_relaxed);
         g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
+        archive_signature::image_base.store(0u, std::memory_order_release);
+        archive_signature::image_size.store(0u, std::memory_order_release);
         reset_runtime_tick_count();
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
@@ -9136,6 +9228,9 @@ private:
             }
 
             const auto matched_base = static_cast<uint64_t>(match->base_address);
+            archive_signature::image_base.store(matched_base, std::memory_order_release);
+            archive_signature::image_size.store(static_cast<uint32_t>(match->identity.image_size),
+                                                std::memory_order_release);
             log(VISE_LOG_INFO,
                 "matched target image: build='" + matched_profile->build +
                     "' executable='" + matched_profile->executable +
@@ -13695,6 +13790,22 @@ VISE_CORE_API const vise_vfs_startup_api_v1* VISE_CALL vise_vfs_query_startup_v1
     static const vise_vfs_startup_api_v1 table{
         sizeof(vise_vfs_startup_api_v1), 1u, &forward_filesystem_ready};
     return &table;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_archive_signature_check_off_v1(char* out_detail, uint32_t cap)
+{
+    try {
+        std::string detail;
+        const bool off = archive_signature::switch_off(detail);
+        if (out_detail != nullptr && cap > 0u) {
+            const std::size_t n = std::min<std::size_t>(detail.size(), cap - 1u);
+            std::memcpy(out_detail, detail.data(), n);
+            out_detail[n] = '\0';
+        }
+        return off ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 VISE_CORE_API void VISE_CALL vise_core_set_game_image(const void* image_base, uint64_t image_size)

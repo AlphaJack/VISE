@@ -1,4 +1,4 @@
-s21carloader by S21, 1.3 builder (s21build 6): shared-table merges (src/builder/src/main.rs diff_apply, reg.rs, vc.rs), ported in plugins/vise-vfs/src/table_merge.hpp
+s21carloader by S21, 1.3 builder (s21build 6): shared-table merges (src/builder/src/main.rs diff_apply, reg.rs, vc.rs), ported in plugins/vise-vfs/src/table_merge.hpp; the archive signature check's bytes (src/loader/s21carloader.c signature_check_off), in core/src/core_dll.cpp (archive_signature)
 
 MIT License
 

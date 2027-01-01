@@ -2,6 +2,7 @@
 // and key blobs are built here from a standard AES-256 key schedule in the layout the
 // reader expects, and checked against the FIPS-197 AES-256 example vector.
 #include "rpf9.hpp"
+#include "rpf9_write.hpp"
 #include "table_merge.hpp"
 
 #include <algorithm>
@@ -807,6 +808,64 @@ void test_title() {
         }
     }
     check(true, "damaged TOCs do not crash");
+
+    // One entry replaced (rpf9_write.hpp): the TOC in the clear without chunk 1, the new
+    // contents stored after the archive's end, everything else where it was.
+    rpf::ExeKeys wkeys = rpf::ExeKeys::load(rpf::file_reader(root / rpf::Title::kExeName));
+    const Bytes fresh = text("<data>\n<Item>new</Item>\n</data>\n");
+    const Bytes rebuilt = rpf::replace_entry(&wkeys, outer, kCtr, fresh);
+    const std::size_t outer_toc = rpf::detail::rd32(outer, 4u);
+    check(rebuilt.size() > outer.size() &&
+              std::equal(outer.begin() + static_cast<std::ptrdiff_t>(outer_toc), outer.end(),
+                         rebuilt.begin() + static_cast<std::ptrdiff_t>(outer_toc)),
+          "the archive's bytes after its TOC are kept");
+    check(rebuilt[0x2Eu] == 0u && rpf::detail::rd32(rebuilt, 0x0Cu) == 0u && rpf::detail::rd16(rebuilt, 0x1Au) == 1u &&
+              rpf::detail::rd16(rebuilt, 0x40u) == 2u,
+          "TOC in the clear, without chunk 1");
+    const rpf::Reader from_rebuilt = [&rebuilt](std::uint64_t o, std::size_t l) {
+        if (o > rebuilt.size() || rebuilt.size() - o < l) {
+            throw rpf::Error("short");
+        }
+        return Bytes(rebuilt.begin() + static_cast<std::ptrdiff_t>(o),
+                     rebuilt.begin() + static_cast<std::ptrdiff_t>(o + l));
+    };
+    const rpf::Archive back = rpf::Archive::open(nullptr, from_rebuilt, 0u, rebuilt.size(), "rebuilt");
+    const rpf::Entry* got = back.find(kCtr);
+    check(got != nullptr && !got->cipher && got->chunks.size() == 1u && got->chunks[0].codec == 0u &&
+              got->offset >= outer.size() && back.read(nullptr, *got, 1u << 20u) == fresh,
+          "the entry reads back, stored as it is and unencrypted");
+    const rpf::Entry* twin = back.find(kTwin);
+    check(twin != nullptr && back.read(nullptr, *twin, 1u << 20u) == text("type eleven"),
+          "the other entries read as before");
+    const rpf::Entry* nest = back.find(kNested);
+    bool nested_ok = false;
+    if (nest != nullptr) {
+        const rpf::Archive in = back.nested(nullptr, *nest);
+        const rpf::Entry* d = in.find(kDeflate);
+        nested_ok = d != nullptr && in.read(nullptr, *d, 1u << 20u) == dynamic_text();
+    }
+    check(nested_ok, "a nested archive reads as before");
+    check(throws([&] { (void)rpf::replace_entry(&wkeys, outer, kCtr, Bytes(0x10001u, std::uint8_t{0x78})); }),
+          "contents that need more chunks refused");
+    check(throws([] { (void)rpf::detail::shifted_offset(0xFFFFFFF0u, 16u); }), "chunk offset overflow");
+    for (const std::size_t width : {1u, 2u, 4u}) {
+        rpf::detail::TocLayout layout;
+        layout.width = width;
+        layout.nmain = layout.ncol = 1u;
+        layout.null = std::size_t{1} << (8u * width);
+        Bytes buf(4u, 0u);
+        check(throws([&] { layout.set_index(buf, 0u, 0u, layout.null); }) && buf == Bytes(4u, 0u),
+              "oversized cipher null refused before writing");
+    }
+    check(throws([&] { (void)rpf::replace_entry(&wkeys, outer, 0x77u, fresh); }), "a missing entry refused");
+    check(throws([&] { (void)rpf::replace_entry(&wkeys, outer, kTwin, fresh); }), "two entries of one name refused");
+    check(throws([&] { (void)rpf::replace_entry(nullptr, inner, kResource, fresh); }), "a resource refused");
+    check(throws([&] { (void)rpf::replace_entry(nullptr, outer, kCtr, fresh); }), "an encrypted TOC and no keys");
+    check(throws([&] { (void)rpf::replace_entry(&wkeys, outer, kCtr, Bytes{}); }), "no contents refused");
+    check(rpf::chunk_desc(rpf::chunk_word3(0x10000u, 0x10000u, 0u, 0x20u), 3u).stored == 0x10000u &&
+              rpf::chunk_desc(rpf::chunk_word3(5u, 5u, 0u, 0u), 3u).pad == 11u,
+          "format 3 words read back");
+
     std::filesystem::remove_all(root.parent_path(), ec);
 }
 
