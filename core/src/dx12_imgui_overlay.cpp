@@ -2305,10 +2305,12 @@ void Dx12ImGuiOverlay::release_screenshot_gpu_resources() noexcept
                 if (screenshot_fence_event_ == nullptr) {
                     screenshot_fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 }
-                if (screenshot_fence_event_ != nullptr &&
-                    SUCCEEDED(screenshot_fence_->SetEventOnCompletion(
-                        screenshot_fence_value_, screenshot_fence_event_))) {
-                    (void)WaitForSingleObject(screenshot_fence_event_, 500u);
+                if (screenshot_fence_event_ != nullptr) {
+                    (void)ResetEvent(screenshot_fence_event_);
+                    if (SUCCEEDED(screenshot_fence_->SetEventOnCompletion(
+                            screenshot_fence_value_, screenshot_fence_event_))) {
+                        (void)WaitForSingleObject(screenshot_fence_event_, 500u);
+                    }
                 }
                 done = screenshot_fence_->GetCompletedValue();
                 still_in_flight = !is_lost() &&
@@ -2322,6 +2324,10 @@ void Dx12ImGuiOverlay::release_screenshot_gpu_resources() noexcept
         // Keep the full resource bundle (including the armed fence event) alive until the
         // GPU copy completes or the device is removed; never free live GPU resources early.
         try {
+            std::lock_guard<std::mutex> lock(retired_screenshot_mutex());
+            auto& bundles = retired_screenshot_bundles();
+            // Reserve before moving COM pointers out so OOM leaves them intact for Detach().
+            bundles.reserve(bundles.size() + 1u);
             RetiredScreenshotBundle bundle{};
             bundle.device = device_;
             bundle.fence = std::move(screenshot_fence_);
@@ -2333,8 +2339,7 @@ void Dx12ImGuiOverlay::release_screenshot_gpu_resources() noexcept
             screenshot_fence_event_ = nullptr;
             screenshot_readback_bytes_ = 0u;
             screenshot_fence_value_ = 0u;
-            std::lock_guard<std::mutex> lock(retired_screenshot_mutex());
-            retired_screenshot_bundles().push_back(std::move(bundle));
+            bundles.push_back(std::move(bundle));
             return;
         } catch (...) {
             // Even on OOM, leak references rather than freeing resources still referenced by GPU.
@@ -2776,6 +2781,7 @@ void Dx12ImGuiOverlay::process_pending_screenshot(bool for_pre_overlay) noexcept
             return;
         }
         if (completed < target) {
+            (void)ResetEvent(screenshot_fence_event_);
             hr = screenshot_fence_->SetEventOnCompletion(target, screenshot_fence_event_);
             if (FAILED(hr)) {
                 result.error = "failed to arm DX12 screenshot fence event";
@@ -2785,6 +2791,17 @@ void Dx12ImGuiOverlay::process_pending_screenshot(bool for_pre_overlay) noexcept
             const DWORD wait_rc = WaitForSingleObject(screenshot_fence_event_, 2000u);
             if (wait_rc != WAIT_OBJECT_0) {
                 result.error = "DX12 screenshot GPU readback timed out";
+                finish(std::move(result));
+                return;
+            }
+            const UINT64 after_wait = screenshot_fence_->GetCompletedValue();
+            if (after_wait == (std::numeric_limits<UINT64>::max)()) {
+                result.error = "DX12 device removed during screenshot fence wait";
+                finish(std::move(result));
+                return;
+            }
+            if (after_wait < target) {
+                result.error = "DX12 screenshot fence woke before GPU copy completed";
                 finish(std::move(result));
                 return;
             }

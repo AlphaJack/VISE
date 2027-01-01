@@ -7,7 +7,7 @@ local function world()
     T.reset()
     T.fake("PLAYER::PLAYER_PED_ID", "h", 1)
     T.fake("CLOCK::GET_MILLISECONDS_PER_GAME_MINUTE", "i32", 2000)
-    vise.events.emit("test:weathers", only); T.wait(100)
+    T.wait(100)
 end
 local function click(id) vise.events.emit("test:click", { id = id, kind = "action" }); T.wait(400) end
 local function last(native, sig) local c = T.calls(native, sig); return c[#c] end

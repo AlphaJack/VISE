@@ -361,7 +361,7 @@ void StudioPresetCapture::publish_overlay() {
         return;
     }
     StudioOverlaySnapshot snap{};
-    snap.curtain_visible = (phase_ != Phase::Teardown);
+    snap.curtain_visible = true;
     snap.cancelling = cancel_local_ || bridge_->cancel_requested();
     snap.curtain_revision = curtain_revision_;
     snap.curtain_width = curtain_w_;

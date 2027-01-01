@@ -257,8 +257,10 @@ local function carry_out(choice)
     elseif not in_control() then
         say("Wait until you can move, then try again")
     elseif try("VISE::_IS_MISSION_ACTIVE", "->b") == true then
+        in_mission = true
         say("Finish or leave the mission first")
     else
+        in_mission = false
         mood, remembered = choice.mood, nil
         vise.storage.set("mood", mood.id)
         say(mood.name)

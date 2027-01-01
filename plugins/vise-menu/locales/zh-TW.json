@@ -668,5 +668,5 @@
   "studio.preset_row.auto_snap": "{0} · 生成此原廠預設（已顯示本預設抓拍 2D 預覽圖）。",
   "studio.preset_row.base_model": "{0} · 生成此原廠預設（預覽圖顯示基礎車型）。",
   "Always Teleport to Waypoint": "總是傳送到地圖標點",
-  "Automatically teleports you the moment you place a new map waypoint.": "每當你在新地圖上設定新標點時，立即自動傳送到該處。"
+  "Automatically teleports you the moment you place a new map waypoint.": "每當你在地圖上設定新標點時，立即自動傳送到該處。"
 }

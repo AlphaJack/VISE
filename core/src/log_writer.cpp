@@ -271,7 +271,8 @@ bool LogWriter::flush_queued_now(std::string_view crash_line) noexcept
             return true;
         DWORD written = 0;
         const bool landed =
-            WriteFile(handle, out.data(), static_cast<DWORD>(out.size()), &written, nullptr) != 0;
+            WriteFile(handle, out.data(), static_cast<DWORD>(out.size()), &written, nullptr) != 0 &&
+            static_cast<std::size_t>(written) == out.size();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (written_ < upto)
@@ -390,7 +391,7 @@ struct SeenFault {
 constinit std::array<SeenFault, 256> g_seen_faults{};
 
 // The entry of a fault that has to be reported, or null if it was a moment ago.
-SeenFault* claim_report(const EXCEPTION_RECORD& record) noexcept
+SeenFault* claim_report(const EXCEPTION_RECORD& record, std::uint64_t& claimed_at) noexcept
 {
     const std::uint64_t now = GetTickCount64();
     const std::uint64_t fault = (static_cast<std::uint64_t>(record.ExceptionCode) << 48u) ^
@@ -401,14 +402,19 @@ SeenFault* claim_report(const EXCEPTION_RECORD& record) noexcept
         if (known == 0u && entry.fault.compare_exchange_strong(known, fault, std::memory_order_relaxed))
             known = fault;
         // Of several threads with the same fault, only one gets the old time.
-        if (known == fault)
-            return was_quiet(entry.seen_at.exchange(now, std::memory_order_relaxed)) ? &entry : nullptr;
+        if (known == fault) {
+            if (!was_quiet(entry.seen_at.exchange(now, std::memory_order_relaxed)))
+                return nullptr;
+            claimed_at = now;
+            return &entry;
+        }
     }
     // The table is full, so one that has been quiet makes room.
     for (SeenFault& entry : g_seen_faults) {
         std::uint64_t seen_at = entry.seen_at.load(std::memory_order_relaxed);
         if (was_quiet(seen_at) && entry.seen_at.compare_exchange_strong(seen_at, now, std::memory_order_relaxed)) {
             entry.fault.store(fault, std::memory_order_relaxed);
+            claimed_at = now;
             return &entry;
         }
     }
@@ -420,12 +426,15 @@ LONG CALLBACK crash_vectored_handler(EXCEPTION_POINTERS* info) noexcept
     try {
         if (info != nullptr && info->ExceptionRecord != nullptr &&
             crash_code_wants_flush(info->ExceptionRecord->ExceptionCode)) {
-            if (SeenFault* const entry = claim_report(*info->ExceptionRecord)) {
+            std::uint64_t claimed_at = 0u;
+            if (SeenFault* const entry = claim_report(*info->ExceptionRecord, claimed_at)) {
                 char line[512]{};
                 const std::size_t length = describe_crash(info, line, sizeof line);
                 LogWriter* const writer = g_crash_writer.load(std::memory_order_acquire);
-                if (writer == nullptr || !writer->flush_queued_now(std::string_view(line, length)))
-                    entry->seen_at.store(0u, std::memory_order_relaxed);
+                if (writer == nullptr || !writer->flush_queued_now(std::string_view(line, length))) {
+                    std::uint64_t expected = claimed_at;
+                    (void)entry->seen_at.compare_exchange_strong(expected, 0u, std::memory_order_relaxed);
+                }
             }
         }
     } catch (...) {

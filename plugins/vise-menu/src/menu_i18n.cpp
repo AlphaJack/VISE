@@ -898,7 +898,7 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Launch / Gravity Gun", "击飞 / 重力枪"},
         {"Teleport to Waypoint", "传送到地图标点"},
         {"Always Teleport to Waypoint", "总是传送到地图标点"},
-        {"Automatically teleports you the moment you place a new map waypoint.", "每当你在新地图上设置新标点时，立即自动传送到该处。"},
+        {"Automatically teleports you the moment you place a new map waypoint.", "每当你在地图上设置新标点时，立即自动传送到该处。"},
         {"Undo Last Teleport", "撤销上次传送"},
         {"Teleport Forward (m)", "向前瞬移距离（米）"},
         {"Go Forward Now", "立即向前瞬移"},

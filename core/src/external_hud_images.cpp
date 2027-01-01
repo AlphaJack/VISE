@@ -184,7 +184,8 @@ uint32_t external_hud_create_canvas(uint32_t w, uint32_t h) noexcept
         auto &s = store();
         std::lock_guard lock(s.mutex);
         const size_t bytes = static_cast<size_t>(w) * h * 4u;
-        if (s.canvases.size() >= kMaxLiveCanvases || bytes > max_bytes - s.bytes)
+        if (s.canvases.size() >= kMaxLiveCanvases || bytes > max_bytes - s.bytes ||
+            s.next_id >= kExternalCanvasIdBit)
             return 0;
         Image canvas;
         canvas.id = s.next_id | kExternalCanvasIdBit;
@@ -192,7 +193,8 @@ uint32_t external_hud_create_canvas(uint32_t w, uint32_t h) noexcept
         canvas.h = h;
         canvas.pixels.assign(bytes, 0u);
         const uint32_t id = canvas.id;
-        s.canvases.emplace(id, std::move(canvas));
+        if (!s.canvases.emplace(id, std::move(canvas)).second)
+            return 0;
         s.bytes += bytes;
         ++s.next_id;
         return id;
