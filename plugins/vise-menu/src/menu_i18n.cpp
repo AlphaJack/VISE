@@ -839,6 +839,8 @@ const std::unordered_map<std::string_view, std::string_view>& builtin_zh_cn_tabl
         {"Never Drown", "永不溺水"},
         {"Infinite Breath", "无限水下呼吸"},
         {"Noclip", "穿墙飞行"},
+        {"Flight Keys", "飞行按键"},
+        {"Keyboard layout of the noclip and freecam movement keys. Auto follows your Windows keyboard.", "穿墙和自由视角的移动键布局。自动模式跟随 Windows 键盘布局。"},
         {"Noclip Speed", "穿墙速度"},
         {"Clean Ped / Clear Blood & Wetness", "清洁角色（清除血迹与水渍）"},
         {"Unstick / Rescue Self", "卡死脱困 / 回到安全地面"},

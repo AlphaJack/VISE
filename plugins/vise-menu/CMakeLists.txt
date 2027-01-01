@@ -311,7 +311,6 @@ if(MSVC)
         /DELAYLOAD:user32.dll
         /DELAYLOAD:gdi32.dll
         /DELAYLOAD:d3dcompiler_47.dll
-        /DELAYLOAD:shell32.dll
         /DELAYLOAD:imm32.dll
         # Debug retains the DX12 overlay's WIC initialization code.
         $<$<CONFIG:Debug>:/DELAYLOAD:ole32.dll>
