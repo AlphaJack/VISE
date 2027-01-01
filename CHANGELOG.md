@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Stock entries by name, with a diff (`plugins/vise-vfs/`, #625):** an `entries/entries.json` item can give the new entry a `name` instead of a `key` (served as `addon/<name>.<ext>`, registered under the hash of its name, as a `.zmt` sheet is looked up) and an optional `S21DIFF1` `diff` applied to the stock bytes, so a clone's `sheets` (`<as>_<sheet>.zmt`) can be served from the player's own archives. Live Rescan removes named entries no longer served.
 
+### Fixed
+
+- **Stock entries under a linked cache folder (`plugins/vise-vfs/`):** the stock entries folder (`mods/.vise_cache/entries/addon/`) is no longer written or cleaned when `mods/.vise_cache` or `entries/` is a link or a reparse point; before, only the folder and its parent were checked.
+
 ## [1.2.6] - 2027-01-01
 
 [Full release notes](docs/releases/v1.2.6.md)

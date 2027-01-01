@@ -1441,6 +1441,32 @@ void test_stock_entries() {
           "published under addon/ for the stream index");
     check(vise_vfs::is_early_addon_path(tmg::detail::path_utf8(out / "0x0000000000000004.zdr")),
           "an addon/ path, registered by its number");
+    check(!tmg::linked_folder(root / "mods" / ".vise_cache", out) && !tmg::linked_folder(out, out) &&
+              tmg::linked_folder(out, root / "packages") == root / "packages",
+          "no linked folder on the way; a folder outside the root counts as linked");
+#ifndef _WIN32
+    // A linked mods/.vise_cache (above the folder's parent): nothing is removed or written through it.
+    {
+        const auto cache = root / "mods" / ".vise_cache";
+        const auto outside = root / "outside";
+        const auto stale = outside / "entries" / "addon" / "0x0000000000000009.zdr";
+        write_text(stale, "NOT OURS");
+        std::error_code lec;
+        std::filesystem::remove_all(cache, lec);
+        std::filesystem::create_directory_symlink(outside, cache, lec);
+        if (!lec) {
+            check(tmg::linked_folder(cache, out) == cache, "the linked .vise_cache is found");
+            error.clear();
+            check(!tmg::publish(out, {}, error, true, cache) && !error.empty() && std::filesystem::exists(stale),
+                  "a stale entry behind a linked .vise_cache is not removed");
+            error.clear();
+            check(!tmg::publish(out, built, error, true, cache) &&
+                      !std::filesystem::exists(outside / "entries" / "addon" / "0x0000000000000004.zdr"),
+                  "nor an entry written through it");
+            std::filesystem::remove(cache, lec);
+        }
+    }
+#endif
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
 }
