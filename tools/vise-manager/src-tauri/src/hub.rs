@@ -2752,9 +2752,26 @@ fn commit_ledger_change(
         }
         for name in modified {
             let path = &old[&name];
-            let mut backup = path.as_os_str().to_owned();
-            backup.push(".bak");
-            let mut output = File::create_new(&backup)?;
+            let mut output = None;
+            for attempt in 0u32..1000u32 {
+                let mut backup = path.as_os_str().to_owned();
+                if attempt == 0 {
+                    backup.push(".bak");
+                } else {
+                    backup.push(format!(".bak.{}", attempt));
+                }
+                match File::create_new(&backup) {
+                    Ok(f) => {
+                        output = Some(f);
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            let mut output = output.ok_or_else(|| {
+                ViseError::hub(format!("Could not allocate backup file for {}", name))
+            })?;
             std::io::copy(&mut File::open(path)?, &mut output)?;
             output.sync_all()?;
         }
