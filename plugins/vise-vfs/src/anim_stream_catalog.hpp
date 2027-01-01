@@ -1145,6 +1145,18 @@ public:
         return out;
     }
 
+    // entry_json for the entry with this path. False when the catalog has none.
+    [[nodiscard]] bool entry_json_by_path(std::string_view path, std::string& out) const {
+        std::shared_lock lock(mutex_);
+        for (const auto& item : entries_) {
+            if (item.path == path) {
+                out = entry_json(item);
+                return true;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] std::vector<AnimCatalogEntry> entries() const {
         std::shared_lock lock(mutex_);
         return entries_;

@@ -488,31 +488,22 @@ void note_anim_registration(VfsRuntime& rt, vise_vfs::StreamEventKind kind, cons
     if (!extension_is_anim(path_extension(asset_path))) {
         return;
     }
-    const auto entries = rt.stream_index.snapshot_entries();
-    for (const auto& entry : entries) {
-        if (entry.local_utf8_path != asset_path) {
-            continue;
-        }
-        if (!vise_vfs::is_animation_stream_type(entry.file_type_id) &&
-            !vise_vfs::is_animation_loose_ext(entry.ext)) {
-            return;
-        }
-        g_anim_catalog.record(entry.file_type_id, entry.ext, entry.stem, entry.hash32, entry.str_index,
-                              kind == vise_vfs::StreamEventKind::RegisteredAddon, entry.local_utf8_path);
-        const auto stored = g_anim_catalog.entries();
-        for (const auto& item : stored) {
-            if (item.path == entry.local_utf8_path) {
-                const std::string payload = g_anim_catalog.entry_json(item);
-                emit_vfs_event(rt.host, "vise.vfs.anim_registered", payload);
-                if (vise_vfs::should_emit_animgraph_registered(kind, item.file_type_id, entry.ext)) {
-                    emit_vfs_event(rt.host, vise_vfs::kAnimGraphRegisteredEvent, payload);
-                }
-                break;
-            }
-        }
-        rt.menu_stats_dirty.store(true, std::memory_order_release);
+    vise_vfs::StreamEntry entry{};
+    if (!rt.stream_index.get_entry_by_path(asset_path, entry) ||
+        (!vise_vfs::is_animation_stream_type(entry.file_type_id) &&
+         !vise_vfs::is_animation_loose_ext(entry.ext))) {
         return;
     }
+    g_anim_catalog.record(entry.file_type_id, entry.ext, entry.stem, entry.hash32, entry.str_index,
+                          kind == vise_vfs::StreamEventKind::RegisteredAddon, entry.local_utf8_path);
+    std::string payload;
+    if (g_anim_catalog.entry_json_by_path(entry.local_utf8_path, payload)) {
+        emit_vfs_event(rt.host, "vise.vfs.anim_registered", payload);
+        if (vise_vfs::should_emit_animgraph_registered(kind, entry.file_type_id, entry.ext)) {
+            emit_vfs_event(rt.host, vise_vfs::kAnimGraphRegisteredEvent, payload);
+        }
+    }
+    rt.menu_stats_dirty.store(true, std::memory_order_release);
 }
 
 void publish_anim_catalog(VfsRuntime& rt) {

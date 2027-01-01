@@ -1310,6 +1310,20 @@ public:
         return entries_;
     }
 
+    // One scanned entry by its path. scan() keeps the entries sorted by path.
+    [[nodiscard]] bool get_entry_by_path(std::string_view path, StreamEntry& out) const {
+        std::shared_lock lock(mutex_);
+        const auto it = std::lower_bound(entries_.begin(), entries_.end(), path,
+                                         [](const StreamEntry& entry, std::string_view wanted) {
+                                             return entry.local_utf8_path < wanted;
+                                         });
+        if (it == entries_.end() || it->local_utf8_path != path) {
+            return false;
+        }
+        out = *it;
+        return true;
+    }
+
     [[nodiscard]] bool get_entry(std::size_t entry_idx, StreamEntry& out_entry,
                                  const uint64_t* expected_generation = nullptr) const {
         std::shared_lock lock(mutex_);

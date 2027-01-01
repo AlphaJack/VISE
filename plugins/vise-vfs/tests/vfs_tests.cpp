@@ -3394,6 +3394,14 @@ void test_animation_preflight_and_catalog() {
     const uint64_t before = catalog.generation();
     catalog.record(entry.file_type_id, entry.ext, entry.stem, entry.hash32, entry.str_index, true,
                    entry.local_utf8_path);
+    std::string event_payload;
+    const auto stored_animation = catalog.entries();
+    check(stored_animation.size() == 1u &&
+          catalog.entry_json_by_path(entry.local_utf8_path, event_payload) &&
+          event_payload == catalog.entry_json(stored_animation.front()),
+          "single animation lookup yields identical event JSON");
+    check(!catalog.entry_json_by_path("missing.zcd", event_payload),
+          "no event for unregistered animation");
     check(catalog.generation() == before + 1u, "catalog generation increases when an asset is recorded");
     const std::string json = catalog.snapshot_json();
     check(json.front() == '[' && json.back() == ']' &&
@@ -4979,6 +4987,18 @@ void test_package_assets_overrides_stream_and_patches() {
     vise_vfs::StreamIndex stream;
     const auto stream_stats = stream.scan(stream_dir, 1024u, stream_roots);
     check(stream_stats.root_exists, "StreamIndex reports root_exists when only package stream exists");
+    vise_vfs::StreamEntry matched_entry;
+    const auto registered_entries = stream.snapshot_entries();
+    for (const auto& candidate : registered_entries) {
+        check(stream.get_entry_by_path(candidate.local_utf8_path, matched_entry) &&
+              matched_entry.stem == candidate.stem && matched_entry.ext == candidate.ext &&
+              matched_entry.local_utf8_path == candidate.local_utf8_path,
+              "single entry matches stream snapshot");
+    }
+    check(!stream.get_entry_by_path("missing.zcd", matched_entry), "unknown stream entry rejected");
+    std::string almost = registered_entries.front().local_utf8_path;
+    almost.pop_back(); // Sorts right before the entry.
+    check(!stream.get_entry_by_path(almost, matched_entry), "a path only beginning like an entry's rejected");
     check(stream_stats.file_count == 3u, "StreamIndex found 3 unique stream assets");
     check(stream_stats.skipped_stem_collisions == 1u, "package stream collision counted");
     const auto entries = stream.snapshot_entries();
