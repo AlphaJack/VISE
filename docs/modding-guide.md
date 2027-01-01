@@ -91,7 +91,7 @@ VISE ships [`scripts/lib/vise_helpers.luau`](../scripts/lib/vise_helpers.luau) (
 | [`freecam.luau`](../scripts/examples/freecam.luau) | Smooth 6-DoF cinematic camera with roll, FOV zoom, streaming focus, and teleport-to-camera (`F7`) |
 | [`chaos_guns.luau`](../scripts/examples/chaos_guns.luau) | Weapon effects cycler (**Teleport / Explosion / Lightning Strike Gun**) + color-coded `vise.ui.*` HUD badge (`F9`) |
 | [`world_director.luau`](../scripts/examples/world_director.luau) | Weather, Clock, Slow-Mo, Rain/Wind, Lightning, and City Blackout studio panel + status bar |
-| [`world_moods.luau`](../scripts/examples/world_moods.luau) | One-press moods: time, weather, traffic, crowds, and clock speed, remembered between sessions and paused during missions |
+| [`world_moods.luau`](../scripts/examples/world_moods.luau) | Click-to-apply moods, including thunderstorms: time, weather, traffic, crowds, and clock speed, remembered between sessions and paused during missions |
 | [`supercar_speedo.luau`](../scripts/examples/supercar_speedo.luau) | Arc speedometer drawn with the HUD calls, with its own digit pictures, in km/h or mph |
 | [`vehicle_sandbox.luau`](../scripts/examples/vehicle_sandbox.luau) | Smooth Nitro Boost (`Hold E`), Instant Repair & Wash (`F5`), Auto-Flip, and pure-Luau Digital Speedometer HUD |
 | [`ped_companions.luau`](../scripts/examples/ped_companions.luau) | Combat Aura, Peacekeeper (Police Ignore / Friendly), Clear Nearby Threats, hostile radar, and Nearest Road Teleport |
