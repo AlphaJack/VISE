@@ -8,9 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Add-on Vehicle Handling Clones, Named Stock Entries & Opt-in Tint Rebuild (`plugins/vise-vfs/`, `core/`, #775, #776, #675):** serves stock entries by name with optional diffs (`#775`), clones `handling` rows with typed `f32` / `u64` / dotted `set` fields and strict PSIN bounds checks (`#776`), and adds opt-in `common.rpf` rebuild (`allow_unsigned_archives = 1`) for add-on vehicle tints with TOC overflow guards (`#675`).
+- **Flight Keys, Dashboard HUD, Compass HUD & Turkish Weapon Customizer (`plugins/vise-menu/`, `scripts/examples/`, #770, #771, #772, #764, #642):** adds non-QWERTY **Flight Keys** (`Auto` / `QWERTY` / `AZERTY` / `QWERTZ`) with lazy per-tick `HKL` caching (`#770`), bundled **Dashboard HUD** (`#771`) and **Compass HUD** (`#772`) examples, `MenuI18n::format` whole-string format keys (`#642`), and updated Turkish localization (`#764`).
+- **Outfit Content Tag Natives & Tracked-Spawn Receipts (`core/`, `sdk/`, #618, #674, #723):** adds `VISE::_SET_OUTFIT_CONTENT_TAG`, `VISE::_IS_OUTFIT_CONTENT_TAG_ON`, and `VISE::_GET_OUTFIT_ITEM_CONTENT_TAG` on 1.0.2.1 with automatic unload cleanup (`#618`), additive generation-tagged tracked-spawn receipts with bounded cleanup drain (`#674`), and offline radio-wheel metadata prototype tests (`#723`).
+- **VISE Manager Runner Detection, Overwrite Backups & Localized Hub (`tools/vise-manager/`, #756, #751, #576):** auto-detects **WingVIn** and **CNF 2.0** (`cnf.exe` / `bin\`) runner layouts, adds confirmed overwrite with `.bak` backups for locally modified Hub files (while keeping uninstall non-destructive), surfaces full HTTP `.source()` error causes with DoH retry fallback, and supports localized Hub titles/descriptions with English fallback.
+
+### Changed
+
+- **D3D12 Upload Arena for In-Place UI Pictures (`core/`, #719):** reuses a single ring-buffered D3D12 upload arena with per-texture fence tracking, non-blocking busy checks, and atomic untracked-texture retirement.
+- **Security Policy (`SECURITY.md`):** adds a formal vulnerability reporting policy and enables GitHub Private Vulnerability Reporting.
+
 ### Fixed
 
-- **CNF 2.0 (`cnf.exe`) Phone, HUD & Story Saves (`core/`):** accepts CNF 2.0's detour of `phone.lock` (`+0x4B40`), which goes through a jump beside the image into `cnf.exe`, and writes the deleted-blob marker on `cnf.exe`, whose runtime does not implement the blob delete and ended the game at the next save.
+- **CNF 2.0 (`cnf.exe`) Phone, HUD & Story Saves (`core/`, #782):** accepts CNF 2.0's detour of `phone.lock` (`+0x4B40`), which goes through a jump beside the image into `cnf.exe`, and writes the deleted-blob marker on `cnf.exe`, whose runtime does not implement the blob delete and ended the game at the next save.
+- **Cooperative Detour Chaining & Agility SDK Delay-Load (`core/`, #756, #698, #704):** chains `InlineHook` cleanly over existing 14-byte `FF 25` / 12-byte `mov rax; jmp rax` / `E9+NOP` detours with observed-byte mismatch diagnostics (`#756`), accepts chained pose FK prologues in `AnimPoseBridge::locate` (`#698`), and delay-loads `d3d12.dll` and `dxgi.dll` on `vise_core.dll` (`#704`).
+- **VFS Merged Models Table Name (`plugins/vise-vfs/`, #785 / #777):** serves the merged `models` table under `vehicles_cars_compact.zmt`.
+- **Explosive/Fire Ammo Toggle, Chaos Peds, Upper-Body Anims & Dent Scale Docs (`plugins/vise-menu/`, `plugins/luau/`, #788, #679, #671, #778):** clears `CPlayerInfo+0x14` reset flags when disabling Explosive Ammo, Fire Ammo, or Super Jump (`#788`), tasks armed World Chaos peds into combat (`#679`), sets `kFlagUpperBodyOnly` (`1 << 21`) when `upper_body` is enabled so locomotion keeps working (`#671`), and documents `set_vehicle_dent_scale`'s current `not_supported` status on 1.0.2.1 (`#778`).
 
 ## [1.2.6] - 2027-01-01
 
