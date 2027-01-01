@@ -3218,6 +3218,13 @@ pub fn find_launch_target(
             return Some(gui_target(&gui));
         }
     }
+    if name == "cnf.exe" {
+        if let Some(script) = named_file(runner_dir, "launch.cmd")
+            .or_else(|| named_file(runner_dir.parent()?, "launch.cmd"))
+        {
+            return Some(cmd_target(script));
+        }
+    }
     if name == "larpslop.exe" { return exe.as_deref().map(gui_target); }
     if path_name_lower(runner_dir) == "amd" {
         if let Some(root) = runner_dir.parent().filter(|p| macko_runtime(p).is_some()) {
@@ -4485,6 +4492,16 @@ mod tests {
             assert!(detect_runners(Some(&env)).iter().any(|runner|
                 runner.launcher == label && same_path(&runner.runner_dir, &dir)));
         }
+        // CNF 2.0 puts bin/cnf.exe below a root launch.cmd that supplies the title image path.
+        let cnf_root = local.join("cnf-ee424ca0e9");
+        let cnf_bin = cnf_root.join("bin");
+        let cnf_launch = cnf_root.join("launch.cmd");
+        touch_text(&cnf_launch, "@echo off\r\n");
+        let target = find_launch_target(&cnf_bin, Some(&cnf_bin.join("cnf.exe")), None, Some(&env))
+            .expect("CNF 2.0 launch target");
+        assert_eq!(target.kind, "cmd");
+        assert!(same_path(&target.path, &cnf_launch));
+        assert!(same_path(&target.cwd, &cnf_root));
     }
 
     #[test]

@@ -365,7 +365,8 @@ function Write-InstallFile {
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal
     )
     $parent = [System.IO.Path]::GetDirectoryName($Destination)
-    $temp = Join-Path $parent ('.vise-new-' + [System.IO.Path]::GetRandomFileName())
+    $stagingToken = [System.Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $temp = Join-Path $parent ('.vise-new-' + $stagingToken + '.tmp')
     $backup = $null
     $originalAttributes = $null
     $replaced = $false
@@ -382,7 +383,7 @@ function Write-InstallFile {
         }
         if ([System.IO.File]::Exists($Destination)) {
             $originalAttributes = Clear-InstallReadOnly -LiteralPath $Destination -PassThru
-            $backup = Join-Path $parent ('.vise-old-' + [System.IO.Path]::GetRandomFileName())
+            $backup = Join-Path $parent ('.vise-old-' + $stagingToken + '.tmp')
             [System.IO.File]::Replace($temp, $Destination, $backup)
         } else {
             [System.IO.File]::Move($temp, $Destination)
