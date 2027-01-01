@@ -5,6 +5,7 @@
 #include "hook_memory.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -288,17 +289,43 @@ hook_memory::PatchResult commit_patch(void* target, const InlineHookPatch& patch
     return {nullptr, true};
 }
 
-// Accept a stock tail with an optional breakpoint at +5, or Tequila Native's
-// full breakpoint fill. The previous detour owns the displaced instructions.
+std::string format_prologue_mismatch(std::span<const uint8_t> observed)
+{
+    std::string msg = "inline hook target prologue does not match expected bytes (observed:";
+    const std::size_t preview = std::min<std::size_t>(observed.size(), 16u);
+    char hex[8]{};
+    for (std::size_t i = 0u; i < preview; ++i) {
+        std::snprintf(hex, sizeof(hex), " %02X", static_cast<unsigned>(observed[i]));
+        msg.append(hex);
+    }
+    msg.push_back(')');
+    return msg;
+}
+
+bool is_pad_byte(uint8_t b) noexcept
+{
+    return b == 0xCCu || b == 0x90u;
+}
+
+enum class ExistingDetourKind {
+    none = 0,
+    e9_near,
+    abs_inline,
+};
+
+// Accept a stock tail with an optional NOP/INT3 pad at +5, or a full NOP/INT3
+// fill (e.g. Tequila Native / WingVIn). The previous detour owns the displaced
+// instructions.
 bool decode_e9_chain(std::uintptr_t site, std::span<const uint8_t> observed,
                      std::span<const uint8_t> expected, std::uintptr_t& dest) noexcept
 {
     dest = 0u;
     if (observed.size() < 7u || observed.size() != expected.size() || observed[0] != 0xE9u)
         return false;
-    if (observed[5] != 0xCCu && observed[5] != expected[5])
+    if (!is_pad_byte(observed[5]) && observed[5] != expected[5])
         return false;
-    if (!std::all_of(observed.begin() + 5, observed.end(), [](uint8_t b) { return b == 0xCCu; }) &&
+    const bool all_pad = std::all_of(observed.begin() + 5, observed.end(), is_pad_byte);
+    if (!all_pad &&
         std::memcmp(observed.data() + 6, expected.data() + 6, observed.size() - 6u) != 0)
         return false;
     constexpr uint64_t user_max = 0x00007FFFFFFFFFFFull;
@@ -320,6 +347,87 @@ bool decode_e9_chain(std::uintptr_t site, std::span<const uint8_t> observed,
         return false;
     }
     return true;
+}
+
+// Accept an existing 14-byte `FF 25 00 00 00 00 <u64>` or 12-byte
+// `48 B8 <u64> FF E0` (with >=2 bytes of NOP/INT3 padding) detour whose
+// trailing bytes are either NOP/INT3 padding or untouched stock code. Also
+// accept a 6-byte `FF 25 disp32` indirect jump (handled via near E9 chain when
+// stock bytes start at +6, or via inline 14-byte abs jump when bytes [6..14)
+// are padding).
+ExistingDetourKind decode_existing_detour(std::uintptr_t site,
+                                          std::span<const uint8_t> observed,
+                                          std::span<const uint8_t> expected,
+                                          std::uintptr_t& dest) noexcept
+{
+    dest = 0u;
+    if (observed.size() < InlineHook::min_patch_len || observed.size() != expected.size())
+        return ExistingDetourKind::none;
+
+    if (decode_e9_chain(site, observed, expected, dest))
+        return ExistingDetourKind::e9_near;
+
+    constexpr uint64_t user_max = 0x00007FFFFFFFFFFFull;
+    if (site > user_max - observed.size())
+        return ExistingDetourKind::none;
+
+    std::size_t jump_len = 0u;
+    uint64_t dest64 = 0u;
+    if (observed[0] == 0xFFu && observed[1] == 0x25u) {
+        int32_t disp = 0;
+        std::memcpy(&disp, observed.data() + 2u, sizeof(disp));
+        if (disp == 0) {
+            std::memcpy(&dest64, observed.data() + 6u, sizeof(dest64));
+            jump_len = 14u;
+        } else {
+            const int64_t slot_signed = static_cast<int64_t>(site) + 6 + static_cast<int64_t>(disp);
+            if (slot_signed <= 0 || static_cast<uint64_t>(slot_signed) > user_max - sizeof(uint64_t))
+                return ExistingDetourKind::none;
+            const auto slot = static_cast<std::uintptr_t>(slot_signed);
+            if (slot < site + observed.size() && slot + sizeof(uint64_t) > site)
+                return ExistingDetourKind::none;
+            std::array<uint8_t, sizeof(uint64_t)> slot_bytes{};
+            if (!read_process_data(slot, slot_bytes, nullptr))
+                return ExistingDetourKind::none;
+            std::memcpy(&dest64, slot_bytes.data(), sizeof(dest64));
+            jump_len = 6u;
+        }
+    } else if (observed[0] == 0x48u && observed[1] == 0xB8u &&
+               observed[10] == 0xFFu && observed[11] == 0xE0u) {
+        std::memcpy(&dest64, observed.data() + 2u, sizeof(dest64));
+        jump_len = 12u;
+    } else {
+        return ExistingDetourKind::none;
+    }
+
+    if (dest64 == 0u || dest64 > user_max)
+        return ExistingDetourKind::none;
+    const auto candidate = static_cast<std::uintptr_t>(dest64);
+    if (candidate >= site && candidate < site + observed.size())
+        return ExistingDetourKind::none;
+    std::array<uint8_t, 1> probe{};
+    if (!read_process_code(candidate, probe, nullptr))
+        return ExistingDetourKind::none;
+
+    // Remaining bytes after `jump_len` must be optional contiguous NOP/INT3
+    // padding followed by untouched stock bytes (or all padding).
+    std::size_t pad_end = jump_len;
+    while (pad_end < observed.size() && is_pad_byte(observed[pad_end]))
+        ++pad_end;
+    const bool tail_matches =
+        pad_end == observed.size() ||
+        std::memcmp(observed.data() + pad_end, expected.data() + pad_end,
+                    observed.size() - pad_end) == 0;
+    if (!tail_matches)
+        return ExistingDetourKind::none;
+
+    dest = candidate;
+    if (pad_end >= InlineHook::min_patch_len)
+        return ExistingDetourKind::abs_inline;
+    if (jump_len == 6u)
+        return ExistingDetourKind::e9_near;
+    dest = 0u;
+    return ExistingDetourKind::none;
 }
 #endif
 
@@ -1177,7 +1285,7 @@ bool InlineHook::install_impl(void* target, void* detour,
     }
     LmbRelay relay{};
     std::array<uint8_t, max_patch_len> snapshot{};
-    bool chain_e9 = false;
+    ExistingDetourKind chain_kind = ExistingDetourKind::none;
     std::uintptr_t previous_detour = 0u;
     if (chain_lmb) {
         if (!inspect_lmb_relay(target, expected_prologue, relay) || relay.detour == detour_addr) {
@@ -1191,19 +1299,63 @@ bool InlineHook::install_impl(void* target, void* detour,
         const bool matches = read_ok &&
             std::equal(expected_prologue.begin(), expected_prologue.end(), snapshot.begin());
         if (!matches) {
-            if (!read_ok ||
-                !decode_e9_chain(target_addr, std::span(snapshot).first(patch_len),
-                                 expected_prologue, previous_detour) ||
+            if (read_ok) {
+                chain_kind = decode_existing_detour(
+                    target_addr, std::span(snapshot).first(patch_len),
+                    expected_prologue, previous_detour);
+            }
+            if (chain_kind == ExistingDetourKind::none ||
                 previous_detour == detour_addr ||
                 // LMB relays own a published original and require install_lmb_relay.
-                inspect_lmb_relay(target, expected_prologue, relay)) {
-                set_error(out_error, "inline hook target prologue does not match expected bytes");
+                (chain_kind == ExistingDetourKind::e9_near &&
+                 inspect_lmb_relay(target, expected_prologue, relay))) {
+                set_error(out_error,
+                          read_ok ? format_prologue_mismatch(std::span(snapshot).first(patch_len))
+                                  : std::string("inline hook target prologue does not match expected bytes"));
                 return false;
             }
-            chain_e9 = true;
         }
     }
-    if (chain_e9) {
+    if (chain_kind == ExistingDetourKind::abs_inline) {
+        // The prior hook already occupies >= 14 bytes (FF 25 [rip+0] <u64>,
+        // or 48 B8 <u64> FF E0 + padding) and owns the stolen prologue. Replace
+        // only the first 14 bytes with our own absolute jump (no +/-2 GB near
+        // allocation required) and forward our trampoline to previous_detour.
+        TrampolineBlock block(min_patch_len);
+        auto* const tramp = block.data();
+        if (tramp == nullptr) {
+            set_error(out_error, "could not allocate inline hook trampoline");
+            return false;
+        }
+        write_abs_jmp64(tramp, previous_detour);
+        if (!block.make_executable()) {
+            set_error(out_error, "could not make inline hook trampoline executable");
+            return false;
+        }
+        InlineHookPatch chained{};
+        chained.length = patch_len;
+        std::copy_n(snapshot.begin(), patch_len, chained.original.begin());
+        chained.replacement = chained.original;
+        write_abs_jmp64(chained.replacement.data(), detour_addr);
+        const auto result = commit_patch(target, chained, false, relay, out_trampoline, tramp);
+        if (!result.committed) {
+            set_error(out_error, result.error);
+            return false;
+        }
+        block.retain();
+        target_ = target;
+        trampoline_ = tramp;
+        patch_ = chained;
+        relay_ = relay;
+        patch_len_ = patch_len;
+        installed_ = true;
+        if (!result.ok())
+            set_error(out_error, result.error);
+        else
+            set_error(out_error, "chained over existing absolute detour");
+        return true;
+    }
+    if (chain_kind == ExistingDetourKind::e9_near) {
         // A 14-byte FF 25 at the site would overwrite the resume point at +6.
         // Land a 5-byte E9 on a near stub, and publish a trampoline that jumps
         // to the previous detour. That detour already ran the stolen 6 bytes.

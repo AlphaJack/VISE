@@ -1013,7 +1013,67 @@ bool test_win64_e9_chain()
     error.clear();
     CHECK(!non_exec.install(entry, fn_to_void_ptr(&detour_add_100), script_tick, script_tick.size(), &error));
     CHECK(error.find("prologue") != std::string::npos);
+    CHECK(error.find("observed:") != std::string::npos);
     CHECK(!non_exec.installed());
+    CHECK(std::memcmp(entry, planted.data(), planted.size()) == 0);
+
+    // Existing 14-byte FF 25 [rip+0] <u64> + 0x90 NOP padding (WingVIn/PengVIn/VISE style).
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READWRITE));
+    write_abs_jmp(entry, stub);
+    std::memset(entry + 14u, 0x90, script_tick.size() - 14u);
+    std::memcpy(planted.data(), entry, planted.size());
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
+    g_detour_calls = 0;
+    g_prev_calls = 0;
+    g_trampoline = nullptr;
+    InlineHook abs_chain;
+    error.clear();
+    CHECK(abs_chain.install(entry, fn_to_void_ptr(&detour_add_100), script_tick, script_tick.size(), &error));
+    CHECK(error == "chained over existing absolute detour");
+    CHECK(abs_chain.installed());
+    CHECK(std::memcmp(entry + 14u, planted.data() + 14u, script_tick.size() - 14u) == 0);
+    g_trampoline = reinterpret_cast<TargetFn>(abs_chain.trampoline());
+    CHECK(target(5) == 112);
+    CHECK(g_detour_calls == 1 && g_prev_calls == 1);
+    CHECK(abs_chain.uninstall());
+    CHECK(std::memcmp(entry, planted.data(), planted.size()) == 0);
+    g_trampoline = nullptr;
+
+    // Existing 12-byte mov rax, imm64; jmp rax + 0x90 padding.
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READWRITE));
+    entry[0] = 0x48u;
+    entry[1] = 0xB8u;
+    const auto stub_addr = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(stub));
+    std::memcpy(entry + 2u, &stub_addr, sizeof(stub_addr));
+    entry[10] = 0xFFu;
+    entry[11] = 0xE0u;
+    std::memset(entry + 12u, 0x90, script_tick.size() - 12u);
+    std::memcpy(planted.data(), entry, planted.size());
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
+    g_detour_calls = 0;
+    g_prev_calls = 0;
+    InlineHook mov_rax_chain;
+    error.clear();
+    CHECK(mov_rax_chain.install(entry, fn_to_void_ptr(&detour_add_100), script_tick, script_tick.size(), &error));
+    CHECK(error == "chained over existing absolute detour");
+    g_trampoline = reinterpret_cast<TargetFn>(mov_rax_chain.trampoline());
+    CHECK(target(6) == 113);
+    CHECK(g_detour_calls == 1 && g_prev_calls == 1);
+    CHECK(mov_rax_chain.uninstall());
+    CHECK(std::memcmp(entry, planted.data(), planted.size()) == 0);
+    g_trampoline = nullptr;
+
+    // Existing E9 with 0x90 NOP padding at +5.
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READWRITE));
+    plant_script_e9(entry, script_tick, stub, false);
+    entry[5] = 0x90u;
+    std::memcpy(planted.data(), entry, planted.size());
+    CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
+    InlineHook nop_e9;
+    error.clear();
+    CHECK(nop_e9.install(entry, fn_to_void_ptr(&detour_add_100), script_tick, script_tick.size(), &error));
+    CHECK(error == "chained over existing E9 detour");
+    CHECK(nop_e9.uninstall());
     CHECK(std::memcmp(entry, planted.data(), planted.size()) == 0);
     return true;
 }
