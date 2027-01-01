@@ -4280,7 +4280,7 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
         prev_inf_stamina_ || ext.inf_stamina_ped.valid() || prev_never_drown_ || ext.never_drown_ped.valid() ||
         ext.sprint_cap_held || prev_noclip_ || noclip_target_.valid() || ext.noclip_entity.valid() ||
         noclip_force_release_ || noclip_lock_has_tid_ || noclip_locked_ent_.valid() ||
-        noclip_release_ticks_ > 0 || noclip_land_grace_sec_ > 0.0 || prev_low_gravity_ ||
+        noclip_release_ticks_ > 0 || noclip_land_grace_sec_ > 0.0 || prev_super_jump_ || prev_low_gravity_ ||
         ext.no_gravity_ped.valid();
     // All self toggles off and nothing left to undo: no vehicle natives, no
     // foreground query, no GetAsyncKeyState. Those user32 calls stall the
@@ -4640,7 +4640,7 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
 
     // No Gravity & Super Jump (only when on foot and not in noclip).
     // Foreground + Space are user32 calls; skip them unless a jump feature is live.
-    const bool jump_or_grav = st.low_gravity || st.super_jump || prev_low_gravity_ || ext.no_gravity_ped.valid();
+    const bool jump_or_grav = st.low_gravity || st.super_jump || prev_super_jump_ || prev_low_gravity_ || ext.no_gravity_ped.valid();
     if (!jump_or_grav) {
         prev_ped_vel_z_ = 0.0f;
         prev_space_down_ = true;
@@ -4688,6 +4688,7 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
     // Super Jump: set CPlayerInfo+0x14 bit 0x08 AND boost vertical + forward velocity on a genuine
     // jump rising edge (works on both keyboard Space and controller jump buttons, Jason/Lucia/NPCs).
     if (st.super_jump && !in_veh && !st.noclip) {
+        prev_super_jump_ = true;
         (void)scarlett::apply_player_reset_flags(ped, scarlett::kPlayerResetSuperJump);
         const auto vel = get_entity_root_velocity(inv_, ped);
         if (finite_vec3(vel)) {
@@ -4705,6 +4706,10 @@ void Trainer::apply_self_tick(vise::NativeHandle ped, double dt) {
             prev_ped_vel_z_ = vel.z;
         }
     } else {
+        if (prev_super_jump_) {
+            (void)scarlett::clear_player_reset_flags(ped, scarlett::kPlayerResetSuperJump);
+            prev_super_jump_ = false;
+        }
         prev_ped_vel_z_ = 0.0f;
     }
 
@@ -6892,6 +6897,7 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     } else if (prev_explosive_ammo_) {
         const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
         inv_.call<void>(natives::hash::SET_EXPLOSIVE_AMMO_CHEAT, pid, false);
+        (void)scarlett::clear_player_reset_flags(ped, scarlett::kPlayerResetExplosiveAmmo);
         prev_explosive_ammo_ = false;
     }
 
@@ -6904,6 +6910,7 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
     } else if (prev_fire_ammo_) {
         const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
         inv_.call<void>(natives::hash::SET_FORCE_PLAYER_CHEAT_FLAG, pid, false);
+        (void)scarlett::clear_player_reset_flags(ped, scarlett::kPlayerResetFireAmmo);
         prev_fire_ammo_ = false;
     }
 
@@ -12323,6 +12330,8 @@ void Trainer::shutdown_restore() {
     }
     inv_.call<void>(natives::hash::SET_EXPLOSIVE_AMMO_CHEAT, pid, false);
     inv_.call<void>(natives::hash::SET_FORCE_PLAYER_CHEAT_FLAG, pid, false);
+    (void)scarlett::clear_player_reset_flags(ped, scarlett::kPlayerResetExplosiveAmmo |
+        scarlett::kPlayerResetFireAmmo | scarlett::kPlayerResetSuperJump);
     inv_.call<void>(natives::hash::SET_MAX_WANTED_LEVEL, static_cast<int32_t>(kMaxWantedStars));
 
     if (orig_weather_.has_value()) {
@@ -18048,6 +18057,9 @@ MenuPage Trainer::build_weapon_page() {
             enqueue([this, v]() {
                 const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
                 inv_.call<void>(natives::hash::SET_EXPLOSIVE_AMMO_CHEAT, pid, v);
+                if (!v) {
+                    (void)scarlett::clear_player_reset_flags(get_player_ped(), scarlett::kPlayerResetExplosiveAmmo);
+                }
                 prev_explosive_ammo_ = v;
             });
             notify(v ? "Explosive Ammo ON" : "Explosive Ammo OFF");
@@ -18061,6 +18073,9 @@ MenuPage Trainer::build_weapon_page() {
             enqueue([this, v]() {
                 const int32_t pid = inv_.call<int32_t>(natives::hash::PLAYER_ID);
                 inv_.call<void>(natives::hash::SET_FORCE_PLAYER_CHEAT_FLAG, pid, v);
+                if (!v) {
+                    (void)scarlett::clear_player_reset_flags(get_player_ped(), scarlett::kPlayerResetFireAmmo);
+                }
                 prev_fire_ammo_ = v;
             });
             notify(v ? "Fire Ammo ON" : "Fire Ammo OFF");

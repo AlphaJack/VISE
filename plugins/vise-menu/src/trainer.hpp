@@ -1903,6 +1903,7 @@ private:
     // Script-thread-only runtime state.
     bool logged_first_live_tick_ = false;
     bool prev_invisible_ = false;
+    bool prev_super_jump_ = false;
     bool prev_low_gravity_ = false;
     bool prev_noclip_ = false;
     bool prev_god_mode_ = false;

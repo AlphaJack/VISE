@@ -2407,7 +2407,7 @@ bool set_entity_visibility_safe(const natives::Invoker& inv,
     return true;
 }
 
-bool apply_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcept {
+static bool update_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask, bool enable) noexcept {
     if (!ped.valid() || flag_mask == 0u) {
         return false;
     }
@@ -2440,7 +2440,16 @@ bool apply_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcep
     if (!safe_read_cached(player_info + 0x14u, cur, tl_regions.pinfo_read)) {
         return false;
     }
-    return safe_write_cached(player_info + 0x14u, static_cast<uint8_t>(cur | flag_mask), tl_regions.pinfo_write);
+    return safe_write_cached(player_info + 0x14u, static_cast<uint8_t>(
+        enable ? (cur | flag_mask) : (cur & ~flag_mask)), tl_regions.pinfo_write);
+}
+
+bool apply_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcept {
+    return update_player_reset_flags(ped, flag_mask, true);
+}
+
+bool clear_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcept {
+    return update_player_reset_flags(ped, flag_mask, false);
 }
 
 bool set_ped_move_rate_unclamped(vise::NativeHandle ped,

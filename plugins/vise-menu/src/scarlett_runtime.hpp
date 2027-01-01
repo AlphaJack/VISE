@@ -310,6 +310,7 @@ inline constexpr uint8_t kPlayerResetExplosiveMelee = 0x04u;
 inline constexpr uint8_t kPlayerResetSuperJump      = 0x08u;
 
 [[nodiscard]] bool apply_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcept;
+[[nodiscard]] bool clear_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcept;
 
 // Writes ped animation/root-motion move rate directly into CPed move component (+0x1D1C float, +0x1D20 latch)
 // via CPedECS getter 0x04D9F7C0, bypassing SET_PED_MOVE_RATE_OVERRIDE's 1.15f reject guard in 1.0.2.1.
