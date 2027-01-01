@@ -924,8 +924,11 @@ void VISE_CALL bridge_draw_text_ex(void*, float x, float y, const char* text,
 
 uint32_t VISE_CALL bridge_create_canvas(void*, uint32_t width, uint32_t height)
 {
-    if (g_active_overlay == nullptr)
-        return 0u;
+    // An installed DX12 overlay keeps its canvases while it is idle: it cannot draw external ones.
+    if (g_active_overlay == nullptr) {
+        return external_hud_buffer().is_external_active(frame_gen_shared_slots_restored())
+                   ? external_hud_create_canvas(width, height) : 0u;
+    }
     try {
         return g_active_overlay->create_canvas(width, height);
     } catch (...) {
@@ -937,6 +940,8 @@ int VISE_CALL bridge_update_canvas(void*, uint32_t canvas_id,
                                    const uint8_t* rgba, std::size_t byte_len,
                                    uint32_t stride_bytes)
 {
+    if ((canvas_id & kExternalCanvasIdBit) != 0u)
+        return external_hud_update_canvas(canvas_id, rgba, byte_len, stride_bytes) ? 1 : 0;
     if (g_active_overlay == nullptr)
         return 0;
     try {
@@ -950,6 +955,9 @@ int VISE_CALL bridge_draw_canvas(void*, uint32_t canvas_id,
                                  float x, float y, float w, float h,
                                  float r, float g, float b, float a)
 {
+    if (auto* ext = current_external_hud_capture())
+        return external_hud_has_canvas(canvas_id) &&
+                       ext->record_image(canvas_id, x, y, w, h, 0, 0, 1, 1, r, g, b, a) ? 1 : 0;
     if (g_active_overlay == nullptr)
         return 0;
     try {
@@ -961,6 +969,10 @@ int VISE_CALL bridge_draw_canvas(void*, uint32_t canvas_id,
 
 void VISE_CALL bridge_destroy_canvas(void*, uint32_t canvas_id)
 {
+    if ((canvas_id & kExternalCanvasIdBit) != 0u) {
+        external_hud_destroy_canvas(canvas_id);
+        return;
+    }
     if (g_active_overlay == nullptr)
         return;
     try {

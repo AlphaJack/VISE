@@ -65,6 +65,41 @@ void test_external_image_gpu_cache() {
     CHECK(cache.resolve(device.Get(), id) != 0);
 }
 
+void test_external_image_cache_drops_old_canvases() {
+    using namespace vise::core;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    CHECK(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+        nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+    if (!device) return;
+    vise_menu::ExternalHudImagesD3D11 cache;
+    cache.set_reader(&read_test_image);
+    const auto kept = external_hud_create_canvas(4u, 4u);
+    for (int frame = 0; frame < 300; ++frame) {
+        external_hud_begin_canvas_frame();
+        const auto id = external_hud_create_canvas(8u, 8u);
+        CHECK(id != 0u && external_hud_destroy_canvas(id));
+        cache.begin_frame();
+        // Drawn first, so a full cache must not take it from this draw list.
+        const auto texture = cache.resolve(device.Get(), kept);
+        CHECK(texture != 0 && cache.resolve(device.Get(), id) != 0);
+        CHECK(cache.resolve(device.Get(), kept) == texture);
+    }
+    CHECK(cache.resource_count() <= 81u);
+
+    // One draw list may use more canvases than can be live at once.
+    std::vector<uint32_t> many;
+    external_hud_begin_canvas_frame();
+    for (int i = 0; i < 200; ++i) {
+        many.push_back(external_hud_create_canvas(8u, 8u));
+        CHECK(external_hud_destroy_canvas(many.back()));
+    }
+    cache.begin_frame();
+    for (const auto id : many)
+        CHECK(cache.resolve(device.Get(), id) != 0);
+    CHECK(external_hud_destroy_canvas(kept));
+}
+
 void test_worker_exit_callback_runs_once_per_worker() {
     vise_menu::MenuUi ui;
     vise_menu::OverlayD3D11 overlay;
@@ -203,6 +238,16 @@ void test_external_hud_client_and_imgui_render() {
     external_hud_set_asset_roots({asset_dir});
     const uint8_t atlas_pixel[4] = {255,255,255,255};
     CHECK(store_installed_game_atlas(atlas_pixel, 1, 1));
+
+    // An image that finds the store full of canvases loads once they have gone.
+    for (const uint32_t size : {1024u, 128u, 16u, 1u})
+        while (const uint32_t id = external_hud_create_canvas(size, size))
+            external_hud_destroy_canvas(id);
+    CHECK(external_hud_load_image("test.bmp") == 0u);
+    external_hud_begin_canvas_frame();
+    external_hud_begin_canvas_frame();
+    CHECK(external_hud_load_image("test.bmp") != 0u);
+
     ExternalHudCaptureContext cap;
     cap.reset(1920.0f, 1080.0f);
     cap.record_push_clip_rect(10.0f, 10.0f, 600.0f, 400.0f);
@@ -287,6 +332,14 @@ void test_dx12_bridge_and_public_api_external_hud_routing() {
     float vp_h = 0.0f;
     bridge.get_viewport_size(bridge.ctx, &vp_w, &vp_h);
     CHECK(vp_w == 1920.0f && vp_h == 1080.0f);
+
+    // Scripts also make, fill and free canvases outside a capture: at load, on a tick, on unload.
+    const uint32_t canvas = bridge.create_canvas(bridge.ctx, 2u, 1u);
+    const uint8_t canvas_pixels[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(canvas != 0u && external_hud_has_canvas(canvas));
+    CHECK(bridge.update_canvas(bridge.ctx, canvas, canvas_pixels, sizeof(canvas_pixels), 0u) == 1);
+    bridge.destroy_canvas(bridge.ctx, canvas);
+    CHECK(!external_hud_has_canvas(canvas));
 
     const auto asset_dir = std::filesystem::temp_directory_path() / "vise-external-image-test";
     std::filesystem::create_directories(asset_dir);
@@ -501,6 +554,7 @@ int main() {
     test_menu_window_ini();
     test_vise_ini_path_order();
     test_external_image_gpu_cache();
+    test_external_image_cache_drops_old_canvases();
     test_worker_exit_callback_runs_once_per_worker();
     test_no_exit_callback_is_fine();
     test_worker_recovers_window_close();

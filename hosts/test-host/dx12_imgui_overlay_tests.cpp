@@ -16,6 +16,7 @@
 
 #include <vise/dx12_imgui_overlay.hpp>
 #include <vise/external_hud.hpp>
+#include <vise/external_hud_images.hpp>
 #include <vise/overlay_asset_validation.hpp>
 #include <vise/offline_core.hpp>
 #include <vise.hpp>
@@ -1345,6 +1346,21 @@ int run()
         return fail_hr("Dx12ImGuiOverlay::install(true)", hr);
     if (!overlay.installed())
         return fail("overlay reported not installed after install()");
+    {
+        // While the external HUD stands in for an idle overlay, new canvases stay the overlay's,
+        // so they still draw when it presents again.
+        using namespace vise::core;
+        ExternalHudBuffer& hud = external_hud_buffer();
+        const ExternalHudMode mode = hud.mode();
+        hud.set_mode(ExternalHudMode::external_active);
+        const ViseUiDrawBridge bridge = make_imgui_ui_draw_bridge();
+        const uint32_t id = bridge.create_canvas(bridge.ctx, 8u, 8u);
+        const bool external = external_hud_has_canvas(id);
+        bridge.destroy_canvas(bridge.ctx, id);
+        hud.set_mode(mode);
+        if (id == 0u || external)
+            return fail("an installed overlay must own the canvases made while it is idle");
+    }
     if (overlay.stats().imgui_initialized)
         return fail("ImGui should not initialize before Present + ExecuteCommandLists");
 
