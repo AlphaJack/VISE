@@ -159,6 +159,7 @@ max_files = 65536
 | `log_redirects` | `false` | bool | When `true`, logs every individual redirect and stream bind event to `vise.log`. |
 | `log_first_hits` | `true` | bool | Logs the first redirect hit for each overridden path (up to 512 Layer 1 / 1024 Layer 2 unique keys). |
 | `allow_rpf_overrides` | `true` | bool | Allows Layer 1 to redirect `.rpf` paths (such as `mods/g/common.rpf`). Set `false` to skip `.rpf` files in `mods/`. |
+| `allow_unsigned_archives` | `false` | bool | Opt-in. Serves the packages' tints in a rebuilt `common.rpf` and switches the title's archive signature check off in memory (see the `vise-vfs` README, Shared tables). |
 | `max_files` | `65536` | `16` – `524288` | Maximum indexed files per layer. |
 
 ---

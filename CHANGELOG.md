@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Add-on vehicles' tints in a rebuilt `common.rpf`, opt-in (`plugins/vise-vfs/`, #627):** with `allow_unsigned_archives = 1` in `vise-vfs.ini`, the `tints` parts of `packages/<id>/tables/tables.json` are merged into the stock tints list (without its indentation, so the items fit in its size), and `common.rpf` is rebuilt once at startup with that list (`src/rpf9_write.hpp`: everything else kept in place, the list stored after the archive's end, the TOC in the clear) into `mods/.vise_cache/archives/g/common.rpf`, served as `g:/common.rpf`. Once the scan has indexed it, `vise_core.dll` switches the archive signature check off in memory at the one place with the bytes s21carloader switches off (`vise_core_archive_signature_check_off_v1`, written with the core's patcher). `vise_table_merge.dll` gets `vise_table_merge_run_v3` (`VISE_TABLE_MERGE_ABI_VERSION_3`: the v2 request with `tints_mode` and `tints_archive_utf8`). Off by default: the tints parts are skipped with one log line, as before.
+
 ## [1.2.6] - 2027-01-01
 
 [Full release notes](docs/releases/v1.2.6.md)

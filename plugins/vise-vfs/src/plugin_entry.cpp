@@ -65,11 +65,13 @@ extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -279,13 +281,21 @@ struct VfsRuntime {
     // Stock entries under new keys (packages/<id>/entries/), written by the helper to
     // mods/.vise_cache/entries/addon/ and served as the next package stream root.
     bool entries_served = false;
+    // common.rpf rebuilt by the helper with the packages' tints (allow_unsigned_archives), in
+    // mods/.vise_cache/archives/g/ and served as the first package overrides root. Built
+    // at the initial scan only: the title keeps the archive open. Title thread only.
+    std::filesystem::path archive_root{};
+    std::uint64_t archive_tints_hash = 0u;
 #ifdef _WIN32
     HMODULE table_merge_dll = nullptr;
     vise_table_merge_run_v1_fn table_merge_run_fn = nullptr;
     // Null with a helper from before vise_table_merge_run_v2: no stock entries then.
     vise_table_merge_run_v2_fn table_merge_run_v2_fn = nullptr;
+    // Null with a helper from before vise_table_merge_run_v3: no tints then.
+    vise_table_merge_run_v3_fn table_merge_run_v3_fn = nullptr;
     bool table_merge_dll_missing_logged = false;
     bool table_merge_v2_missing_logged = false;
+    bool table_merge_v3_missing_logged = false;
 #endif
     vise_vfs::VfsConfig config{};
     vise_vfs::VfsIndex index{};
@@ -1042,9 +1052,116 @@ vise_table_merge_run_v1_fn resolve_table_merge_helper(VfsRuntime& rt) {
     rt.table_merge_run_fn = fn;
     rt.table_merge_run_v2_fn = reinterpret_cast<vise_table_merge_run_v2_fn>(
         GetProcAddress(mod, "vise_table_merge_run_v2"));
+    rt.table_merge_run_v3_fn = reinterpret_cast<vise_table_merge_run_v3_fn>(
+        GetProcAddress(mod, "vise_table_merge_run_v3"));
     return fn;
 }
+
+// One line when the tints are asked for and the helper has no vise_table_merge_run_v3.
+void log_no_tints_helper(VfsRuntime& rt) {
+    if (rt.config.allow_unsigned_archives && !rt.table_merge_v3_missing_logged) {
+        rt.table_merge_v3_missing_logged = true;
+        log_msg(rt.host, VISE_LOG_WARN,
+                "[vise-vfs] tints: vise_table_merge.dll has no vise_table_merge_run_v3 export (an older helper); "
+                "the tints are not served");
+    }
+}
+
+// Asks vise_core to switch the title's archive signature check off in memory
+// (vise_core_archive_signature_check_off_v1): the core finds it by its bytes and
+// patches it with its own patcher. `where` gives its RVA, `why` why it stays on.
+bool signature_check_off(std::string& why, std::string& where) {
+    using CheckOffFn = int(VISE_CALL*)(char* out_detail, uint32_t cap);
+    HMODULE core = GetModuleHandleW(L"vise_core.dll");
+    FARPROC proc = core != nullptr ? GetProcAddress(core, "vise_core_archive_signature_check_off_v1") : nullptr;
+    if (proc == nullptr) {
+        why = "vise_core.dll has no vise_core_archive_signature_check_off_v1 export";
+        return false;
+    }
+    CheckOffFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(proc));
+    std::memcpy(&fn, &proc, sizeof(fn));
+    char detail[256] = {};
+    const bool off = fn(detail, static_cast<uint32_t>(sizeof detail)) != 0;
+    (off ? where : why) = detail;
+    return off;
+}
 #endif
+
+// Where the helper writes common.rpf rebuilt with the tints: <root>/g/common.rpf.
+std::filesystem::path archives_dir(const VfsRuntime& rt) {
+    return rt.mods_dir / ".vise_cache" / "archives";
+}
+
+// What the helper does with the packages' tints in this scan (VISE_TABLE_MERGE_TINTS_*):
+// common.rpf is rebuilt at the initial scan only; a Rescan builds the list to compare.
+int32_t tints_mode(const VfsRuntime& rt, bool initial) {
+    if (!rt.config.allow_unsigned_archives) {
+        return VISE_TABLE_MERGE_TINTS_SKIP;
+    }
+    return initial && rt.config.allow_rpf_overrides ? VISE_TABLE_MERGE_TINTS_ARCHIVE : VISE_TABLE_MERGE_TINTS_HASH;
+}
+
+// Whether mods/.vise_cache, archives or g (where the rebuilt common.rpf goes) is a link:
+// then nothing there is removed.
+bool archives_linked(const VfsRuntime& rt) {
+    const std::filesystem::path g = archives_dir(rt) / "g";
+    return vise::mod_package::is_link_or_reparse_point(g.parent_path().parent_path()) ||
+           vise::mod_package::is_link_or_reparse_point(g.parent_path()) ||
+           vise::mod_package::is_link_or_reparse_point(g);
+}
+
+// After the helper ran: at the initial scan, the rebuilt common.rpf's folder becomes a
+// package overrides root (confirm_tints_archive keeps it once the scan indexed it and
+// the archive signature check is off); at a Rescan, a log line when the tints changed.
+void serve_tints_archive(VfsRuntime& rt, const char* label, bool initial, bool built, bool written,
+                         std::uint64_t hash) {
+    const std::string tag = std::string("[vise-vfs] tints (") + label + "): ";
+    if (!initial) {
+        if (hash != rt.archive_tints_hash) {
+            log_msg(rt.host, VISE_LOG_WARN,
+                    tag + "the tints changed; common.rpf is rebuilt at startup only, so they apply after a restart");
+        }
+        return;
+    }
+    const std::filesystem::path file = archives_dir(rt) / "g" / "common.rpf";
+    rt.archive_root.clear();
+    // The tints seen at startup, served or not: a Rescan warns only when they change.
+    rt.archive_tints_hash = hash;
+    std::error_code ec;
+    // Through a link in mods/.vise_cache/archives/g or above it, nothing is removed.
+    const bool linked = archives_linked(rt);
+    const auto remove_file = [&] {
+        if (!linked) {
+            std::filesystem::remove(file, ec);
+        }
+    };
+    const auto not_served = [&](const std::string& why) {
+        log_msg(rt.host, VISE_LOG_WARN, tag + why + "; the tints are not served");
+        remove_file();
+    };
+    if (!written) {
+        if (built && rt.config.allow_unsigned_archives && !rt.config.allow_rpf_overrides) {
+            not_served("allow_rpf_overrides is off, so a rebuilt common.rpf cannot be served");
+            return;
+        }
+        // The helper logged why when it could not write it.
+        remove_file();
+        return;
+    }
+    // A loose mods/g/common.rpf (a file, not a link: the scan skips links) comes first in
+    // Layer 1, so the title would not load the rebuilt one: the check stays on.
+    if (const std::filesystem::path loose = rt.mods_dir / "g" / "common.rpf";
+        std::filesystem::is_regular_file(loose, ec) && !vise::mod_package::is_link_or_reparse_point(loose)) {
+        not_served("a loose mods/g/common.rpf replaces it");
+        return;
+    }
+#ifdef _WIN32
+    rt.archive_root = archives_dir(rt);
+#else
+    not_served("the archive signature check is switched off on Windows only");
+#endif
+}
 
 // Merges the packages' shared-table contributions into copies of the stock entries,
 // read from the title's own archives via the companion vise_table_merge.dll helper,
@@ -1077,10 +1194,14 @@ std::vector<vise_table_merge_pkg_v1> package_views(const std::vector<PackageTabl
     return views;
 }
 
-// The package overrides roots, the merged tables' Layer 1 root first when it serves any.
+// The package overrides roots: the rebuilt common.rpf's folder first when it is served,
+// then the merged tables' Layer 1 root when it serves any.
 std::vector<std::filesystem::path> override_roots(const VfsRuntime& rt,
                                                   const std::vector<std::filesystem::path>& roots) {
     std::vector<std::filesystem::path> out;
+    if (!rt.archive_root.empty()) {
+        out.push_back(rt.archive_root);
+    }
     if (rt.table_paths_served) {
         out.push_back(table_paths_dir(rt));
     }
@@ -1088,7 +1209,8 @@ std::vector<std::filesystem::path> override_roots(const VfsRuntime& rt,
     return out;
 }
 
-std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfsRoots& roots, const char* label) {
+std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfsRoots& roots, const char* label,
+                                                bool initial) {
     std::vector<std::filesystem::path> stream = roots.stream;
     const std::filesystem::path out_dir = rt.mods_dir / ".vise_cache" / "tables";
     const std::filesystem::path paths_dir = table_paths_dir(rt);
@@ -1107,6 +1229,7 @@ std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfs
         rt.tables_served = false;
         rt.table_paths_served = false;
         rt.entries_served = false;
+        serve_tints_archive(rt, label, initial, false, false, 0u);
         return stream;
     }
 
@@ -1126,6 +1249,7 @@ std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfs
         rt.tables_served = false;
         rt.table_paths_served = false;
         rt.entries_served = false;
+        serve_tints_archive(rt, label, initial, false, false, 0u);
         return stream;
     }
 
@@ -1139,32 +1263,56 @@ std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfs
         const std::string entries_out_u8 = path_to_utf8(entries_out_dir);
         std::vector<std::string> entry_storage;
         const std::vector<vise_table_merge_pkg_v1> entry_views = package_views(roots.entries, entry_storage);
+        const std::string archive_u8 = path_to_utf8(archives_dir(rt) / "g" / "common.rpf");
 
-        vise_table_merge_request_v2 req{};
-        req.struct_size = sizeof(req);
-        req.abi_version = VISE_TABLE_MERGE_ABI_VERSION_2;
-        req.title_root_utf8 = title_root_u8.c_str();
-        req.out_dir_utf8 = out_dir_u8.c_str();
-        req.table_paths_dir_utf8 = paths_dir_u8.c_str();
-        req.label_utf8 = label;
-        req.packages = pkg_views.empty() ? nullptr : pkg_views.data();
-        req.package_count = pkg_views.size();
-        req.enable_table_merge = rt.config.enable_table_merge ? 1 : 0;
-        req.had_tables_served = had_any ? 1 : 0;
-        req.log_fn = &on_table_merge_log;
-        req.log_user = &rt;
-        req.entry_packages = entry_views.empty() ? nullptr : entry_views.data();
-        req.entry_package_count = entry_views.size();
-        req.entries_out_dir_utf8 = entries_out_u8.c_str();
-        req.enable_stock_entries = rt.config.enable_stock_entries ? 1 : 0;
-        req.had_entries_served = rt.entries_served ? 1 : 0;
+        // The v2 fields, shared by the v2 and v3 requests (same names, same order).
+        const auto fill = [&](auto& req) {
+            req.struct_size = sizeof(req);
+            req.title_root_utf8 = title_root_u8.c_str();
+            req.out_dir_utf8 = out_dir_u8.c_str();
+            req.table_paths_dir_utf8 = paths_dir_u8.c_str();
+            req.label_utf8 = label;
+            req.packages = pkg_views.empty() ? nullptr : pkg_views.data();
+            req.package_count = pkg_views.size();
+            req.enable_table_merge = rt.config.enable_table_merge ? 1 : 0;
+            req.had_tables_served = had_any ? 1 : 0;
+            req.log_fn = &on_table_merge_log;
+            req.log_user = &rt;
+            req.entry_packages = entry_views.empty() ? nullptr : entry_views.data();
+            req.entry_package_count = entry_views.size();
+            req.entries_out_dir_utf8 = entries_out_u8.c_str();
+            req.enable_stock_entries = rt.config.enable_stock_entries ? 1 : 0;
+            req.had_entries_served = rt.entries_served ? 1 : 0;
+        };
+        if (rt.table_merge_run_v3_fn != nullptr) {
+            vise_table_merge_request_v3 req{};
+            fill(req);
+            req.abi_version = VISE_TABLE_MERGE_ABI_VERSION_3;
+            req.tints_mode = tints_mode(rt, initial);
+            req.tints_archive_utf8 = archive_u8.c_str();
 
-        vise_table_merge_result_v2 res{};
-        res.struct_size = sizeof(res);
-        const int32_t ok = rt.table_merge_run_v2_fn(&req, &res);
-        rt.tables_served = (ok != 0 && res.tables_served != 0);
-        rt.table_paths_served = (ok != 0 && res.table_paths_served != 0);
-        rt.entries_served = (ok != 0 && res.entries_served != 0);
+            vise_table_merge_result_v3 res{};
+            res.struct_size = sizeof(res);
+            const int32_t ok = rt.table_merge_run_v3_fn(&req, &res);
+            rt.tables_served = (ok != 0 && res.tables_served != 0);
+            rt.table_paths_served = (ok != 0 && res.table_paths_served != 0);
+            rt.entries_served = (ok != 0 && res.entries_served != 0);
+            serve_tints_archive(rt, label, initial, ok != 0 && res.tints_built != 0,
+                                ok != 0 && res.tints_archive_written != 0, ok != 0 ? res.tints_hash : 0u);
+        } else {
+            log_no_tints_helper(rt);
+            vise_table_merge_request_v2 req{};
+            fill(req);
+            req.abi_version = VISE_TABLE_MERGE_ABI_VERSION_2;
+
+            vise_table_merge_result_v2 res{};
+            res.struct_size = sizeof(res);
+            const int32_t ok = rt.table_merge_run_v2_fn(&req, &res);
+            rt.tables_served = (ok != 0 && res.tables_served != 0);
+            rt.table_paths_served = (ok != 0 && res.table_paths_served != 0);
+            rt.entries_served = (ok != 0 && res.entries_served != 0);
+            serve_tints_archive(rt, label, initial, false, false, 0u);
+        }
     } else {
         if (want_entries && !rt.table_merge_v2_missing_logged) {
             rt.table_merge_v2_missing_logged = true;
@@ -1172,6 +1320,7 @@ std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfs
                     "[vise-vfs] stock entries: vise_table_merge.dll has no vise_table_merge_run_v2 export (an older "
                     "helper); none served");
         }
+        log_no_tints_helper(rt);
         vise_table_merge_request_v1 req{};
         req.struct_size = sizeof(req);
         req.abi_version = VISE_TABLE_MERGE_ABI_VERSION;
@@ -1192,11 +1341,13 @@ std::vector<std::filesystem::path> merge_tables(VfsRuntime& rt, const PackageVfs
         rt.tables_served = (ok != 0 && res.tables_served != 0);
         rt.table_paths_served = (ok != 0 && res.table_paths_served != 0);
         rt.entries_served = false;
+        serve_tints_archive(rt, label, initial, false, false, 0u);
     }
 #else
     rt.tables_served = false;
     rt.table_paths_served = false;
     rt.entries_served = false;
+    serve_tints_archive(rt, label, initial, false, false, 0u);
 #endif
 
     // The stock entries under new keys come next: before the packages' own stream folders,
@@ -1975,7 +2126,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         rt->last_map_types_not_ready.clear();
         const auto pkg_roots = collect_package_vfs_roots(*rt);
         rt->pkg_patch_roots = pkg_roots.patches;
-        rt->pkg_stream_roots = merge_tables(*rt, pkg_roots, "hot-rescan");
+        rt->pkg_stream_roots = merge_tables(*rt, pkg_roots, "hot-rescan", false);
         const auto st = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, override_roots(*rt, pkg_roots.overrides));
         format_scan_summary(*rt, st, "hot-rescan");
@@ -2079,6 +2230,44 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     }
     log_streaming_pool_headroom_once(*rt);
     publish_anim_catalog(*rt);
+}
+
+// After the initial scan: the rebuilt common.rpf is served only when the scan indexed it
+// as g:/common.rpf (the VFS on, max_files not reached) and the archive signature check
+// is then off. Otherwise its root is dropped, with one line; returns true when the scan
+// had indexed it, so the caller scans again without it.
+bool confirm_tints_archive(VfsRuntime& rt, const char* label) {
+    if (rt.archive_root.empty()) {
+        return false;
+    }
+    const std::string tag = std::string("[vise-vfs] tints (") + label + "): ";
+    const std::filesystem::path file = rt.archive_root / "g" / "common.rpf";
+    std::error_code ec;
+    std::string local;
+    const bool indexed = rt.index.resolve("g:/common.rpf", local) &&
+                         std::filesystem::equivalent(file, utf8_to_path(local), ec) && !ec;
+    std::string why;
+    if (!indexed) {
+        why = "the scan did not index it as g:/common.rpf (the VFS is off or max_files was reached)";
+    } else {
+#ifdef _WIN32
+        std::string where;
+        if (signature_check_off(why, where)) {
+            log_msg(rt.host, VISE_LOG_WARN,
+                    tag + "common.rpf served as g:/common.rpf; archive signature check off in memory (" + where + ")");
+            return false;
+        }
+        why = "the archive signature check could not be switched off (" + why + ")";
+#else
+        why = "the archive signature check is switched off on Windows only";
+#endif
+    }
+    log_msg(rt.host, VISE_LOG_WARN, tag + why + "; the tints are not served");
+    rt.archive_root.clear();
+    if (!archives_linked(rt)) {
+        std::filesystem::remove(file, ec);
+    }
+    return indexed;
 }
 
 bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
@@ -2186,10 +2375,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 
         const auto pkg_roots = collect_package_vfs_roots(*rt);
         rt->pkg_patch_roots = pkg_roots.patches;
-        rt->pkg_stream_roots = merge_tables(*rt, pkg_roots, "initial scan");
+        rt->pkg_stream_roots = merge_tables(*rt, pkg_roots, "initial scan", true);
 
-        const auto scan_stats = rt->index.scan(
+        auto scan_stats = rt->index.scan(
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, override_roots(*rt, pkg_roots.overrides));
+        if (confirm_tints_archive(*rt, "initial scan")) {
+            scan_stats = rt->index.scan(rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides,
+                                        override_roots(*rt, pkg_roots.overrides));
+        }
         format_scan_summary(*rt, scan_stats, "initial scan");
         scan_xml_patches(*rt, rt->pkg_patch_roots);
         vise_vfs::range_reads::set_log(&on_range_log, rt.get());

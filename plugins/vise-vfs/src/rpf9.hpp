@@ -1234,6 +1234,9 @@ public:
         return loose(*e, ar->read(&keys(), *e, limit));
     }
 
+    // The executable's keys, read once.
+    [[nodiscard]] ExeKeys& exe_keys() { return keys(); }
+
 private:
     ExeKeys& keys() {
         if (!keys_) {

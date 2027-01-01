@@ -1,10 +1,15 @@
 #define VISE_TABLE_MERGE_EXPORTS 1
 #include "vise_table_merge_abi.h"
 #include "stock_entries.hpp"
+#include "rpf9_write.hpp"
 #include "table_merge.hpp"
 
+#include <vise/mod_package.hpp>
+
+#include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,7 +48,7 @@ bool has_title_exe(const std::filesystem::path& dir) {
            std::filesystem::is_regular_file(dir / vise_vfs::rpf9::Title::kExeName, ec);
 }
 
-// One run's request, from a v1 or a v2 struct. The v2 fields are empty for a v1 request.
+// One run's request, from a v1, v2 or v3 struct. The fields a version lacks are empty.
 struct Run {
     std::filesystem::path title_root{};
     std::filesystem::path out_dir{};
@@ -58,6 +63,8 @@ struct Run {
     std::filesystem::path entries_out_dir{};
     bool enable_stock_entries = false;
     bool had_entries_served = false;
+    int32_t tints_mode = VISE_TABLE_MERGE_TINTS_SKIP;
+    std::filesystem::path tints_archive{};
 };
 
 struct Outcome {
@@ -65,6 +72,9 @@ struct Outcome {
     bool table_paths_served = false;
     bool published_ok = false;
     bool entries_served = false;
+    bool tints_built = false;
+    bool tints_archive_written = false;
+    std::uint64_t tints_hash = 0u;
 };
 
 void emit_log(const Run& run, int32_t level, const std::string& msg) {
@@ -201,6 +211,74 @@ bool serve_stock_entries(const Run& run, CachedStockState& state, std::unique_pt
     return !built.empty();
 }
 
+// FNV-1a (64-bit) of `d`: whether a Rescan's tints differ from the ones served.
+std::uint64_t fnv64(const std::vector<std::uint8_t>& d) noexcept {
+    std::uint64_t h = 0xcbf29ce484222325ull;
+    for (const std::uint8_t b : d) {
+        h = (h ^ b) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+// The game folder's common.rpf with `tints` in place of its list (rpf9_write.hpp), written
+// to run.tints_archive. Returns false, with one log line, when it is not written.
+bool write_tints_archive(const Run& run, std::unique_ptr<vise_vfs::rpf9::Title>& title,
+                         const tmg::TintsBuild& tints) {
+    namespace rpf = vise_vfs::rpf9;
+    const std::string tag = std::string("[vise-vfs] tints (") + run.label + "): ";
+    const std::filesystem::path& file = run.tints_archive;
+    std::error_code ec;
+    // mods/.vise_cache, archives and g: through a link, nothing is written nor removed.
+    if (vise::mod_package::is_link_or_reparse_point(file.parent_path().parent_path().parent_path()) ||
+        vise::mod_package::is_link_or_reparse_point(file.parent_path().parent_path()) ||
+        vise::mod_package::is_link_or_reparse_point(file.parent_path())) {
+        emit_log(run, 1, tag + "mods/.vise_cache/archives/g or a folder above it is a link; the tints are not served");
+        return false;
+    }
+    const auto not_written = [&](const std::string& why) {
+        emit_log(run, 1, tag + why + "; the tints are not served");
+        std::filesystem::remove(file, ec);
+        return false;
+    };
+    const tmg::TableInfo& info = *tmg::find_table(tmg::Kind::Tints);
+    std::vector<std::uint8_t> rebuilt;
+    try {
+        if (!title) {
+            title = std::make_unique<rpf::Title>(run.title_root);
+        }
+        const std::filesystem::path stock = run.title_root / std::string(info.archive);
+        const auto size = std::filesystem::file_size(stock, ec);
+        if (ec || size > (std::uint64_t{256} << 20u)) {
+            throw rpf::Error("no common.rpf of at most 256 MiB in the game folder");
+        }
+        const std::vector<std::uint8_t> whole = rpf::file_reader(stock)(0u, static_cast<std::size_t>(size));
+        rebuilt = rpf::replace_entry(&title->exe_keys(), whole, info.entry, tints.bytes);
+    } catch (const std::exception& ex) {
+        return not_written(std::string("cannot rebuild common.rpf (") + ex.what() + ")");
+    }
+    std::filesystem::create_directories(file.parent_path(), ec);
+    std::filesystem::path tmp = file;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(rebuilt.data()), static_cast<std::streamsize>(rebuilt.size()));
+        out.close();
+        if (!out) {
+            std::filesystem::remove(tmp, ec);
+            return not_written("cannot write mods/.vise_cache/archives/g/common.rpf");
+        }
+    }
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return not_written("cannot write mods/.vise_cache/archives/g/common.rpf");
+    }
+    emit_log(run, 0,
+             tag + "common.rpf rebuilt with the tints of " + tints.packages + " (" + std::to_string(rebuilt.size()) +
+                 " bytes)");
+    return true;
+}
+
 Outcome run_merge(const Run& run, bool with_entries) {
     std::vector<tmg::BuiltEntry> built;
     tmg::LoadReport report;
@@ -218,7 +296,8 @@ Outcome run_merge(const Run& run, bool with_entries) {
     if (run.enable_table_merge && !run.tables.empty()) {
         log_stock_source(run, state, "table merge");
         try {
-            built = tmg::load(run.tables, stock_reader(run, state, title, true), report);
+            built = tmg::load(run.tables, stock_reader(run, state, title, true), report,
+                              run.tints_mode != VISE_TABLE_MERGE_TINTS_SKIP);
         } catch (const std::exception& ex) {
             emit_log(run, 1,
                      std::string("[vise-vfs] table merge (") + run.label + "): failed (" + ex.what() +
@@ -275,6 +354,13 @@ Outcome run_merge(const Run& run, bool with_entries) {
     out.published_ok = published;
     if (with_entries && !run.entries_out_dir.empty()) {
         out.entries_served = serve_stock_entries(run, state, title, out.published_ok);
+    }
+    if (report.tints) {
+        out.tints_built = true;
+        out.tints_hash = fnv64(report.tints->bytes);
+        if (run.tints_mode == VISE_TABLE_MERGE_TINTS_ARCHIVE && !run.tints_archive.empty()) {
+            out.tints_archive_written = write_tints_archive(run, title, *report.tints);
+        }
     }
     return out;
 }
@@ -336,5 +422,42 @@ extern "C" VISE_TMG_API int32_t VISE_TMG_CALL vise_table_merge_run_v2(
     out_result->table_paths_served = out.table_paths_served ? 1 : 0;
     out_result->published_ok = out.published_ok ? 1 : 0;
     out_result->entries_served = out.entries_served ? 1 : 0;
+    return 1;
+}
+
+extern "C" VISE_TMG_API int32_t VISE_TMG_CALL vise_table_merge_run_v3(
+    const vise_table_merge_request_v3* request,
+    vise_table_merge_result_v3* out_result) {
+    if (request == nullptr || out_result == nullptr ||
+        request->struct_size < sizeof(vise_table_merge_request_v3) ||
+        request->abi_version != VISE_TABLE_MERGE_ABI_VERSION_3 ||
+        out_result->struct_size < sizeof(vise_table_merge_result_v3)) {
+        return 0;
+    }
+
+    out_result->tables_served = 0;
+    out_result->table_paths_served = 0;
+    out_result->published_ok = 0;
+    out_result->entries_served = 0;
+    out_result->tints_built = 0;
+    out_result->tints_archive_written = 0;
+    out_result->tints_hash = 0u;
+
+    Run run = run_from(*request);
+    run.entries = package_list(request->entry_packages, request->entry_package_count);
+    run.entries_out_dir = path_from_utf8(request->entries_out_dir_utf8);
+    run.enable_stock_entries = request->enable_stock_entries != 0;
+    run.had_entries_served = request->had_entries_served != 0;
+    run.tints_mode = request->tints_mode;
+    run.tints_archive = path_from_utf8(request->tints_archive_utf8);
+
+    const Outcome out = run_merge(run, true);
+    out_result->tables_served = out.tables_served ? 1 : 0;
+    out_result->table_paths_served = out.table_paths_served ? 1 : 0;
+    out_result->published_ok = out.published_ok ? 1 : 0;
+    out_result->entries_served = out.entries_served ? 1 : 0;
+    out_result->tints_built = out.tints_built ? 1 : 0;
+    out_result->tints_archive_written = out.tints_archive_written ? 1 : 0;
+    out_result->tints_hash = out.tints_hash;
     return 1;
 }

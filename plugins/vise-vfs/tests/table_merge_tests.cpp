@@ -1484,6 +1484,64 @@ void test_served_over_named_copy() {
     std::filesystem::remove_all(root, ec);
 }
 
+// The tints list: built only when asked (allow_unsigned_archives), given in the report.
+void test_load_tints() {
+    const auto root = make_root("tints");
+    std::string stock_text = "<x>\r\n  <data>\r\n";
+    for (int i = 0; i < 8; ++i) {
+        stock_text += "    <Item>a</Item>\r\n";
+    }
+    stock_text += "  </data>\r\n</x>\r\n";
+    const Bytes stock = text(stock_text);
+    const tmg::TableInfo* t = tmg::find_table(tmg::Kind::Tints);
+    const tmg::StockRef tints_ref{std::string(t->archive), t->nested, t->entry};
+    std::string stock_ext;
+    const tmg::StockReader reader = [&](const tmg::StockRef& ref, Bytes& loose, std::string& ext, std::string& why) {
+        if (ref == tints_ref) {
+            loose = stock;
+            ext = stock_ext;
+            return true;
+        }
+        why = "no such entry";
+        return false;
+    };
+    const auto a = root / "packages" / "aaa" / "tables";
+    write_text(a / "tables.json", R"({"schema":"vise.table_merge.v1","parts":[{"table":"tints","data":"c.xml"}]})");
+    write_text(a / "c.xml", "<Item>c</Item>\r\n");
+    const auto b = root / "packages" / "bbb" / "tables";
+    write_text(b / "tables.json", R"({"schema":"vise.table_merge.v1",
+        "parts":[{"table":"tints","data":"bad.xml"},{"table":"tints","data":"d.xml"}]})");
+    write_text(b / "bad.xml", "<Item>e</Item>junk");
+    write_text(b / "d.xml", "<Item>d</Item>\r\n");
+    const std::vector<tmg::PackageTables> order{{"aaa", a}, {"bbb", b}};
+
+    tmg::LoadReport off;
+    const auto none = tmg::load(order, reader, off);
+    check(none.empty() && !off.tints && off.skipped == 3u, "tints not built unless asked");
+
+    tmg::LoadReport on;
+    const auto built = tmg::load(order, reader, on, true);
+    for (const std::string& line : on.messages) {
+        std::printf("  note: %s\n", line.c_str());
+    }
+    check(built.empty() && on.tints.has_value(), "tints given in the report, not served as an entry");
+    if (on.tints) {
+        const std::string out(on.tints->bytes.begin(), on.tints->bytes.end());
+        check(out.find("\n<Item>a</Item>\r\n<Item>c</Item>\r\n<Item>d</Item>\r\n</data>") != std::string::npos &&
+                  on.tints->bytes.size() <= stock.size() && on.tints->packages == "aaa, bbb",
+              "tints items after the last one, in the stock list's size");
+    }
+    check(on.applied == 2u && on.skipped == 1u, "a part that is not a list of items skipped");
+
+    stock_ext = "zmt";
+    tmg::LoadReport typed;
+    (void)tmg::load(order, reader, typed, true);
+    check(!typed.tints && typed.skipped == 3u, "a typed stock entry is not the tints list");
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1502,6 +1560,7 @@ int main() {
     test_load_clones();
     test_stock_entries();
     test_served_over_named_copy();
+    test_load_tints();
     std::printf("vise_vfs_table_merge_tests: %d passed, %d failed\n", g_passes, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

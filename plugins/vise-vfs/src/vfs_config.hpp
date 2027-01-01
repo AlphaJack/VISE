@@ -25,6 +25,9 @@ struct VfsConfig {
     bool enable_table_merge = true;
     // packages/<id>/entries/: stock entries served as new assets under new keys.
     bool enable_stock_entries = true;
+    // Opt-in: rebuild common.rpf with the packages' tints and switch the title's archive
+    // signature check off in memory, so the rebuilt archive loads.
+    bool allow_unsigned_archives = false;
     // Opt-in. When false the fiDevice detour does a single relaxed atomic load.
     bool log_meta_paths = false;
     std::string mods_dir = "mods";
@@ -272,6 +275,8 @@ inline VfsConfig parse_config_text(std::string_view text) {
             cfg.enable_table_merge = detail::parse_bool(val, cfg.enable_table_merge);
         } else if (key == "enable_stock_entries") {
             cfg.enable_stock_entries = detail::parse_bool(val, cfg.enable_stock_entries);
+        } else if (key == "allow_unsigned_archives") {
+            cfg.allow_unsigned_archives = detail::parse_bool(val, cfg.allow_unsigned_archives);
         } else if (key == "log_meta_paths") {
             cfg.log_meta_paths = detail::parse_bool(val, cfg.log_meta_paths);
         } else if (key == "mods_dir") {

@@ -2559,6 +2559,12 @@ struct BuiltEntry {
     [[nodiscard]] bool by_path() const { return served.find('/') != std::string::npos; }
 };
 
+// The tints list with the packages' items, for the rebuilt common.rpf.
+struct TintsBuild {
+    Bytes bytes;
+    std::string packages;  // "aaa, bbb"
+};
+
 struct LoadReport {
     std::size_t manifests = 0u;
     std::size_t bad_manifests = 0u;
@@ -2568,6 +2574,7 @@ struct LoadReport {
     std::vector<std::string> messages;  // one per skip
     std::vector<std::string> built;     // one per merged entry
     std::size_t dropped_messages = 0u;
+    std::optional<TintsBuild> tints;    // only when load() is asked to build it
 
     void note(std::string message) {
         if (messages.size() < kMaxMessages) {
@@ -2691,8 +2698,11 @@ inline std::string StockRef::describe() const {
 // A manifest that does not parse is skipped whole; a contribution that cannot be read or
 // does not fit its stock entry is skipped alone, with one message. An entry with nothing
 // left to change is not served.
+// With `build_tints`, the tints list (an untyped entry of common.rpf that no stream root
+// can serve) is built too and given in `report.tints`, not in the result.
 [[nodiscard]] inline std::vector<BuiltEntry> load(const std::vector<PackageTables>& packages,
-                                                  const StockReader& stock_reader, LoadReport& report) {
+                                                  const StockReader& stock_reader, LoadReport& report,
+                                                  bool build_tints = false) {
     using namespace detail;
     std::map<std::uint64_t, Target> targets;
     const auto target_for = [&targets](const TableInfo& t) -> Target& {
@@ -2808,8 +2818,78 @@ inline std::string StockRef::describe() const {
         if (info != nullptr && info->kind == Kind::Tints) {
             // An entry of common.rpf with no type: no entry number reaches it through
             // Layer 2, and serving it means rebuilding common.rpf (see the README).
-            skip_all("the tints list is an untyped entry of common.rpf, not a streaming entry; vise-vfs does not "
-                     "serve it");
+            label = label_of("");
+            if (!build_tints) {
+                skip_all("the tints list is an untyped entry of common.rpf, not a streaming entry; vise-vfs serves it "
+                         "only in a rebuilt common.rpf (allow_unsigned_archives)");
+                continue;
+            }
+            Bytes own;
+            std::string why;
+            std::string own_ext;
+            if (!stock_reader || !stock_reader(t.ref, own, own_ext, why)) {
+                skip_all("cannot read the stock entry from " + t.ref.describe() + " (" +
+                         (why.empty() ? std::string("no title archives") : why) + ")");
+                continue;
+            }
+            if (!own_ext.empty()) {
+                skip_all("the stock entry in " + t.ref.describe() + " is a ." + own_ext +
+                         " entry, not the untyped tints list");
+                continue;
+            }
+            Bytes cur = own;
+            std::vector<std::string> from;
+            std::size_t used = 0u;
+            for (const Contribution& d : t.diffs) {
+                try {
+                    diff_check(d.bytes, own);
+                    diff_overlay(d.bytes, cur);
+                    from.push_back(d.package);
+                    ++used;
+                } catch (const std::exception& ex) {
+                    ++report.skipped;
+                    report.note(d.label + ": " + ex.what() + "; skipped");
+                }
+            }
+            std::vector<Bytes> items;
+            std::vector<std::string> item_from;
+            for (const Contribution& part : t.parts) {
+                try {
+                    // A part is one or more items: <Item>...</Item>.
+                    constexpr std::string_view kHead = "<data>";
+                    Bytes probe(kHead.begin(), kHead.end());
+                    probe.insert(probe.end(), part.bytes.begin(), part.bytes.end());
+                    const std::size_t end = vc::last_item_end(probe);
+                    for (std::size_t i = end; i < probe.size(); ++i) {
+                        detail::ensure(probe[i] == ' ' || probe[i] == '\t' || probe[i] == '\r' || probe[i] == '\n',
+                                       "not a list of <Item> elements");
+                    }
+                    items.push_back(part.bytes);
+                    item_from.push_back(part.package);
+                } catch (const std::exception& ex) {
+                    ++report.skipped;
+                    report.note(part.label + ": " + ex.what() + "; skipped");
+                }
+            }
+            if (!items.empty()) {
+                try {
+                    const std::size_t before = cur.size();
+                    // The stock list without its indentation, so the items fit in its size.
+                    cur = vc::tints_table(cur, items);
+                    report.built.push_back(label + ": " + std::to_string(items.size()) + " part(s), " +
+                                           std::to_string(before) + " -> " + std::to_string(cur.size()) + " bytes");
+                    from.insert(from.end(), item_from.begin(), item_from.end());
+                    used += items.size();
+                } catch (const std::exception& ex) {
+                    report.skipped += items.size();
+                    report.note(label + ": merging " + std::to_string(items.size()) + " part(s) failed (" +
+                                ex.what() + "); skipped");
+                }
+            }
+            report.applied += used;
+            if (used > 0u && cur != own) {
+                report.tints = TintsBuild{std::move(cur), join_packages(from)};
+            }
             continue;
         }
         Bytes file;
