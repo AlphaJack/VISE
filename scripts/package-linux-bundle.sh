@@ -307,11 +307,12 @@ fi
 
 # Pictures the UI kit examples show; they sit beside the examples, as the examples expect.
 EXAMPLE_PICTURE_FILES=()
-if [ -d "$EXAMPLES_DIR/ui_kit_examples" ]; then
+for picture_dir in ui_kit_examples dashboard_hud; do
+    [ -d "$EXAMPLES_DIR/$picture_dir" ] || continue
     while IFS= read -r picture_file; do
         [ -n "$picture_file" ] && EXAMPLE_PICTURE_FILES+=("$picture_file")
-    done < <(find "$EXAMPLES_DIR/ui_kit_examples" -maxdepth 1 -type f -name '*.png' | LC_ALL=C sort)
-fi
+    done < <(find "$EXAMPLES_DIR/$picture_dir" -maxdepth 1 -type f -name '*.png' | LC_ALL=C sort)
+done
 
 VSCODE_FILES=()
 if [ -d "$VSCODE_DIR" ]; then
@@ -433,8 +434,8 @@ done
 
 if [ "${#EXAMPLE_PICTURE_FILES[@]}" -gt 0 ]; then
     for picture_file in "${EXAMPLE_PICTURE_FILES[@]}"; do
-        base_name="$(basename "$picture_file")"
-        copy_data "$picture_file" "scripts/examples/ui_kit_examples/${base_name}"
+        picture_dir="$(basename "$(dirname "$picture_file")")"
+        copy_data "$picture_file" "scripts/examples/$picture_dir/$(basename "$picture_file")"
     done
 fi
 

@@ -415,15 +415,17 @@ if ($includeLuauBool) {
         })
     }
     # Pictures the UI kit examples show; they sit beside the examples, as the examples expect.
-    $examplePicturesDir = Join-Path $examplesDir 'ui_kit_examples'
-    if (Test-Path -LiteralPath $examplePicturesDir -PathType Container) {
-        foreach ($examplePicture in @(Get-ChildItem -LiteralPath $examplePicturesDir -Filter '*.png' -File | Sort-Object -Property Name)) {
-            $items.Add([PSCustomObject]@{
-                RelPath    = "scripts/examples/ui_kit_examples/$($examplePicture.Name)"
-                SourcePath = $examplePicture.FullName
-                Bytes      = $null
-                IsPeX64    = $false
-            })
+    foreach ($pictureFolder in @('ui_kit_examples', 'dashboard_hud')) {
+        $examplePicturesDir = Join-Path $examplesDir $pictureFolder
+        if (Test-Path -LiteralPath $examplePicturesDir -PathType Container) {
+            foreach ($examplePicture in @(Get-ChildItem -LiteralPath $examplePicturesDir -Filter '*.png' -File | Sort-Object -Property Name)) {
+                $items.Add([PSCustomObject]@{
+                    RelPath    = "scripts/examples/$pictureFolder/$($examplePicture.Name)"
+                    SourcePath = $examplePicture.FullName
+                    Bytes      = $null
+                    IsPeX64    = $false
+                })
+            }
         }
     }
 }
