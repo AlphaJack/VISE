@@ -31,6 +31,9 @@
 #include "tick_poll_guards.hpp"
 #include "hid_gamepad.hpp"
 #include "training_levels.hpp"
+#include "hover_preview.hpp"
+#include "preset_capture_worker.hpp"
+#include "studio_capture.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "vehicle_tracker_logic.hpp"
@@ -1380,7 +1383,7 @@ private:
     void stop_noclip_unconditionally(vise::NativeHandle target, vise::NativeHandle ped);
     void apply_camera_tick(vise::NativeHandle ped, double dt);
     void stop_freecam_unconditionally(vise::NativeHandle ped);
-    void apply_first_person_tick(vise::NativeHandle ped, double dt);
+    void apply_first_person_tick(vise::NativeHandle ped, double dt, bool resume_from_studio = false);
     void stop_first_person_unconditionally(bool is_shutdown = false);
     void apply_population_tick(double dt);
     void apply_chaos_tick(vise::NativeHandle ped, double dt);
@@ -1991,6 +1994,7 @@ private:
     vise::Vec3 freecam_rot_{};
     vise::Vec3 freecam_vel_{};
     bool prev_freecam_ = false;
+    bool studio_suspended_camera_ = false;
     bool freecam_has_state_ = false;
     float last_freecam_fov_ = 60.0f;
     float last_freecam_blur_ = 0.0f;
@@ -2045,6 +2049,8 @@ private:
     AsyncNpcSpawn pending_npc_spawn_{};
     AsyncWardrobeOp pending_wardrobe_op_{};
     HoverPreview hover_preview_;
+    PresetCaptureWorker preset_capture_worker_;
+    StudioPresetCapture studio_capture_;
     std::vector<DeferredOutfitCollection> deferred_outfit_collections_{};
     HoverPreviewSelection hover_preview_selection_{}; // Protected by state_mutex_.
     PendingOutfitStrip pending_outfit_strip_{};

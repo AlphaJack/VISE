@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <thread>
@@ -7078,6 +7079,47 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
     {
         const MenuPage spawner = trainer.build_page("veh_spawner");
         CHECK(spawner.subtitle == "VEHICLE SPAWNER (409)");
+        const auto* capture_all_spawner = find_row(spawner, "Studio Capture All Vehicle Presets (2D)");
+        if (!capture_all_spawner) {
+            capture_all_spawner = find_row(spawner, "Re-capture All Vehicle Presets (2D)");
+        }
+        CHECK(capture_all_spawner != nullptr &&
+              capture_all_spawner->id == "veh_spawner/studio_capture_all" &&
+              capture_all_spawner->on_activate &&
+              capture_all_spawner->right_text.find('/') != std::string::npos);
+        {
+            const std::string prev_lang = global_menu_i18n().language();
+            (void)global_menu_i18n().set_language("zh-CN");
+            CHECK(global_menu_i18n().translate("Studio Capture All Vehicle Presets (2D)") ==
+                  "一键棚拍全部载具预设 2D 预览图");
+            const std::string desc_zh = global_menu_i18n().translate(capture_all_spawner->description);
+            CHECK(desc_zh.find("摄影棚") != std::string::npos && desc_zh.find("Esc") != std::string::npos);
+            CHECK(global_menu_i18n().translate("Studio capture started: 100 to shoot (16 skipped). Press Esc/B to cancel.")
+                      .find("待拍 100 项（已跳过 16 项）") != std::string::npos);
+            CHECK(global_menu_i18n().translate("Studio capture done: 16 saved, 2 skipped")
+                      .find("棚拍完成：已保存 16 项，跳过 2 项") != std::string::npos);
+            CHECK(global_menu_i18n().translate("Studio capture cancelled: 5 saved, 1 skipped")
+                      .find("棚拍已中止：已保存 5 项，跳过 1 项") != std::string::npos);
+            CHECK(global_menu_i18n().translate("Cleared 12 cached preset 2D previews") ==
+                  "已清除 12 张本地预设 2D 预览图");
+            CHECK(global_menu_i18n().translate("Saved") == "已保存");
+            CHECK(global_menu_i18n().translate("Skipped") == "已跳过");
+            CHECK(global_menu_i18n().translate("Failed") == "失败");
+            CHECK(global_menu_i18n().translate("ETA ~") == "预计剩余约 ");
+            CHECK(global_menu_i18n().translate("m") == " 分");
+            CHECK(global_menu_i18n().translate("s") == " 秒");
+            CHECK(global_menu_i18n().translate(" | ") == " · ");
+            CHECK(global_menu_i18n().translate("Stage: ") == "当前阶段：");
+            CHECK(global_menu_i18n().translate("Restoring camera and studio state...") ==
+                  "正在恢复高空场景与原始视角...");
+            CHECK(global_menu_i18n().translate(
+                      "Captures clean 3/4 2D thumbnails for all named standout presets behind a freeze-frame curtain (resumes from saved files; Esc/B to cancel).")
+                      .find("按 Esc/B 中止") != std::string::npos);
+            CHECK(global_menu_i18n().translate(
+                      "Batch captures clean 3/4 2D thumbnails for every vehicle preset behind a freeze-frame curtain (resumes from saved files; Esc/B to cancel).")
+                      .find("按 Esc/B 中止") != std::string::npos);
+            (void)global_menu_i18n().set_language(prev_lang);
+        }
         const auto versions = trainer.build_page("veh_versions");
         CHECK(versions.searchable && versions.show_preview_status &&
               versions.rows.size() == std::size(vise_menu::factory::models) + 1u);
@@ -7088,10 +7130,12 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
             CHECK(model.hover_preview.kind == HoverPreviewKind::Vehicle &&
                   model.hover_preview.hash != 0u && model.hover_preview.variant == 0u);
             const auto list = trainer.build_page(model.target_menu);
-            CHECK(list.searchable && list.show_preview_status && list.rows.size() >= 2u);
+            CHECK(list.searchable && list.show_preview_status && list.rows.size() >= 3u);
             CHECK(list.rows[0].kind == RowKind::Action && list.rows[0].right_text == "STOCK" &&
                   list.rows[0].hover_preview.variant == 0u && list.rows[0].on_activate);
-            for (size_t i = 1; i < list.rows.size(); ++i) {
+            CHECK(list.rows[1].id == model.target_menu + "/studio_capture" &&
+                  list.rows[1].on_activate);
+            for (size_t i = 2; i < list.rows.size(); ++i) {
                 const auto& row = list.rows[i];
                 CHECK(row.on_activate && !row.id.empty() && row.hover_preview.variant != 0u);
                 ++presets_seen;
@@ -7144,7 +7188,8 @@ void test_wave4_freecam_favorites_reset_and_timescale() {
         CHECK(find_row(spawner, "Standout & Named Variants (80)") != nullptr);
         CHECK(find_row(spawner, "Live Preset Catalog (Runtime)") != nullptr);
         const MenuPage standout = trainer.build_page("veh_standout_variants");
-        CHECK(standout.searchable && standout.show_preview_status && standout.rows.size() == 81u);
+        CHECK(standout.searchable && standout.show_preview_status && standout.rows.size() == 82u &&
+              standout.rows[1].id == "veh_standout_variants/studio_capture_standouts");
         const auto* wrapped_row = find_row(standout, "Invetero Coquette D10 (Wrapped 1)");
         CHECK(wrapped_row != nullptr && wrapped_row->description.find("coquette4:0x5D4BA9DE") != std::string::npos);
         const auto* stockade_row = find_row(standout, "Gruppe Sechs Stockade");
@@ -18535,14 +18580,24 @@ void test_vehicle_standout_and_live_presets_454() {
         CHECK(ui.selected_row() != nullptr && ui.selected_row()->right_text == "STOCK" &&
               ui.selected_row()->hover_preview.variant == 0u);
         ui.nav_down();
+        CHECK(ui.selected_row() != nullptr && ui.selected_row()->id == "veh_versions_emerus/studio_capture");
+        ui.nav_down();
         CHECK(ui.selected_row() != nullptr && ui.selected_row()->hover_preview.variant != 0u &&
               ui.selected_row()->picture.badge != nullptr);
 
-        // Headless zh-CN picture preview badge render:
-        // - When 3D live_hover_previews is ON, generic "BASE MODEL" fallback 2D photo is suppressed on preset rows.
-        // - When 3D live_hover_previews is OFF, "BASE MODEL" -> "基础车型预览" renders via FallbackGlyphProvider.
-        // - Dedicated role photos (e.g. Police Lowline) use exact TTPF texture with badge == nullptr.
+        // Headless zh-CN 2D picture preview render coverage (combo auto-snap + studio store):
+        // - Uncaptured preset rows suppress mismatched red BASE MODEL fallback when 3D hover
+        //   preview is ON, and show BASE MODEL ("基础车型预览") when 3D hover preview is OFF.
+        // - As soon as a preset is saved as AutoSnap or Studio in PresetPreviewStore, it renders
+        //   immediately on the next frame (even with 3D hover ON) with "实时抓拍" or no badge.
+        // - Stock rows and official role photos (Police Lowline) always render when picture_previews=ON.
         {
+            std::error_code tmp_ec;
+            const auto preview_tmp_dir =
+                std::filesystem::temp_directory_path(tmp_ec) / L"vise_menu_ui_preset_preview_test";
+            std::filesystem::remove_all(preview_tmp_dir, tmp_ec);
+            art::global_preset_preview_store().set_directory_override(preview_tmp_dir);
+
             const auto lowline_page = trainer.build_page("veh_versions_lowline");
             const auto* pol_lowline = find_row(lowline_page, "Police Lowline 1");
             CHECK(pol_lowline != nullptr && pol_lowline->picture.key == 0x78C31B5EE1F4DBC4ULL &&
@@ -18558,9 +18613,9 @@ void test_vehicle_standout_and_live_presets_454() {
             ImGui::SetCurrentContext(ctx);
             ImGuiIO& io = ImGui::GetIO();
             io.DisplaySize = ImVec2(1920.0f, 1080.0f);
-            unsigned char* px = nullptr;
+            unsigned char* tex_px = nullptr;
             int w = 0, h = 0;
-            io.Fonts->GetTexDataAsRGBA32(&px, &w, &h);
+            io.Fonts->GetTexDataAsRGBA32(&tex_px, &w, &h);
             io.Fonts->SetTexID(static_cast<ImTextureID>(1u));
             int badge_cjk = 0;
             FallbackGlyphProvider fb{};
@@ -18577,51 +18632,188 @@ void test_vehicle_standout_and_live_presets_454() {
                 out.v1 = 1.0f;
                 return true;
             };
-            ui.set_fallback_glyph_provider(fb);
-            ImGui::NewFrame();
-            ImDrawList* dl = ImGui::GetBackgroundDrawList();
             ImFont* font = io.Fonts->Fonts[0];
             HudState hud{};
-            int draw_calls_3d_on = 0;
-            ui.render(dl, 1920.0f, 1080.0f, font, font, font, hud, 0.016f,
-                      [&](const art::Picture&, float, float, float, float) { ++draw_calls_3d_on; return true; });
-            CHECK(draw_calls_3d_on == 0);
-            ImGui::EndFrame();
 
-            badge_cjk = 0;
-            s.live_hover_previews = false;
-            ui.set_settings(s);
-            ImGui::NewFrame();
-            dl = ImGui::GetBackgroundDrawList();
-            int draw_calls_3d_off = 0;
-            float pic_x = 0.0f, pic_iy = 0.0f, pic_w = 0.0f, pic_h = 0.0f;
-            ui.render(dl, 1920.0f, 1080.0f, font, font, font, hud, 0.016f,
-                      [&](const art::Picture&, float px, float iy, float pw, float ph) {
-                          ++draw_calls_3d_off;
-                          pic_x = px;
-                          pic_iy = iy;
-                          pic_w = pw;
-                          pic_h = ph;
-                          return true;
-                      });
-            int badge_fallback_verts = 0;
-            const ImTextureID fb_tex = static_cast<ImTextureID>(fb.texture_id);
-            for (int ci = 0; ci < dl->CmdBuffer.Size; ++ci) {
-                const ImDrawCmd& cmd = dl->CmdBuffer[ci];
-                if (cmd.GetTexID() != fb_tex) continue;
-                for (unsigned int ei = 0u; ei < cmd.ElemCount; ++ei) {
-                    const ImDrawIdx idx = dl->IdxBuffer[static_cast<int>(cmd.IdxOffset + ei)];
-                    const ImDrawVert& v = dl->VtxBuffer[static_cast<int>(cmd.VtxOffset) + static_cast<int>(idx)];
-                    if (v.pos.x >= pic_x + pic_w * 0.5f && v.pos.x <= pic_x + pic_w &&
-                        v.pos.y < pic_iy) {
-                        ++badge_fallback_verts;
+            struct PictureRenderResult {
+                int draw_calls = 0;
+                art::Picture last_pic{};
+                float pic_x = 0.0f;
+                float pic_iy = 0.0f;
+                float pic_w = 0.0f;
+                float pic_h = 0.0f;
+                int badge_fallback_verts = 0;
+            };
+            const auto render_once = [&](MenuUi& target_ui, bool picture_on, bool hover_3d_on) {
+                MenuSettings cur = target_ui.settings();
+                cur.language = "zh-CN";
+                cur.picture_previews = picture_on;
+                cur.live_hover_previews = hover_3d_on;
+                target_ui.set_settings(cur);
+                target_ui.set_fallback_glyph_provider(fb);
+                badge_cjk = 0;
+                ImGui::NewFrame();
+                ImDrawList* dl = ImGui::GetBackgroundDrawList();
+                PictureRenderResult res{};
+                target_ui.render(dl, 1920.0f, 1080.0f, font, font, font, hud, 0.016f,
+                                 [&](const art::Picture& drawn_pic, float rx, float ry, float rw, float rh) {
+                                     ++res.draw_calls;
+                                     res.last_pic = drawn_pic;
+                                     res.pic_x = rx;
+                                     res.pic_iy = ry;
+                                     res.pic_w = rw;
+                                     res.pic_h = rh;
+                                     return true;
+                                 });
+                if (res.draw_calls > 0) {
+                    const ImTextureID fb_tex = static_cast<ImTextureID>(fb.texture_id);
+                    for (int ci = 0; ci < dl->CmdBuffer.Size; ++ci) {
+                        const ImDrawCmd& cmd = dl->CmdBuffer[ci];
+                        if (cmd.GetTexID() != fb_tex) continue;
+                        for (unsigned int ei = 0u; ei < cmd.ElemCount; ++ei) {
+                            const ImDrawIdx idx = dl->IdxBuffer[static_cast<int>(cmd.IdxOffset + ei)];
+                            const ImDrawVert& v = dl->VtxBuffer[static_cast<int>(cmd.VtxOffset) + static_cast<int>(idx)];
+                            if (v.pos.x >= res.pic_x + res.pic_w * 0.5f && v.pos.x <= res.pic_x + res.pic_w &&
+                                v.pos.y < res.pic_iy) {
+                                ++res.badge_fallback_verts;
+                            }
+                        }
                     }
                 }
+                ImGui::EndFrame();
+                return res;
+            };
+
+            // 1) veh_versions_emerus: uncaptured own-kit preset hides mismatched base art when 3D=ON,
+            //    shows BASE MODEL fallback when 3D=OFF; stock row always draws.
+            const uint64_t emerus_key = art::vehicle(natives::model_hash64("emerus")).key;
+            CHECK(emerus_key != 0u);
+            CHECK(render_once(ui, true, true).draw_calls == 0);
+            const auto emerus_preset_3d_off = render_once(ui, true, false);
+            CHECK(emerus_preset_3d_off.draw_calls == 1 && emerus_preset_3d_off.last_pic.key == emerus_key &&
+                  emerus_preset_3d_off.last_pic.badge != nullptr && emerus_preset_3d_off.pic_w > 0.0f &&
+                  emerus_preset_3d_off.pic_h > 0.0f && emerus_preset_3d_off.badge_fallback_verts > 0);
+            CHECK(render_once(ui, false, true).draw_calls == 0);
+
+            ui.nav_up();
+            ui.nav_up();
+            CHECK(ui.selected_row() != nullptr && ui.selected_row()->hover_preview.variant == 0u &&
+                  ui.selected_row()->picture.badge == nullptr);
+            const auto emerus_stock_3d_on = render_once(ui, true, true);
+            CHECK(emerus_stock_3d_on.draw_calls == 1 && emerus_stock_3d_on.last_pic.key == emerus_key &&
+                  emerus_stock_3d_on.last_pic.badge == nullptr);
+            CHECK(render_once(ui, false, true).draw_calls == 0);
+
+            // 2) veh_versions_coquette4: uncaptured preset hidden under 3D=ON; after AutoSnap or
+            //    Studio capture in PresetPreviewStore, renders immediately without page rebuild;
+            //    also verify the bottom Studio Capture action row is present.
+            MenuUi preset_ui;
+            preset_ui.set_page_builder([&trainer](const std::string& id) {
+                if (id == "main") {
+                    MenuPage root{};
+                    root.id = "main";
+                    root.subtitle = "PRESET TEST";
+                    root.rows.push_back(make_submenu("Coquette4", "veh_versions_coquette4"));
+                    root.rows.push_back(make_submenu("Lowline", "veh_versions_lowline"));
+                    return root;
+                }
+                return trainer.build_page(id);
+            });
+            preset_ui.set_open(true);
+            preset_ui.nav_select();
+            CHECK(preset_ui.current_menu_id() == "veh_versions_coquette4");
+
+            const auto coq_page = trainer.build_page("veh_versions_coquette4");
+            CHECK(coq_page.rows.size() >= 3u && coq_page.rows[1].id == "veh_versions_coquette4/studio_capture");
+
+            const uint64_t coquette4_key = art::vehicle(natives::model_hash64("coquette4")).key;
+            CHECK(coquette4_key != 0u);
+            CHECK(preset_ui.selected_row() != nullptr && preset_ui.selected_row()->hover_preview.variant == 0u &&
+                  preset_ui.selected_row()->picture.badge == nullptr);
+            const auto coq_stock_3d_on = render_once(preset_ui, true, true);
+            CHECK(coq_stock_3d_on.draw_calls == 1 && coq_stock_3d_on.last_pic.key == coquette4_key &&
+                  coq_stock_3d_on.last_pic.badge == nullptr);
+            CHECK(render_once(preset_ui, false, true).draw_calls == 0);
+
+            bool found_enforcer = false;
+            for (int step = 0; step < 30; ++step) {
+                preset_ui.nav_down();
+                if (const MenuRow* sel = preset_ui.selected_row();
+                    sel && sel->hover_preview.variant == 0xA5088879u) {
+                    found_enforcer = true;
+                    break;
+                }
             }
-            CHECK(draw_calls_3d_off == 1 && pic_w > 0.0f && pic_h > 0.0f && badge_fallback_verts > 0);
-            ImGui::EndFrame();
+            CHECK(found_enforcer && factory::is_other_kit_preset(0xA5088879u));
+            // Before capture: suppressed under 3D=ON, base fallback shown under 3D=OFF,
+            // and row description reports base model fallback (with matching zh-CN dynamic rule).
+            auto find_coq_preset_desc = [&](uint32_t preset_hash) -> std::string {
+                const auto rebuilt = trainer.build_page("veh_versions_coquette4");
+                for (const auto& r : rebuilt.rows) {
+                    if (r.hover_preview.variant == preset_hash) {
+                        return r.description;
+                    }
+                }
+                return {};
+            };
+            const std::string desc_none = find_coq_preset_desc(0xA5088879u);
+            CHECK(desc_none.ends_with(" | Spawn this factory preset. The picture shows the base model."));
+            CHECK(global_menu_i18n().translate(desc_none).find("预览图显示基础车型") != std::string::npos);
+            CHECK(render_once(preset_ui, true, true).draw_calls == 0);
+            const auto coq_other_kit_3d_off = render_once(preset_ui, true, false);
+            CHECK(coq_other_kit_3d_off.draw_calls == 1 && coq_other_kit_3d_off.last_pic.key == coquette4_key &&
+                  coq_other_kit_3d_off.last_pic.badge != nullptr);
+
+            // Simulate silent AutoSnap landing in PresetPreviewStore -> renders immediately under 3D=ON with CJK badge!
+            std::vector<std::uint32_t> fake_thumb(512u * 256u, 0xFF336699u);
+            CHECK(art::global_preset_preview_store().save(
+                0xA5088879u, art::PresetCaptureTier::AutoSnap, fake_thumb.data()));
+            const std::string desc_auto = find_coq_preset_desc(0xA5088879u);
+            CHECK(desc_auto.ends_with(" | Spawn this factory preset (auto-snap 2D preview)."));
+            CHECK(global_menu_i18n().translate(desc_auto).find("已显示本预设抓拍 2D 预览图") != std::string::npos);
+            const auto coq_autosnap_3d_on = render_once(preset_ui, true, true);
+            CHECK(coq_autosnap_3d_on.draw_calls == 1 && coq_autosnap_3d_on.last_pic.preset == 0xA5088879u &&
+                  coq_autosnap_3d_on.last_pic.badge != nullptr &&
+                  std::string_view(coq_autosnap_3d_on.last_pic.badge) == "AUTO SNAP" &&
+                  coq_autosnap_3d_on.badge_fallback_verts > 0);
+            CHECK(render_once(preset_ui, false, true).draw_calls == 0);
+
+            // Upgrade to Studio capture -> badge clears and revision bumps immediately!
+            CHECK(art::global_preset_preview_store().save(
+                0xA5088879u, art::PresetCaptureTier::Studio, fake_thumb.data()));
+            const std::string desc_studio = find_coq_preset_desc(0xA5088879u);
+            CHECK(desc_studio.ends_with(" | Spawn this factory preset (studio 2D preview)."));
+            CHECK(global_menu_i18n().translate(desc_studio).find("已显示本预设棚拍 2D 预览图") != std::string::npos);
+            const auto coq_studio_3d_on = render_once(preset_ui, true, true);
+            CHECK(coq_studio_3d_on.draw_calls == 1 && coq_studio_3d_on.last_pic.preset == 0xA5088879u &&
+                  coq_studio_3d_on.last_pic.badge == nullptr &&
+                  coq_studio_3d_on.last_pic.revision > coq_autosnap_3d_on.last_pic.revision);
+
+            // 3) veh_versions_lowline: kFlagOtherKit preset with dedicated role photo (Police Lowline 1).
+            preset_ui.nav_back();
+            preset_ui.nav_down();
+            preset_ui.nav_select();
+            CHECK(preset_ui.current_menu_id() == "veh_versions_lowline");
+            bool found_pol_lowline = false;
+            for (int step = 0; step < 20; ++step) {
+                preset_ui.nav_down();
+                if (const MenuRow* sel = preset_ui.selected_row();
+                    sel && sel->hover_preview.variant == 0x25A217E7u) {
+                    found_pol_lowline = true;
+                    break;
+                }
+            }
+            CHECK(found_pol_lowline && factory::is_other_kit_preset(0x25A217E7u));
+            const auto lowline_role_3d_on = render_once(preset_ui, true, true);
+            CHECK(lowline_role_3d_on.draw_calls == 1 && lowline_role_3d_on.last_pic.key == 0x78C31B5EE1F4DBC4ULL &&
+                  lowline_role_3d_on.last_pic.badge == nullptr);
+            CHECK(render_once(preset_ui, false, true).draw_calls == 0);
+
             ImGui::DestroyContext(ctx);
+            art::global_preset_preview_store().clear_directory_override();
+            std::filesystem::remove_all(preview_tmp_dir, tmp_ec);
             s.language = prev_lang;
+            s.picture_previews = true;
             s.live_hover_previews = true;
             ui.set_settings(s);
             (void)global_menu_i18n().set_language(prev_lang);
@@ -19122,6 +19314,267 @@ void test_dynamic_ext_binds_and_control_pipe_e2e() {
     }
 
     std::filesystem::remove_all(temp_dir, ec);
+}
+
+void test_studio_i18n_all_11_locales() {
+    using namespace vise_menu;
+
+    std::filesystem::path locales_dir =
+        std::filesystem::path(__FILE__).parent_path().parent_path() / "locales";
+    if (!std::filesystem::is_directory(locales_dir)) {
+        locales_dir = std::filesystem::path("plugins/vise-menu/locales");
+    }
+    CHECK(std::filesystem::is_directory(locales_dir));
+
+    static constexpr std::array<const char*, 11> kLocales = {
+        "ar", "de", "es", "fr", "ko-KR", "pt-BR", "ru", "tr", "vi", "zh-CN", "zh-TW",
+    };
+
+    static constexpr std::array<const char*, 33> kStaticKeys = {
+        "AUTO SNAP",
+        "Studio 2D Preview Capture",
+        "Studio Capture 2D Previews",
+        "Re-capture Studio 2D Previews",
+        "Studio Capture All Standouts (2D)",
+        "Studio Capture All Vehicle Presets (2D)",
+        "Re-capture All Vehicle Presets (2D)",
+        "Clear Cached Preset 2D Previews",
+        "All Vehicle Presets",
+        "Standout Variants",
+        "Preparing studio camera...",
+        "Preparing studio backdrop...",
+        "Loading vehicle model...",
+        "Waiting for model & livery to finish loading...",
+        "Compositing & saving studio photo...",
+        "Flushing remaining studio photos...",
+        "Cancelling and restoring view...",
+        "Press Esc or Gamepad B to cancel anytime (saved previews are kept).",
+        "Shoots clean high-altitude studio 2D thumbnails for this vehicle with loading convergence checks (Esc/B to cancel).",
+        "Captures clean 3/4 2D thumbnails for all named standout presets behind a freeze-frame curtain (resumes from saved files; Esc/B to cancel).",
+        "Batch captures clean 3/4 2D thumbnails for every vehicle preset behind a freeze-frame curtain (resumes from saved files; Esc/B to cancel).",
+        "Deletes locally captured auto-snap and studio 2D preset thumbnails from plugins/vise-menu-previews.",
+        "Studio capture is already running",
+        "Stop studio capture before clearing cached previews",
+        " | ",
+        "Saved",
+        "Skipped",
+        "Failed",
+        "ETA ~",
+        "m",
+        "s",
+        "Stage: ",
+        "Restoring camera and studio state...",
+    };
+
+    static constexpr std::array<const char*, 12> kTemplateKeys = {
+        "studio.desc.remaining",
+        "studio.desc.all_captured",
+        "studio.toast.started",
+        "studio.toast.done",
+        "studio.toast.cancelled",
+        "studio.toast.part_saved",
+        "studio.toast.part_skipped",
+        "studio.toast.part_failed",
+        "studio.toast.cleared",
+        "studio.preset_row.studio",
+        "studio.preset_row.auto_snap",
+        "studio.preset_row.base_model",
+    };
+
+    struct DynamicCase {
+        const char* source;
+        std::array<const char*, 3> required_tokens;
+        std::array<const char*, 3> forbidden_english_parts;
+    };
+    static constexpr std::array<DynamicCase, 9> kDynamicCases = {{
+        {
+            "Remaining: 120 presets (~37 min; 59 already saved will be skipped). Captures in high-altitude studio with loading verification; blocks input behind a freeze-frame curtain; press Esc/B anytime to stop and resume later.",
+            {"120", "37", "59"},
+            {nullptr, nullptr, nullptr},
+        },
+        {
+            "All 3879 vehicle presets are already studio-captured. Press Enter to re-capture all from scratch (blocks input behind a freeze-frame curtain; Esc/B to cancel).",
+            {"3879", nullptr, nullptr},
+            {nullptr, nullptr, nullptr},
+        },
+        {
+            "Studio capture started: 47 to shoot (19 skipped). Press Esc/B to cancel.",
+            {"47", "19", nullptr},
+            {nullptr, nullptr, nullptr},
+        },
+        {
+            "Studio capture done: 83 saved, 29 skipped, 14 failed",
+            {"83", "29", "14"},
+            {" saved", " skipped", " failed"},
+        },
+        {
+            "Studio capture cancelled: 41 saved, 17 skipped",
+            {"41", "17", nullptr},
+            {" saved", " skipped", nullptr},
+        },
+        {
+            "Cleared 68 cached preset 2D previews",
+            {"68", nullptr, nullptr},
+            {nullptr, nullptr, nullptr},
+        },
+        {
+            "coquette4:0xB5B18426 | Spawn this factory preset (studio 2D preview).",
+            {"coquette4:0xB5B18426", nullptr, nullptr},
+            {nullptr, nullptr, nullptr},
+        },
+        {
+            "coquette4:0xB5B18426 | Spawn this factory preset (auto-snap 2D preview).",
+            {"coquette4:0xB5B18426", nullptr, nullptr},
+            {nullptr, nullptr, nullptr},
+        },
+        {
+            "coquette4:0xB5B18426 | Spawn this factory preset. The picture shows the base model.",
+            {"coquette4:0xB5B18426", nullptr, nullptr},
+            {nullptr, nullptr, nullptr},
+        },
+    }};
+
+    const auto is_short_symbol_key = [](std::string_view key) noexcept {
+        return key == " | " || key == "m" || key == "s" || key == "ETA ~";
+    };
+
+    MenuI18n i18n(locales_dir);
+    CHECK(i18n.take_load_warnings().empty());
+
+    for (const char* code : kLocales) {
+        const auto json_path = locales_dir / (std::string(code) + ".json");
+        std::ifstream ifs(json_path, std::ios::binary);
+        CHECK(ifs.is_open());
+        const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::unordered_map<std::string, std::string> parsed;
+        std::string display_name;
+        const bool parsed_ok = parse_locale_json(raw, parsed, display_name);
+        if (!parsed_ok) {
+            std::fprintf(stderr, "studio i18n: failed to parse %s\n", json_path.string().c_str());
+        }
+        CHECK(parsed_ok);
+        CHECK(i18n.set_language(code));
+
+        // 1. All 33 static studio keys present, valid UTF-8, and translated for non-symbol prose keys.
+        for (const char* key : kStaticKeys) {
+            const auto it = parsed.find(key);
+            const bool has_key = (it != parsed.end() && !it->second.empty());
+            if (!has_key) {
+                std::fprintf(stderr, "studio i18n [%s]: missing static key \"%s\"\n", code, key);
+            }
+            CHECK(has_key);
+
+            const std::string tr = i18n.translate(key);
+            const bool valid = !tr.empty() && is_valid_utf8(tr);
+            if (!valid) {
+                std::fprintf(stderr, "studio i18n [%s]: empty/invalid UTF-8 for \"%s\"\n", code, key);
+            }
+            CHECK(valid);
+
+            if (!is_short_symbol_key(key)) {
+                const bool translated = (tr != key);
+                if (!translated) {
+                    std::fprintf(stderr, "studio i18n [%s]: untranslated static key \"%s\"\n", code, key);
+                }
+                CHECK(translated);
+            }
+        }
+
+        // Verify all 12 dynamic template keys exist in the locale file as non-empty UTF-8
+        // and carry every required placeholder token before substitution.
+        for (const char* tmpl_key : kTemplateKeys) {
+            const auto it = parsed.find(tmpl_key);
+            const bool has_tmpl = (it != parsed.end() && !it->second.empty() && is_valid_utf8(it->second));
+            if (!has_tmpl) {
+                std::fprintf(stderr, "studio i18n [%s]: missing/invalid template key \"%s\"\n", code, tmpl_key);
+            }
+            CHECK(has_tmpl);
+            if (has_tmpl) {
+                const std::string_view key_sv(tmpl_key);
+                const std::string& val = it->second;
+                CHECK(val.find("{0}") != std::string::npos);
+                if (key_sv == "studio.desc.remaining") {
+                    CHECK(val.find("{1}") != std::string::npos);
+                    CHECK(val.find("{2}") != std::string::npos);
+                } else if (key_sv == "studio.toast.started") {
+                    CHECK(val.find("{1}") != std::string::npos);
+                }
+            }
+        }
+
+        // 2. All 6 dynamic groups (9 strings) localize with embedded values and no leftover placeholders.
+        for (const auto& dc : kDynamicCases) {
+            const std::string tr = i18n.translate(dc.source);
+            const bool ok_diff = !tr.empty() && tr != dc.source && is_valid_utf8(tr);
+            const bool ok_placeholders =
+                tr.find("{0}") == std::string::npos &&
+                tr.find("{1}") == std::string::npos &&
+                tr.find("{2}") == std::string::npos;
+            if (!ok_diff || !ok_placeholders) {
+                std::fprintf(stderr, "studio i18n [%s]: dynamic failed for \"%s\" -> \"%s\"\n",
+                             code, dc.source, tr.c_str());
+            }
+            CHECK(ok_diff);
+            CHECK(ok_placeholders);
+
+            for (const char* tok : dc.required_tokens) {
+                if (!tok) continue;
+                const bool has_tok = (tr.find(tok) != std::string::npos);
+                if (!has_tok) {
+                    std::fprintf(stderr, "studio i18n [%s]: missing token \"%s\" in \"%s\"\n",
+                                 code, tok, tr.c_str());
+                }
+                CHECK(has_tok);
+            }
+            for (const char* bad : dc.forbidden_english_parts) {
+                if (!bad) continue;
+                const bool clean_part = (tr.find(bad) == std::string::npos);
+                if (!clean_part) {
+                    std::fprintf(stderr, "studio i18n [%s]: untranslated part \"%s\" in \"%s\"\n",
+                                 code, bad, tr.c_str());
+                }
+                CHECK(clean_part);
+            }
+        }
+
+        // 3. Active UTF-8 corpus includes studio translations for every locale.
+        const std::string corpus = i18n.collect_active_utf8_corpus();
+        const std::string sample_static = i18n.translate("Studio 2D Preview Capture");
+        CHECK(corpus.find(sample_static) != std::string::npos);
+        if (std::string_view(code) == "zh-CN" || std::string_view(code) == "zh-TW") {
+            CHECK(corpus.find("，") != std::string::npos);
+        }
+    }
+
+    // 4. Verify zh-CN built-in dynamic rules and zh-CN.json studio.* templates produce byte-for-byte identical output,
+    //    and that custom zh-CN.json studio.* overrides take priority when customized.
+    std::error_code ec;
+    const auto empty_dir = std::filesystem::temp_directory_path(ec) / "vise_menu_studio_i18n_builtin_zh";
+    std::filesystem::remove_all(empty_dir, ec);
+    std::filesystem::create_directories(empty_dir, ec);
+    {
+        MenuI18n builtin_zh(empty_dir);
+        CHECK(builtin_zh.set_language("zh-CN"));
+        CHECK(i18n.set_language("zh-CN"));
+        for (const auto& dc : kDynamicCases) {
+            CHECK(i18n.translate(dc.source) == builtin_zh.translate(dc.source));
+        }
+
+        // Custom zh-CN.json override of a studio.* template key takes precedence.
+        {
+            std::ofstream custom_zh(empty_dir / "zh-CN.json", std::ios::binary);
+            custom_zh << R"json({
+  "studio.toast.cleared": "自定义清理：{0} 张"
+})json";
+        }
+        builtin_zh.refresh_locales();
+        CHECK(builtin_zh.set_language("zh-CN"));
+        CHECK(builtin_zh.translate("Cleared 16 cached preset 2D previews") == "自定义清理：16 张");
+        // Unoverridden studio dynamic strings still fall back to built-in zh-CN dynamic logic.
+        CHECK(builtin_zh.translate("Studio capture done: 8 saved, 2 skipped, 1 failed") ==
+              "棚拍完成：已保存 8 项，跳过 2 项，失败 1 项");
+    }
+    std::filesystem::remove_all(empty_dir, ec);
 }
 
 void test_trainer_uses_the_ini_vise_core_loaded() {
@@ -20162,6 +20615,7 @@ int main() {
     test_npc_spawner_lifecycle_and_safety();
     test_vehicle_standout_and_live_presets_454();
     test_dynamic_ext_binds_and_control_pipe_e2e();
+    test_studio_i18n_all_11_locales();
     test_trainer_uses_the_ini_vise_core_loaded();
     test_external_language_sync();
     test_weapon_loadout_attachment_preserve_and_restore();
