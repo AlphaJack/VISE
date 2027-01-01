@@ -79,6 +79,7 @@ const RUNNER_EXE_PATTERNS: &[&str] = &[
     "leila.exe",
     "leonida.exe",
     "palmline.exe",
+    "wingvin.exe",
     "pengvin*.exe",
     "port.exe",
     "ravana.exe",
@@ -319,6 +320,7 @@ const KNOWN_LAUNCHERS: &[(&str, &str)] = &[
     ("cnf", "CNF"),
     ("inevitable", "Inevitable"),
     ("kittygasm", "KittyGasm"),
+    ("wingvin", "WingVIn"),
     ("pengvin", "PengVIn"),
     ("vibox", "VIBox"),
     ("bandaid", "Bandaid"),
@@ -2337,7 +2339,11 @@ fn detect_other_runners(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
                     continue;
                 }
                 let Some(label) =
-                    launcher_family(&low).or_else(|| low.contains("darner").then_some("Darner"))
+                    launcher_family(&low)
+                        .or_else(|| low.contains("darner").then_some("Darner"))
+                        .or_else(|| child.join("WingVIn.exe").is_file().then_some("WingVIn"))
+                        .or_else(|| (child.join("cnf.exe").is_file()
+                            || child.join("bin/cnf.exe").is_file()).then_some("CNF"))
                 else {
                     continue;
                 };
@@ -4455,6 +4461,30 @@ mod tests {
         assert!(launchers.contains(&"AmericasLauncher"));
         assert!(launchers.contains(&"Ignition"));
         assert!(launchers.contains(&"PengVIn"));
+    }
+
+    #[test]
+    fn portable_wingvin_and_cnf_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("local");
+        let env = env_pair(&local, &tmp.path().join("roaming"));
+        for (folder, host, exe, label) in [
+            ("portable", "", "WingVIn.exe", "WingVIn"),
+            ("flat", "", "cnf.exe", "CNF"),
+            ("cnf-ee424ca0e9", "bin", "cnf.exe", "CNF"),
+        ] {
+            let root = local.join(folder);
+            let dir = root.join(host);
+            touch_exe(&dir.join(exe));
+            if label == "WingVIn" {
+                touch_exe(&root.join("mods/vise/vise.dll"));
+            } else {
+                touch_exe(&dir.join(PROXY_ENABLED_NAME));
+            }
+            assert!(same_path(&add_custom_runner(&root).unwrap().runner_dir, &dir));
+            assert!(detect_runners(Some(&env)).iter().any(|runner|
+                runner.launcher == label && same_path(&runner.runner_dir, &dir)));
+        }
     }
 
     #[test]
