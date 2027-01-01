@@ -13534,7 +13534,9 @@ void test_fast_run_scripted_multiplier() {
     for (const int group : {0, 2}) {
         for (const char* action : {"INPUT_ATTACK", "INPUT_PHONE", "INPUT_GAME_MENU_UP", "INPUT_MOVE_LR",
                                    "INPUT_LOOK_UD", "INPUT_VEH_MOVE_LR", "INPUT_VEH_ACCELERATE", "INPUT_VEH_HORN",
-                                   "INPUT_SELECT_NEXT_WEAPON", "INPUT_MELEE_ATTACK"}) {
+                                   "INPUT_SELECT_NEXT_WEAPON", "INPUT_MELEE_ATTACK", "INPUT_SELECT_RADAR_MODE",
+                                   "INPUT_SHOW_SWITCH_CHARACTER", "INPUT_PHONE_CAMERA", "INPUT_TOGGLE_HOLSTER",
+                                   "INPUT_REVEAL_HUD", "INPUT_INTERACT_LOCKON"}) {
             CHECK(std::any_of(mock.calls.begin(), mock.calls.end(), [&](const CallRec& c) {
                 return c.hash == natives::hash::DISABLE_CONTROL_ACTION && c.argc == 3u &&
                        c.args[0] == static_cast<uint64_t>(group) && c.args[1] == natives::joaat32(action) &&
