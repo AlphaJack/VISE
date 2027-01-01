@@ -74,6 +74,18 @@ inline constexpr uint32_t kMoveVersion19           = 19u;
     return anim_detail::ext_is(ext, "zmap") || anim_detail::ext_is(ext, "zbn");
 }
 
+// Kinds that are always RSC8 resources. The mount refuses one that RawStreamer could not read.
+// Not .zmt: the title keeps many of those as plain RBF0/PSIN data (its phone layouts, say).
+[[nodiscard]] inline bool is_resource_loose_ext(std::string_view ext) noexcept {
+    for (const auto known : {"zdd", "ztd", "zdr", "zbn", "zcd", "zft", "zpt",
+                             "zvr", "zmap", "ztyp", "zfd", "zmmd"}) {
+        if (anim_detail::ext_is(ext, known)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // StaticBoundsStore expects RSC8 version 0x2F. CMapData keeps its own version
 // but always stores a nonzero name hash64 at system +0x10.
 inline constexpr uint32_t kStaticBoundsResourceVersion = 0x2Fu;
@@ -750,6 +762,24 @@ public:
         };
         std::vector<ScannedStream> scanned;
         std::vector<StreamEntry> next_entries;
+        std::vector<std::filesystem::path> roots(extra_roots.size() + 1u); // By root_order.
+
+        // Windows can list a file that it does not let us open. Only opening it shows that, so
+        // it is done only where such a file could take the place of one that works: of another
+        // stream file, or of the title's own, if the mount does not refuse such a file itself.
+        const auto drop_blocked = [&](std::size_t first, auto&& takes_a_place) {
+            const auto dropped = std::remove_if(
+                scanned.begin() + static_cast<std::ptrdiff_t>(first), scanned.end(), [&](const ScannedStream& row) {
+                    const auto& path = row.entry.local_utf8_path;
+                    return takes_a_place(row.entry) &&
+                           !stream_detail::is_path_within_root(
+                               std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size()),
+                               roots[row.root_order]);
+                });
+            stats.skipped_symlinks += static_cast<std::size_t>(scanned.end() - dropped);
+            scanned.erase(dropped, scanned.end());
+        };
+        std::size_t opened = 0u; // So many of `scanned` have been opened at the file limit.
 
         std::error_code primary_ec;
         const std::filesystem::path abs_primary = std::filesystem::weakly_canonical(stream_root, primary_ec);
@@ -771,12 +801,19 @@ public:
                 return;
             }
             stats.root_exists = true;
+            roots[root_order] = scan_root;
 
             std::filesystem::recursive_directory_iterator it(
                 scan_root,
                 std::filesystem::directory_options::skip_permission_denied,
                 ec);
             const std::filesystem::recursive_directory_iterator end{};
+
+            // Links are skipped, so a file lies where its folder lies. Only folders are resolved:
+            // that opens them, and each open goes through every file system filter.
+            std::filesystem::path folder;
+            std::filesystem::path folder_rel;
+            bool folder_in_root = false;
 
             while (!ec && it != end) {
                 const auto& dir_entry = *it;
@@ -802,19 +839,27 @@ public:
 
                 if (dir_entry.is_regular_file(entry_ec) && !entry_ec) {
                     if (scanned.size() >= max_files) {
+                        drop_blocked(opened, [](const StreamEntry&) { return true; });
+                        opened = scanned.size();
+                    }
+                    if (scanned.size() >= max_files) {
                         stats.hit_file_limit = true;
                         break;
                     }
 
                     const std::filesystem::path full_path = dir_entry.path();
-                    if (!stream_detail::is_path_within_root(full_path, scan_root)) {
+                    if (std::filesystem::path parent = full_path.parent_path(); parent != folder) {
+                        folder = std::move(parent);
+                        folder_in_root = stream_detail::is_path_within_root(folder, scan_root);
+                        std::error_code rel_ec; // On an error the result is empty.
+                        folder_rel = std::filesystem::relative(folder, scan_root, rel_ec);
+                    }
+                    if (!folder_in_root) {
                         ++stats.skipped_symlinks;
                         it.increment(ec);
                         continue;
                     }
-                    std::error_code rel_ec;
-                    const std::filesystem::path rel = std::filesystem::relative(full_path, scan_root, rel_ec);
-                    if (rel_ec || rel.empty()) {
+                    if (folder_rel.empty()) {
                         ++stats.skipped_invalid_paths;
                         it.increment(ec);
                         continue;
@@ -822,7 +867,7 @@ public:
 
                     std::string stem;
                     std::string ext;
-                    if (!parse_stream_relative_path(rel, stem, ext)) {
+                    if (!parse_stream_relative_path(folder_rel / full_path.filename(), stem, ext)) {
                         // Check if it is an ignored extensionless README vs invalid path
                         const auto u8_name = full_path.filename().u8string();
                         const std::string leaf_name(
@@ -928,11 +973,7 @@ public:
         // both of which would replace the slot): highest-precedence path wins; the rest
         // are skipped and named.
         {
-            std::unordered_map<std::string, std::size_t> winners;
-            next_entries.reserve(scanned.size());
-            winners.reserve(scanned.size());
-            for (auto& row : scanned) {
-                auto& item = row.entry;
+            const auto asset_of = [](const StreamEntry& item) {
                 uint64_t number = 0u;
                 if (!parse_entry_number_stem(item.stem, number)) {
                     number = stem_hash64(item.stem);
@@ -940,6 +981,23 @@ public:
                 std::string ident = std::to_string(number);
                 ident.push_back('\n');
                 ident.append(item.ext);
+                return ident;
+            };
+            std::unordered_map<std::string, std::size_t> files_of_asset;
+            files_of_asset.reserve(scanned.size());
+            for (const auto& row : scanned) {
+                ++files_of_asset[asset_of(row.entry)];
+            }
+            drop_blocked(0u, [&](const StreamEntry& item) {
+                return !is_resource_loose_ext(item.ext) || files_of_asset[asset_of(item)] > 1u;
+            });
+
+            std::unordered_map<std::string, std::size_t> winners;
+            next_entries.reserve(scanned.size());
+            winners.reserve(scanned.size());
+            for (auto& row : scanned) {
+                auto& item = row.entry;
+                std::string ident = asset_of(item);
                 const auto found = winners.find(ident);
                 if (found != winners.end()) {
                     ++stats.skipped_stem_collisions;
@@ -1588,13 +1646,8 @@ struct StreamAssetMeta {
     bool required = entry.is_resource || raw.file_type_id == kDrawableType || raw.file_type_id == 4u ||
                     is_mount_only_stream_type(raw.file_type_id) || raw.file_type_id == kMapTypesFileTypeId ||
                     raw.file_type_id == kClipDictFileTypeId || raw.file_type_id == kFrameFilterFileTypeId ||
-                    raw.file_type_id == kMotionMatcherFileTypeId;
-    // Not .zmt: the title keeps many of those as plain RBF0/PSIN data (its phone layouts,
-    // say), for which rsc=0 is right. One that starts with RSC8 is still caught below.
-    for (const auto ext : {"zdd", "ztd", "zdr", "zbn", "zcd", "zft", "zpt",
-                           "zvr", "zmap", "ztyp", "zfd", "zmmd"}) {
-        required = required || anim_detail::ext_is(entry.ext, ext);
-    }
+                    raw.file_type_id == kMotionMatcherFileTypeId || is_resource_loose_ext(entry.ext);
+    // For a plain .zmt rsc=0 is right. One that starts with RSC8 is still caught below.
     const auto& path = entry.local_utf8_path;
     if (!required) {
         // Also recognize RSC8 files with an extension outside the known catalog.

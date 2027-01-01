@@ -3669,9 +3669,102 @@ void test_stream_checks_open_a_file_once() {
     check(count_file_lookups([&] { good = preflight_stream_file(refused, "zcd") == nullptr; }) == 1 && !good,
           "the checks of a refused clip dictionary open it once");
 }
+
+void test_stream_scan_resolves_folders_not_files() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_scan_lookups");
+    const std::vector<uint8_t> bytes(4u, 1u);
+    folder.write("first.zdr", bytes);
+    StreamIndex index;
+    const int one_file = count_file_lookups([&] { index.scan(folder.path); });
+    for (int i = 0; i < 20; ++i) {
+        folder.write(("more" + std::to_string(i) + ".zdr").c_str(), bytes);
+    }
+    const int many_files = count_file_lookups([&] { index.scan(folder.path); });
+    check(index.snapshot_entries().size() == 21u && many_files == one_file,
+          "stream scan: more files in a folder need no more path lookups");
+}
 #endif
 
 #if defined(_WIN32)
+// A file that Windows lists but does not let anyone open while this object lives.
+class BlockedFile {
+public:
+    explicit BlockedFile(std::filesystem::path path) : path_(std::move(path)) {
+        ACL nobody{};
+        InitializeAcl(&nobody, sizeof(nobody), ACL_REVISION);
+        set_access(&nobody);
+    }
+    ~BlockedFile() { set_access(nullptr); }
+    BlockedFile(const BlockedFile&) = delete;
+    BlockedFile& operator=(const BlockedFile&) = delete;
+
+private:
+    void set_access(ACL* list) const {
+        SECURITY_DESCRIPTOR security{};
+        InitializeSecurityDescriptor(&security, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorDacl(&security, TRUE, list, FALSE);
+        SetFileSecurityW(path_.c_str(), DACL_SECURITY_INFORMATION, &security);
+    }
+    std::filesystem::path path_;
+};
+
+void test_blocked_stream_file_does_not_displace_a_working_one() {
+    using namespace vise_vfs;
+    const TempStreamFolder folder("vise_vfs_unit_blocked");
+    const auto loose = folder.path / "loose";
+    const std::vector<std::filesystem::path> packages{folder.path / "package"};
+    std::filesystem::create_directories(loose);
+    std::filesystem::create_directories(packages[0]);
+    folder.write("loose/clip.zcd", make_minimal_zcd());
+    folder.write("package/clip.zcd", make_minimal_zcd());
+    folder.write("package/other.zcd", make_minimal_zcd());
+    const BlockedFile blocked(loose / "clip.zcd");
+    std::error_code ec;
+    if (!std::filesystem::canonical(loose / "clip.zcd", ec).empty()) {
+        std::printf("skipped: blocked stream files (this account can open every file, or the drive has no permissions)\n");
+        return;
+    }
+
+    StreamIndex index;
+    const auto from_package = [&] {
+        const auto entries = index.snapshot_entries();
+        return std::count_if(entries.begin(), entries.end(), [&](const StreamEntry& entry) {
+            const auto* utf8 = reinterpret_cast<const char8_t*>(entry.local_utf8_path.c_str());
+            return std::filesystem::path(utf8).parent_path() == packages[0];
+        });
+    };
+    auto stats = index.scan(loose, 65536u, packages);
+    check(stats.file_count == 2u && from_package() == 2 && stats.skipped_symlinks == 1u &&
+              stats.skipped_stem_collisions == 0u,
+          "blocked stream file: the package's file of the same name is used");
+    stats = index.scan(loose, 2u, packages);
+    check(stats.file_count == 2u && from_package() == 2 && !stats.hit_file_limit,
+          "blocked stream file: it does not count towards the file limit");
+
+    folder.write("loose/other.zcd", make_refused_zcd());
+    stats = index.scan(loose, 65536u, packages);
+    check(stats.file_count == 2u && from_package() == 1 && stats.skipped_stem_collisions == 1u,
+          "blocked stream file: a damaged file that can be opened keeps its place");
+
+    std::filesystem::remove(loose / "other.zcd");
+    check(index.scan(loose).file_count == 1u, "blocked stream file: one without a rival stays in the list");
+    std::string reason;
+    MockStreamBackend backend;
+    StreamRouter router(&index, &backend, [](StreamEventKind, const char*, const char* detail, void* user) {
+        *static_cast<std::string*>(user) = detail;
+    }, &reason);
+    std::size_t failures = 0u;
+    check(router.bind_pending(&failures) == 0u && failures == 1u && reason.find("unreadable") != std::string::npos,
+          "blocked stream file: the mount reports it");
+
+    folder.write("loose/sound.awc", std::vector<uint8_t>(16u, 1u));
+    const BlockedFile blocked_sound(loose / "sound.awc");
+    stats = index.scan(loose);
+    check(stats.file_count == 1u && stats.skipped_symlinks == 1u,
+          "blocked stream file: a kind that the mount would not refuse is skipped");
+}
+
 void test_full_animation_catalog_reads_no_more_files() {
     using namespace vise_vfs;
     const TempStreamFolder folder("vise_vfs_unit_full_catalog");
@@ -5463,8 +5556,10 @@ int main() {
     test_refused_clip_dictionaries_keep_their_reason();
 #if defined(_WIN32) && !defined(_DLL)
     test_stream_checks_open_a_file_once();
+    test_stream_scan_resolves_folders_not_files();
 #endif
 #if defined(_WIN32)
+    test_blocked_stream_file_does_not_displace_a_working_one();
     test_full_animation_catalog_reads_no_more_files();
 #endif
     test_stream_pass_is_reported_once();
