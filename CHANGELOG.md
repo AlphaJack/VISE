@@ -8,17 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.3.0] - 2027-01-02
+
+[Full release notes](docs/releases/v1.3.0.md)
+
 ### Added
 
-- **Catalogue Items from a Template (`core/`, #791):** `*.modshop.json` takes a top-level `items` array that copies a stock item's rows under a new item in the item, price and unlock files at startup, with the kit or part it names and its price optionally replaced ([`docs/modshop-items.md`](docs/modshop-items.md)).
+- **Catalogue Items from a Template (`core/`, #791, #792):** `*.modshop.json` takes a top-level `items` array that copies a stock item's rows under a new item in the item, price and unlock files at startup, with the kit or part it names and its price optionally replaced ([`docs/modshop-items.md`](docs/modshop-items.md)), plus multi-item list-view refresh and live price-site relocation across list shifts.
 - **Add-on Vehicle Handling Clones, Named Stock Entries & Opt-in Tint Rebuild (`plugins/vise-vfs/`, `core/`, #775, #776, #675):** serves stock entries by name with optional diffs (`#775`), clones `handling` rows with typed `f32` / `u64` / dotted `set` fields and strict PSIN bounds checks (`#776`), and adds opt-in `common.rpf` rebuild (`allow_unsigned_archives = 1`) for add-on vehicle tints with TOC overflow guards (`#675`).
-- **Flight Keys, Dashboard HUD, Compass HUD & Turkish Weapon Customizer (`plugins/vise-menu/`, `scripts/examples/`, #770, #771, #772, #764, #642):** adds non-QWERTY **Flight Keys** (`Auto` / `QWERTY` / `AZERTY` / `QWERTZ`) with lazy per-tick `HKL` caching (`#770`), bundled **Dashboard HUD** (`#771`) and **Compass HUD** (`#772`) examples, `MenuI18n::format` whole-string format keys (`#642`), and updated Turkish localization (`#764`).
+- **Flight Keys, Dashboard HUD, Compass HUD & Turkish Localization (`plugins/vise-menu/`, `scripts/examples/`, #770, #771, #772, #764, #790, #642):** adds non-QWERTY **Flight Keys** (`Auto` / `QWERTY` / `AZERTY` / `QWERTZ`) with lazy per-tick `HKL` caching (`#770`), bundled **Dashboard HUD** (`#771`) and **Compass HUD** (`#772`) examples, `MenuI18n::format` whole-string format keys (`#642`), and updated Turkish localization (`#764`, `#790`).
 - **Outfit Content Tag Natives & Tracked-Spawn Receipts (`core/`, `sdk/`, #618, #674, #723):** adds `VISE::_SET_OUTFIT_CONTENT_TAG`, `VISE::_IS_OUTFIT_CONTENT_TAG_ON`, and `VISE::_GET_OUTFIT_ITEM_CONTENT_TAG` on 1.0.2.1 with automatic unload cleanup (`#618`), additive generation-tagged tracked-spawn receipts with bounded cleanup drain (`#674`), and offline radio-wheel metadata prototype tests (`#723`).
-- **VISE Manager Runner Detection, Overwrite Backups & Localized Hub (`tools/vise-manager/`, #756, #751, #576):** auto-detects **WingVIn** and **CNF 2.0** (`cnf.exe` / `bin\`) runner layouts, adds confirmed overwrite with `.bak` backups for locally modified Hub files (while keeping uninstall non-destructive), surfaces full HTTP `.source()` error causes with DoH retry fallback, and supports localized Hub titles/descriptions with English fallback.
+- **VISE Manager CNF 2.0 / WingVIn Support, Overwrite Backups & Localized Hub (`tools/vise-manager/`, #756, #751, #576):** auto-detects **WingVIn** and **CNF 2.0** (`cnf.exe` / `bin\` + root `launch.cmd` playback), adds confirmed overwrite with `.bak` backups for locally modified Hub files (while keeping uninstall non-destructive), surfaces full HTTP `.source()` error causes with DoH retry fallback, and supports localized Hub titles/descriptions with English fallback.
 
 ### Changed
 
-- **D3D12 Upload Arena for In-Place UI Pictures (`core/`, #719):** reuses a single ring-buffered D3D12 upload arena with per-texture fence tracking, non-blocking busy checks, and atomic untracked-texture retirement.
+- **D3D12 Upload Arena & Overlay Sync for In-Place UI Pictures (`core/`, #719):** reuses a single ring-buffered D3D12 upload arena with per-texture fence tracking, non-blocking busy checks, and atomic untracked-texture retirement, and coordinates `Dx12ImGuiOverlay` command-queue `ExecuteCommandLists` + `Signal` and internal `CreateCommittedResource` allocations across `vise_core.dll` and `vise-menu.asi` so in-process DX12 overlays never stall or hijack in-place picture updates (Shrike compatibility).
+- **Bundled Kerosene v0.15.6-alpha & Clean Installer Staging (`packaging/kerosene.json`, `scripts/Install-VISE.ps1`):** updates bundled Kerosene to `v0.15.6-alpha` (Mod Shop Anywhere on Tequila 1.0, weather lock, KERO Radio VISE crash fix, ViceHook 0.38.1) and switches `Install-VISE.ps1` atomic staging filenames from random 3-letter extensions to clean `.tmp` suffixes.
 - **Security Policy (`SECURITY.md`):** adds a formal vulnerability reporting policy and enables GitHub Private Vulnerability Reporting.
 
 ### Fixed
