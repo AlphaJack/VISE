@@ -2955,5 +2955,15 @@
   "MODS": "MODLAR",
   "No Mods Available": "Kullanılabilir Mod Yok",
   "This weapon has no customizable mod slots.": "Bu silahta özelleştirilebilir mod yuvası yok.",
-  "CUSTOMIZE WEAPON": "SİLAHI ÖZELLEŞTİR"
+  "CUSTOMIZE WEAPON": "SİLAHI ÖZELLEŞTİR",
+  "Flight Keys": "Uçuş Tuşları",
+  "Keyboard layout of the noclip and freecam movement keys. Auto follows your Windows keyboard.": "NOCLIP ve serbest kamera hareket tuşlarının klavye düzeni. Otomatik, Windows klavyenizi izler.",
+  "Auto": "Otomatik",
+  "Gamepad Open Shortcut": "Kumanda ile Açma Kısayolu",
+  "Allows the controller button chord to open and close the menu. Turn off to open via keyboard only while still browsing with a gamepad.": "Kumanda düğme kombinasyonunun menüyü açıp kapatmasına izin verir. Kumandayla gezinmeye devam ederken menüyü yalnızca klavyeyle açmak için kapatın.",
+  "Remove All Clothes": "Tüm Kıyafetleri Çıkar",
+  "Removes all worn clothing slots while preserving or defaulting to modeled base anatomy parts when enabled.": "Giyilen tüm kıyafet yuvalarını çıkarır; etkinse modellenmiş temel vücut parçalarını korur veya varsayılan olarak kullanır.",
+  "Removes all worn clothing slots in one step while keeping or defaulting to modeled base anatomy parts when enabled.": "Giyilen tüm kıyafet yuvalarını tek adımda çıkarır; etkinse modellenmiş temel vücut parçalarını korur veya varsayılan olarak kullanır.",
+  "Default to Modeled Base Parts": "Modellenmiş Temel Parçaları Varsayılan Yap",
+  "ON preserves existing nude NPC anatomy parts and defaults stripped top/bottom/full slots to modeled base parts instead of blank geometry.": "AÇIKKEN mevcut çıplak NPC vücut parçalarını korur ve çıkarılan üst/alt/tam yuvaları boş geometri yerine modellenmiş temel parçalara döndürür."
 }
