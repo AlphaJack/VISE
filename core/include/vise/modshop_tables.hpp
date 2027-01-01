@@ -13,6 +13,8 @@
 //    with 64-byte prologue verification and 16-byte safe steal via InlineHook,
 //    and publishing shop tabs, offer pairs, items, prices, unlocks, parts,
 //    metal deformation boxes, and vehicle kit compatibility rows.
+//    Top-level `items` clone catalogue items from any stock template into the
+//    item, price and unlock files (docs/modshop-items.md).
 // 3. Internal C-ABI bridge table vise_modshop_api_v1 for core_dll and Luau.
 
 #include <vise.h>
@@ -345,6 +347,7 @@ inline constexpr std::size_t kPsoMaxBlockCount      = 65535u;
 inline constexpr int         kPsoMaxCopyDepth       = 20;
 inline constexpr std::size_t kModShopMaxJsonBytes   = 64u * 1024u;
 inline constexpr std::size_t kModShopMaxPartsPerMod = 64u;
+inline constexpr std::size_t kModShopMaxItemsPerMod = 64u;
 inline constexpr std::size_t kModShopMaxTabsPerMod  = 32u;
 inline constexpr std::size_t kModShopMaxModelsPerPart = 32u;
 inline constexpr std::size_t kModShopMaxJsonDepth   = 8u;
@@ -745,6 +748,19 @@ struct ModShopPart {
     std::vector<uint32_t> deny_models;
 };
 
+// A catalogue item cloned from a stock template (`items` in *.modshop.json).
+struct ModShopItem {
+    std::string id;         // for logs: the `item` text as given
+    uint32_t item = 0u;     // new item key
+    uint32_t copy = 0u;     // template of the item row (and name row)
+    uint32_t prices = 0u;   // template of the price and unlock rows; 0 = copy
+    uint32_t kit = 0u;      // kit or part the new item names; 0 = the template's
+    uint32_t price = 0u;
+    bool     has_price = false;
+
+    [[nodiscard]] uint32_t price_template() const noexcept { return prices != 0u ? prices : copy; }
+};
+
 struct ModShopMod {
     std::string id;
     std::string source_path;
@@ -755,6 +771,7 @@ struct ModShopMod {
     std::string tab_label;
     std::vector<ModShopTab> tabs;
     std::vector<ModShopPart> parts;
+    std::vector<ModShopItem> items;
     std::vector<ModShopMetalBox> boxes;
     std::vector<uint32_t> categories_with_glass;
     std::vector<uint32_t> categories_without_glass;
@@ -904,6 +921,9 @@ private:
     static bool build_prices(const ModShopMod& mod, PsoTableEditor& ed);
     static bool build_unlocks(const ModShopMod& mod, PsoTableEditor& ed);
     static bool build_items(const ModShopMod& mod, PsoTableEditor& ed);
+    static bool build_item_prices(const ModShopMod& mod, PsoTableEditor& ed);
+    static bool build_item_unlocks(const ModShopMod& mod, PsoTableEditor& ed);
+    static bool build_item_rows(const ModShopMod& mod, PsoTableEditor& ed);
     static bool build_shop(const ModShopMod& mod, PsoTableEditor& ed);
     static bool build_parts(const ModShopMod& mod, PsoTableEditor& ed);
     static bool build_cars(const ModShopMod& mod, PsoTableEditor& ed);

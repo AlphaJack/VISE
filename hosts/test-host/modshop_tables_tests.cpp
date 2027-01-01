@@ -2008,6 +2008,326 @@ static void test_modshop_all_builders_and_isolation()
 #endif
 }
 
+// items[]: catalogue items cloned from any stock template (item, price and unlock files).
+static void test_modshop_items_from_template()
+{
+    constexpr uint32_t kTemplate = 0x20000001u;  // sorts before GLASS_ITEM
+    constexpr uint32_t kTemplateKit = 0x20000002u;
+    constexpr uint32_t kNewItem = 0x30000001u;
+    constexpr uint32_t kNewKit = 0x30000002u;
+    constexpr uint32_t kPriceTemplate = 0x10000001u;
+
+    // Parser: items alone are a whole manifest; bad items are refused.
+    {
+        const std::string_view only_items = R"({
+          "schema": "vise.modshop.v1",
+          "id": "mycar",
+          "items": [
+            { "item": "mycar_item", "copy": "0x20000001", "prices": "0x10000001", "kit": "0x30000002" },
+            { "item": "mycar_hood", "copy": "0x20000001", "price": 4500 }
+          ]
+        })";
+        ModShopMod mod{};
+        std::string err;
+        CHECK(parse_modshop_json(only_items, mod, err));
+        CHECK(mod.parts.empty() && mod.items.size() == 2u);
+        CHECK(mod.items[0].item == modshop_joaat("mycar_item") && mod.items[0].id == "mycar_item");
+        CHECK(mod.items[0].copy == kTemplate && mod.items[0].prices == kPriceTemplate);
+        CHECK(mod.items[0].kit == kNewKit && !mod.items[0].has_price);
+        CHECK(mod.items[0].price_template() == kPriceTemplate);
+        CHECK(mod.items[1].price_template() == kTemplate);
+        CHECK(mod.items[1].has_price && mod.items[1].price == 4500u);
+
+        const std::vector<std::string> bad = {
+            R"({"version": 1, "items": []})",
+            R"({"version": 1, "items": {}})",
+            R"({"version": 1, "items": [1]})",
+            R"({"version": 1, "items": [{"item": "a"}]})",
+            R"({"version": 1, "items": [{"copy": "b"}]})",
+            R"({"version": 1, "items": [{"item": "a", "copy": "a"}]})",
+            R"({"version": 1, "items": [{"item": "a", "copy": "b", "prices": "a"}]})",
+            R"({"version": 1, "items": [{"item": "a", "copy": "b", "price": -1}]})",
+            R"({"version": 1, "items": [{"item": "a", "copy": "b", "kit": 0}]})",
+            R"({"version": 1, "items": [{"item": "a", "copy": "b"}, {"item": "a", "copy": "c"}]})",
+            R"({"version": 1, "items": [{"item": "a", "copy": "b"}], "parts": [{"item": "a"}]})",
+        };
+        for (const auto& b : bad) {
+            ModShopMod m{};
+            std::string e;
+            CHECK(!parse_modshop_json(b, m, e));
+        }
+
+        ModShopRegistry reg;
+        ModShopMod empty{};
+        empty.id = "empty";
+        CHECK(!reg.add(std::move(empty), err));
+    }
+
+    BumpArena bump;
+
+    // Item file: the template's row is cloned with its kit replaced; the name row too.
+    {
+        constexpr uint32_t kItemRow = 0x65000001u;
+        constexpr uint32_t kNameRow = 0x65000002u;
+        const PsoMember root_m[] = {
+            make_member(0x65000010u, 0u, 5u, 0u, kModShopItemContainer),
+            make_member(kModShopNameList, 16u, 82u, 2u),
+            make_member(0x65000011u, 0u, 5u, 0u, kNameRow),
+        };
+        const PsoMember cont_m[] = {
+            make_member(kModShopItemRows, 0u, 82u, 1u),
+            make_member(0x65000012u, 0u, 5u, 0u, kItemRow),
+        };
+        const PsoMember irow_m[] = {
+            make_member(0x65000013u, 0u, 8u),
+            make_member(0x65000014u, 8u, 20u),
+            make_member(0x65000015u, 12u, 20u),
+        };
+        const PsoMember nrow_m[] = {
+            make_member(0x65000016u, 0u, 8u),
+            make_member(0x65000017u, 8u, 20u),
+        };
+        const PsoShape shapes[] = {
+            make_shape(kPsoRootItems, root_m, 3u, 32u),
+            make_shape(kModShopItemContainer, cont_m, 2u, 16u),
+            make_shape(kItemRow, irow_m, 3u, 16u),
+            make_shape(kNameRow, nrow_m, 2u, 16u),
+        };
+
+        std::vector<uint8_t> rbuf(32u, 0u);
+        std::vector<uint8_t> irows(32u, 0u); // [0]: template, [1]: GLASS_ITEM
+        std::vector<uint8_t> nrows(16u, 0u); // [0]: template
+        wr_u64(irows.data() + 0u, kTemplate);
+        wr_u32(irows.data() + 8u, 0x65000100u);  // another field
+        wr_u32(irows.data() + 12u, kTemplateKit);
+        wr_u64(irows.data() + 16u, kModShopGlassItem);
+        wr_u32(irows.data() + 24u, 0x65000100u);
+        wr_u32(irows.data() + 28u, kModShopGlassPart); // the part/kit field is at +12
+        wr_u64(nrows.data(), kTemplate);
+        wr_u32(nrows.data() + 8u, 0x65000200u);
+
+        wr_u64(rbuf.data() + 0u, pso_ref_encode(1, 0u));
+        wr_u16(rbuf.data() + 8u, 2u);
+        wr_u16(rbuf.data() + 10u, 2u);
+        wr_u64(rbuf.data() + 16u, pso_ref_encode(2, 0u));
+        wr_u16(rbuf.data() + 24u, 1u);
+        wr_u16(rbuf.data() + 26u, 1u);
+
+        PsoBlock blocks[] = {
+            {kPsoRootItems, 32u, rbuf.data()},
+            {kItemRow, 32u, irows.data()},
+            {kNameRow, 16u, nrows.data()},
+        };
+        PsoTables tbl{pso_ref_encode(0, 0u), shapes, 4u, blocks, 3u, nullptr};
+
+        ModShopRegistry reg;
+        ModShopMod m{};
+        m.id = "items_only";
+        ModShopItem it{};
+        it.id = "mycar_item";
+        it.item = kNewItem;
+        it.copy = kTemplate;
+        it.prices = kPriceTemplate;
+        it.kit = kNewKit;
+        m.items.push_back(it);
+        std::string err;
+        CHECK(reg.add(std::move(m), err));
+
+        uint32_t rk = 0u;
+        CHECK(reg.has_work(tbl, &rk) && rk == kPsoRootItems);
+        auto c = reg.apply(tbl, kPsoRootItems, &BumpArena::alloc, &bump, false);
+        CHECK(c.size() == 1u);
+        CHECK(rd_u16(rbuf.data() + 8u) == 3u);
+        CHECK(rd_u16(rbuf.data() + 24u) == 2u);
+
+        PsoTableEditor inspect(tbl);
+        uint32_t idx = 0u;
+        CHECK(inspect.find_key(kModShopItemContainer, 0, 0u, kModShopItemRows, kNewItem, &idx));
+        PsoListView lv{};
+        CHECK(inspect.list_view(kModShopItemContainer, 0, 0u, kModShopItemRows, lv));
+        uint8_t row[16]{};
+        CHECK(inspect.read_now(lv.elem_block, lv.elem_off + static_cast<uint64_t>(idx) * 16u, row,
+                               16u));
+        CHECK(rd_u64(row) == kNewItem);
+        CHECK(rd_u32(row + 8u) == 0x65000100u);
+        CHECK(rd_u32(row + 12u) == kNewKit);
+
+        CHECK(inspect.find_key(kPsoRootItems, 0, 0u, kModShopNameList, kNewItem, &idx));
+        PsoListView nv{};
+        CHECK(inspect.list_view(kPsoRootItems, 0, 0u, kModShopNameList, nv));
+        uint8_t nrow[16]{};
+        CHECK(inspect.read_now(nv.elem_block, nv.elem_off + static_cast<uint64_t>(idx) * 16u, nrow,
+                               16u));
+        CHECK(rd_u32(nrow + 8u) == 0x65000200u); // the template's label stays
+        c[0].put_back(true);
+        CHECK(rd_u16(rbuf.data() + 8u) == 2u);
+
+        // A template missing from the item rows rejects the mod for this file.
+        ModShopRegistry reg2;
+        ModShopMod missing{};
+        missing.id = "missing_template";
+        ModShopItem mi{};
+        mi.item = kNewItem;
+        mi.copy = 0x7FFFFFFFu;
+        missing.items.push_back(mi);
+        CHECK(reg2.add(std::move(missing), err));
+        CHECK(reg2.apply(tbl, kPsoRootItems, &BumpArena::alloc, &bump, false).empty());
+        CHECK(reg2.get_stats().files_rejected == 1u);
+
+        // Shop and vehicle files are skipped for a mod without parts.
+        CHECK(reg2.apply(tbl, kPsoRootShop, &BumpArena::alloc, &bump, false).empty());
+        CHECK(reg2.get_stats().files_skipped == 1u);
+    }
+
+    // Price file: the price template's rows are cloned where it has one, with the amount set.
+    {
+        constexpr uint32_t kPriceRow = 0x66000001u;
+        const PsoMember rm[] = {
+            make_member(kModShopPriceLists[0], 0u, 82u, 4u),
+            make_member(kModShopPriceLists[1], 16u, 82u, 4u),
+            make_member(kModShopPriceLists[2], 32u, 82u, 4u),
+            make_member(kModShopPriceLists[3], 48u, 82u, 4u),
+            make_member(kModShopMemberSkipName, 0u, 5u, 0u, kPriceRow),
+        };
+        const PsoMember rowm[] = {
+            make_member(0x66000003u, 0u, 8u),
+            make_member(0x66000004u, 8u, 5u, 0u, kModShopCashShape),
+        };
+        const PsoMember cm[] = {
+            make_member(0x66000005u, 0u, 20u),
+            make_member(kModShopCashAmountMember, 4u, 20u),
+        };
+        const PsoShape shapes[] = {
+            make_shape(kPsoRootPrices, rm, 5u, 64u),
+            make_shape(kPriceRow, rowm, 2u, 16u),
+            make_shape(kModShopCashShape, cm, 2u, 8u),
+        };
+        std::vector<uint8_t> rbuf(64u, 0u);
+        std::array<std::vector<uint8_t>, 4> lbufs;
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            lbufs[i].assign(16u, 0u);
+            // List 3 has another item only: the template is skipped there.
+            wr_u64(lbufs[i].data(), i == 3u ? 0x66660001u : kPriceTemplate);
+            wr_u32(lbufs[i].data() + 8u, kModShopCashCurrency);
+            wr_u32(lbufs[i].data() + 12u, 90000u);
+            wr_u64(rbuf.data() + i * 16u, pso_ref_encode(static_cast<int>(i + 1u), 0u));
+            wr_u16(rbuf.data() + i * 16u + 8u, 1u);
+            wr_u16(rbuf.data() + i * 16u + 10u, 1u);
+        }
+        PsoBlock blocks[] = {
+            {kPsoRootPrices, 64u, rbuf.data()},
+            {kPriceRow, 16u, lbufs[0].data()},
+            {kPriceRow, 16u, lbufs[1].data()},
+            {kPriceRow, 16u, lbufs[2].data()},
+            {kPriceRow, 16u, lbufs[3].data()},
+        };
+        PsoTables tbl{pso_ref_encode(0, 0u), shapes, 3u, blocks, 5u, nullptr};
+
+        ModShopRegistry reg;
+        ModShopMod m{};
+        m.id = "item_prices";
+        ModShopItem keep{};
+        keep.item = kNewItem;
+        keep.copy = kTemplate;
+        keep.prices = kPriceTemplate;
+        m.items.push_back(keep);
+        ModShopItem priced{};
+        priced.item = kNewItem + 1u;
+        priced.copy = kTemplate;
+        priced.prices = kPriceTemplate;
+        priced.price = 4500u;
+        priced.has_price = true;
+        m.items.push_back(priced);
+        std::string err;
+        CHECK(reg.add(std::move(m), err));
+        auto c = reg.apply(tbl, kPsoRootPrices, &BumpArena::alloc, &bump, true);
+        CHECK(c.size() == 1u);
+
+        PsoTableEditor inspect(tbl);
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            PsoListView counted{};
+            CHECK(inspect.list_view(kPsoRootPrices, 0, 0u, kModShopPriceLists[i], counted));
+            CHECK(counted.count == (i == 3u ? 1u : 3u));
+        }
+        PsoListView lv{};
+        CHECK(inspect.list_view(kPsoRootPrices, 0, 0u, kModShopPriceLists[0], lv));
+        uint32_t idx = 0u;
+        uint8_t row[16]{};
+        CHECK(inspect.find_key(kPsoRootPrices, 0, 0u, kModShopPriceLists[0], kNewItem, &idx));
+        CHECK(inspect.read_now(lv.elem_block, lv.elem_off + static_cast<uint64_t>(idx) * 16u, row,
+                               16u));
+        CHECK(rd_u32(row + 12u) == 90000u); // the template's amount
+        CHECK(inspect.find_key(kPsoRootPrices, 0, 0u, kModShopPriceLists[0], kNewItem + 1u, &idx));
+        CHECK(inspect.read_now(lv.elem_block, lv.elem_off + static_cast<uint64_t>(idx) * 16u, row,
+                               16u));
+        CHECK(rd_u32(row + 12u) == 4500u);
+        uint32_t live = 0u;
+        CHECK(reg.get_price(kNewItem + 1u, live) && live == 4500u);
+        c[0].put_back(false);
+    }
+
+    // Unlock file: every unlock list that holds the price template gets the item.
+    {
+        constexpr uint32_t kUnlockRow = 0x67000001u;
+        constexpr uint32_t kAward = 0x67000002u;
+        const PsoMember root_m[] = {
+            make_member(kModShopMemberSkipName, 0u, 20u),
+            make_member(0x67000010u, 8u, 5u, 0u, kModShopUnlockOwner),
+            make_member(0x67000011u, 24u, 5u, 0u, kAward),
+        };
+        const PsoMember award_m[] = {
+            make_member(0x67000012u, 0u, 5u, 0u, kModShopUnlockOwner),
+        };
+        const PsoMember owner_m[] = {
+            make_member(kModShopUnlockList, 0u, 82u, 1u),
+            make_member(0x67000013u, 0u, 5u, 0u, kUnlockRow),
+        };
+        const PsoMember row_m[] = {make_member(0x67000014u, 0u, 8u)};
+        const PsoShape shapes[] = {
+            make_shape(kPsoRootUnlocks, root_m, 3u, 40u),
+            make_shape(kAward, award_m, 1u, 16u),
+            make_shape(kModShopUnlockOwner, owner_m, 2u, 16u),
+            make_shape(kUnlockRow, row_m, 1u, 8u),
+        };
+        std::vector<uint8_t> root_buf(40u, 0u);
+        std::vector<uint8_t> first(8u, 0u);
+        std::vector<uint8_t> second(16u, 0u);
+        wr_u64(first.data(), kPriceTemplate);
+        wr_u64(second.data(), kPriceTemplate);
+        wr_u64(second.data() + 8u, 0x67670001u);
+        wr_u64(root_buf.data() + 8u, pso_ref_encode(1, 0u));
+        wr_u16(root_buf.data() + 16u, 1u);
+        wr_u16(root_buf.data() + 18u, 1u);
+        wr_u64(root_buf.data() + 24u, pso_ref_encode(2, 0u));
+        wr_u16(root_buf.data() + 32u, 2u);
+        wr_u16(root_buf.data() + 34u, 2u);
+
+        PsoBlock blocks[] = {
+            {kPsoRootUnlocks, 40u, root_buf.data()},
+            {kUnlockRow, 8u, first.data()},
+            {kUnlockRow, 16u, second.data()},
+        };
+        PsoTables tbl{pso_ref_encode(0, 0u), shapes, 4u, blocks, 3u, nullptr};
+
+        ModShopRegistry reg;
+        ModShopMod m{};
+        m.id = "item_unlocks";
+        ModShopItem it{};
+        it.item = kNewItem;
+        it.copy = kTemplate;
+        it.prices = kPriceTemplate;
+        m.items.push_back(it);
+        std::string err;
+        CHECK(reg.add(std::move(m), err));
+        auto c = reg.apply(tbl, kPsoRootUnlocks, &BumpArena::alloc, &bump, false);
+        CHECK(c.size() == 1u);
+        CHECK(rd_u16(root_buf.data() + 16u) == 2u);
+        CHECK(rd_u16(root_buf.data() + 32u) == 3u);
+        c[0].put_back(true);
+        CHECK(rd_u16(root_buf.data() + 16u) == 1u && rd_u16(root_buf.data() + 32u) == 2u);
+    }
+}
+
 } // namespace
 
 int main()
@@ -2022,6 +2342,7 @@ int main()
     test_t9_t10_json_parser();
     test_mod_package_and_registry_e2e();
     test_modshop_all_builders_and_isolation();
+    test_modshop_items_from_template();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "modshop_tables_tests: %d failure(s)\n", g_failures);
