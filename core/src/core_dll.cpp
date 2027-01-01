@@ -461,7 +461,8 @@ public:
                 GetTickCount64());
         }
 
-        const bool has_watermark = vise::core::update_reminder_state().watermark_visible();
+        const bool has_watermark =
+            vise::core::update_reminder_state().watermark_visible_external(GetTickCount64());
         const bool has_luau_hud =
             luau_ui_bound_ && luau_dispatch_ui_ != nullptr &&
             (luau_has_ui_handlers_ == nullptr || luau_has_ui_handlers_(0) != 0);
