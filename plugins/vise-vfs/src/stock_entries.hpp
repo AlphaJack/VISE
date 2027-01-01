@@ -34,14 +34,18 @@ inline constexpr std::size_t kMaxItems = 256u;
 inline constexpr std::uint64_t kMaxTotalBytes = 512ull << 20;
 
 // A new entry's name: 1 to 80 lowercase letters, digits or `_`, not `0x` and 16 hex digits
-// (that is a key). Served as `<name>.<ext>`, registered under the hash of its name.
+// (that is a key) nor a Windows device name (`con`, `nul`, `com1`...). Served as `<name>.<ext>`, registered under the hash of its name.
 inline constexpr std::size_t kMaxNameBytes = 80u;
 
 [[nodiscard]] inline bool valid_name(std::string_view s) noexcept {
     const bool numbered = s.size() == 18u && s.substr(0u, 2u) == "0x" &&
                           std::all_of(s.begin() + 2, s.end(),
                                       [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
-    return !s.empty() && s.size() <= kMaxNameBytes && !numbered &&
+    // Windows device names: `nul.zmt` may open the device, not a file.
+    const bool device = s == "con" || s == "prn" || s == "aux" || s == "nul" ||
+                        (s.size() == 4u && (s.substr(0u, 3u) == "com" || s.substr(0u, 3u) == "lpt") && s[3] >= '1' &&
+                         s[3] <= '9');
+    return !s.empty() && s.size() <= kMaxNameBytes && !numbered && !device &&
            std::all_of(s.begin(), s.end(),
                        [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
 }
@@ -138,7 +142,7 @@ struct ParseResult {
         }
         if (name != nullptr) {
             if (name->type != JsonValue::Type::String || !valid_name(name->text)) {
-                return fail(where + "name: 1 to 80 lowercase letters, digits or _ (not a key)");
+                return fail(where + "name: 1 to 80 lowercase letters, digits or _ (not a key, not a reserved device name)");
             }
             decl.name = name->text;
             decl.key = vise_vfs::stem_hash64(decl.name);

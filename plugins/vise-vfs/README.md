@@ -289,7 +289,7 @@ packages/<id>/entries/
 | Key | Meaning |
 | :--- | :--- |
 | `key` | The new key: `0x` and 16 hex digits, not `from`, once per manifest. Served as `addon/0x<key>.<ext>`: a new asset by number, for types looked up by a 64-bit number (`.zft`, `.zdr`, see [new assets by number](#new-assets-by-number)). |
-| `name` | Instead of `key`: the new name, 1 to 80 lowercase letters, digits or `_` (not `0x` and 16 hex digits). Served as `addon/<name>.<ext>` and registered under the hash of the name, as a package's own `stream/addon/<name>.<ext>` is. A `.zmt` is looked up by a 32-bit hash, so a new sheet needs a name: a numbered one is refused (`this type is looked up by a 32-bit hash`). Its hash (mm3 of the name) counts as its key: not `from`, once per manifest. |
+| `name` | Instead of `key`: the new name, 1 to 80 lowercase letters, digits or `_` (not `0x` and 16 hex digits, not a Windows device name such as `nul` or `com1`). Served as `addon/<name>.<ext>` and registered under the hash of the name, as a package's own `stream/addon/<name>.<ext>` is. A `.zmt` is looked up by a 32-bit hash, so a new sheet needs a name: a numbered one is refused (`this type is looked up by a 32-bit hash`). Its hash (mm3 of the name) counts as its key: not `from`, once per manifest. |
 | `ext` | The entry's file extension, 1 to 8 lowercase letters or digits. The stock entry must be of that type. |
 | `from` | The stock entry's key. |
 | `file` | The title archive holding it, relative to the game folder (`.rpf`). |

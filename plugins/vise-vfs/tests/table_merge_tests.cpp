@@ -1474,6 +1474,12 @@ void test_stock_entries_by_name() {
             "a name that is a key");
     rejects(R"({"name":"0x0000000000000000","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
             "a name that is the zero key");
+    for (const char* device : {"con", "nul", "com1", "lpt9"}) {
+        rejects(std::string(R"({"name":")") + device + R"(","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
+                "a Windows device name");
+    }
+    check(se::valid_name("com0") && se::valid_name("console") && se::valid_name("nul_x"),
+          "names that only start like a device name");
     rejects(std::string(R"({"name":")") + std::string(81u, 'a') + R"(","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"})",
             "a name over 80 bytes");
     check(se::parse_manifest(std::string(R"({"schema":"vise.stock_entries.v1","entries":[{"name":")") +
