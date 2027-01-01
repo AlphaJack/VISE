@@ -339,6 +339,19 @@ endif()
 add_test(NAME vise.core.clothing_inventory COMMAND vise_clothing_inventory_tests)
 set_tests_properties(vise.core.clothing_inventory PROPERTIES TIMEOUT 15)
 
+add_executable(vise_outfit_content_tags_tests
+    outfit_content_tags_tests.cpp
+)
+target_link_libraries(vise_outfit_content_tags_tests PRIVATE vise::offline_core)
+target_compile_features(vise_outfit_content_tags_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_outfit_content_tags_tests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(vise_outfit_content_tags_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.outfit_content_tags COMMAND vise_outfit_content_tags_tests)
+set_tests_properties(vise.core.outfit_content_tags PROPERTIES TIMEOUT 15)
+
 add_executable(vise_native_store_tests native_store_tests.cpp)
 target_link_libraries(vise_native_store_tests PRIVATE vise::offline_core)
 target_compile_features(vise_native_store_tests PRIVATE cxx_std_20)
@@ -625,6 +638,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_social_feed_tests
     vise_log_writer_tests
     vise_clothing_inventory_tests
+    vise_outfit_content_tags_tests
     vise_native_items_preload_tests
     vise_native_store_tests
     vise_replaced_arrays_tests

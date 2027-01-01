@@ -49,6 +49,7 @@ add_library(vise_offline_core STATIC
     src/weapon_register.cpp
     src/weapon_tuning.cpp
     src/outfit_collections.cpp
+    src/outfit_content_tags.cpp
     src/model_outfits.cpp
     src/outfit_items.cpp
     src/vehicle_create.cpp

@@ -24,6 +24,7 @@
 #include <vise/outfit_collections.hpp>
 #include <vise/model_outfits.hpp>
 #include <vise/mod_package.hpp>
+#include <vise/outfit_content_tags.hpp>
 #include <vise/outfit_items.hpp>
 #include <vise/vehicle_create.hpp>
 #include <vise/vehicle_kits.hpp>
@@ -4035,8 +4036,18 @@ struct AnimPoseBridge {
             auto* const code = reinterpret_cast<void*>(address);
             return std::memcmp(code, prologue.data(), prologue.size()) == 0 ? code : nullptr;
         };
-        fk_target = verified(image_base + vise::kPoseFkRva,
-                             std::span<const uint8_t>(vise::kPoseFkPrologue, vise::kPoseFkPrologueSize));
+        {
+            const uintptr_t fk_addr = image_base + vise::kPoseFkRva;
+            if (is_exec_in_image_bounds(fk_addr, image_base, image_size) &&
+                vise::kPoseFkPrologueSize <= image_base + image_size - fk_addr &&
+                is_readable_addr(fk_addr, vise::kPoseFkPrologueSize)) {
+                auto* const code = reinterpret_cast<void*>(fk_addr);
+                if (vise::pose_fk_prologue_matches_or_chained(
+                        static_cast<const uint8_t*>(code), vise::kPoseFkPrologueSize)) {
+                    fk_target = code;
+                }
+            }
+        }
         ped_from_handle = reinterpret_cast<PedFromHandleFn>(
             verified(image_base + kPedFromHandleRva, vise::core::clothing_ped_from_handle_prologue_1_0_2_1));
         ped_skeleton_of = reinterpret_cast<PedSkeletonOfFn>(
@@ -9483,6 +9494,7 @@ private:
             // back the scales this native replaced, and a fault stays latched.
             static vise::core::FragBreakingNative frag_breaking_state{};
             vise::core::ClothingInventoryNative clothing_inventory_state{};
+            vise::core::OutfitContentTagsNative outfit_content_tags_state{};
             // Heap-allocated and retained for process lifetime once published so
             // script_tick_detour can safely read story->pending() without taking
             // in_dispatch on idle visits across shutdown or worker restart.
@@ -10742,11 +10754,14 @@ private:
 
             struct NativeClothingTeardown {
                 bool active = true;
+                vise::core::OutfitContentTagsNative* outfit_tags = nullptr;
                 void stop(bool discard = true) noexcept
                 {
                     if (!active)
                         return;
                     active = false;
+                    if (outfit_tags)
+                        vise::core::cleanup_outfit_content_tags(*outfit_tags);
                     vise::core::shutdown_vehicle_kits();
                     vise::core::shutdown_native_counter();
                     vise::core::shutdown_native_store();
@@ -10758,7 +10773,35 @@ private:
                     stop();
                     vise::core::restore_native_clothing_arrays();
                 }
-            } native_clothing_teardown;
+            } native_clothing_teardown{true, &outfit_content_tags_state};
+            // VISE::_SET_OUTFIT_CONTENT_TAG / _IS_OUTFIT_CONTENT_TAG_ON / _GET_OUTFIT_ITEM_CONTENT_TAG (#618).
+            if (matched_profile->build == "1.0.2.1" &&
+                !native_registry.contains(vise::core::set_outfit_content_tag_native_hash)) {
+                if (const char* refused = vise::core::resolve_outfit_content_tags_1_0_2_1(
+                        static_cast<uintptr_t>(matched_base), match->identity.image_size,
+                        outfit_content_tags_state.game)) {
+                    log(VISE_LOG_WARN, std::string("VISE::_SET_OUTFIT_CONTENT_TAG not offered: ") + refused);
+                } else {
+                    outfit_content_tags_state.thread_ready = &has_valid_title_thread_tls;
+                    outfit_content_tags_state.on_fault =
+                        [](const char* step, const void* target,
+                           const vise::core::FaultReport& report) noexcept {
+                            try {
+                                log_runtime_fault(
+                                    std::string("VISE::_OUTFIT_CONTENT_TAG: ") +
+                                        (step ? step : "call") +
+                                        " faulted; outfit content-tag natives disabled until restart",
+                                    target, report);
+                            } catch (...) {
+                            }
+                        };
+                    if (vise::core::register_outfit_content_tag_natives(
+                            native_registry, outfit_content_tags_state) == VISE_OK) {
+                        log(VISE_LOG_INFO,
+                            "VISE::_SET_OUTFIT_CONTENT_TAG / _IS_OUTFIT_CONTENT_TAG_ON / _GET_OUTFIT_ITEM_CONTENT_TAG ready");
+                    }
+                }
+            }
             // VISE::_WARDROBE_*: 1.0.2.1 only, verified byte-for-byte against game_scarlett_master.exe.
             if (matched_profile->build == "1.0.2.1" &&
                 !native_registry.contains(vise::core::wardrobe_item_count_native_hash)) {
@@ -12281,8 +12324,8 @@ private:
                             format_hex_u64(matched_base + hook_cfg.rva) +
                             " (rva=" + format_hex_u32(hook_cfg.rva) +
                             ", patch_len=" + std::to_string(hook_cfg.patch_len) +
-                            (hook_error == "chained over existing E9 detour"
-                                 ? "; chained over existing E9 detour)"
+                            (hook_error.rfind("chained over ", 0) == 0
+                                 ? "; " + hook_error + ")"
                                  : ")"));
                 } else {
                     g_script_bridge.ped_spawn = nullptr;
