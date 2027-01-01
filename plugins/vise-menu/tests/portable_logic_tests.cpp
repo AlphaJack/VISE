@@ -4360,6 +4360,10 @@ void test_sdl3_gamepad_and_playstation_logic() {
     ps5.buttons = kPadBtnL1;
     ps5.left_trigger = 1.0f;
     ps5.right_trigger = 0.0f;
+    apply_gamepad_to_freecam_input(ps5, fin2);
+    CHECK(fin2.roll_input < -0.5f);
+    CHECK(fin2.move_up < -0.5f);
+
     // 6. Issue #684: Split gamepad_shortcut_enabled from gamepad_enabled.
     {
         GamepadNavPoller nav_split{};
