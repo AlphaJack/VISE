@@ -2438,9 +2438,75 @@ bool parse_modshop_json(std::string_view json,
         return false;
     }
 
-    // parts[] (required, 1..64)
+    // items[] (optional, 1..64): catalogue items cloned from a stock template.
+    std::set<uint32_t> seen_items;
+    uint32_t items_idx = 0u;
+    const JsonNode* items = doc.find_member(doc.root, "items", &items_idx);
+    if (items != nullptr) {
+        if (items->kind != JsonNode::Kind::array_val || items->children.empty()) {
+            error = "'items' must be a non-empty array";
+            return false;
+        }
+        if (items->children.size() > kModShopMaxItemsPerMod) {
+            error = "'items' exceeds cap of 64 entries";
+            return false;
+        }
+        for (const uint32_t ii : items->children) {
+            if (doc.at(ii).kind != JsonNode::Kind::object_val) {
+                error = "each entry in 'items' must be an object";
+                return false;
+            }
+            ModShopItem item{};
+            const JsonNode* n = doc.find_member(ii, "item");
+            if (n == nullptr || !parse_strict_u32(*n, item.item)) {
+                error = "item.item must be a name or a non-zero hash";
+                return false;
+            }
+            item.id = n->kind == JsonNode::Kind::string_val ? n->text : std::to_string(item.item);
+            n = doc.find_member(ii, "copy");
+            if (n == nullptr || !parse_strict_u32(*n, item.copy)) {
+                error = "item.copy must be a name or a non-zero hash";
+                return false;
+            }
+            if (const JsonNode* pn = doc.find_member(ii, "prices");
+                pn != nullptr && !parse_strict_u32(*pn, item.prices)) {
+                error = "invalid item.prices";
+                return false;
+            }
+            if (const JsonNode* kn = doc.find_member(ii, "kit");
+                kn != nullptr && !parse_strict_u32(*kn, item.kit)) {
+                error = "invalid item.kit";
+                return false;
+            }
+            if (const JsonNode* pn = doc.find_member(ii, "price"); pn != nullptr) {
+                int64_t p = 0;
+                if (!parse_strict_i64(*pn, p) || p < 0 ||
+                    p > static_cast<int64_t>(kModShopMaxPrice)) {
+                    error = "item.price must be an integer in 0..100000000";
+                    return false;
+                }
+                item.price = static_cast<uint32_t>(p);
+                item.has_price = true;
+            }
+            if (item.item == item.copy || item.item == item.prices) {
+                error = "item.item must differ from its templates";
+                return false;
+            }
+            if (!seen_items.insert(item.item).second) {
+                error = "duplicate item hash inside manifest";
+                return false;
+            }
+            out.items.push_back(std::move(item));
+        }
+    }
+
+    // parts[] (1..64; may be left out when items[] is given)
     uint32_t parts_idx = 0u;
     const JsonNode* parts = doc.find_member(doc.root, "parts", &parts_idx);
+    if (parts == nullptr && !out.items.empty()) {
+        out_result = std::move(out);
+        return true;
+    }
     if (parts == nullptr || parts->kind != JsonNode::Kind::array_val) {
         error = "missing required 'parts' array";
         return false;
@@ -2455,7 +2521,6 @@ bool parse_modshop_json(std::string_view json,
     }
 
     std::set<std::pair<std::string, std::string>> seen_id_grade;
-    std::set<uint32_t> seen_items;
     std::set<uint32_t> seen_metal_ids;
 
     for (const uint32_t pi : parts->children) {
@@ -2871,9 +2936,29 @@ bool ModShopRegistry::add(ModShopMod mod, std::string& error)
         }
     }
 
+    if (mod.parts.empty() && mod.items.empty()) {
+        error = "modshop mod '" + mod.id + "' has no parts and no items";
+        return false;
+    }
+    if (mod.items.size() > kModShopMaxItemsPerMod) {
+        error = "modshop mod '" + mod.id + "' exceeds cap of 64 items";
+        return false;
+    }
+
     std::set<uint32_t> seen_items;
     for (const auto& p : mod.parts) {
         if (p.item != 0u && !seen_items.insert(p.item).second) {
+            error = "duplicate item hash inside mod '" + mod.id + "'";
+            return false;
+        }
+    }
+    for (const auto& it : mod.items) {
+        if (it.item == 0u || it.copy == 0u || it.item == it.copy ||
+            it.item == it.price_template()) {
+            error = "invalid item in mod '" + mod.id + "'";
+            return false;
+        }
+        if (!seen_items.insert(it.item).second) {
             error = "duplicate item hash inside mod '" + mod.id + "'";
             return false;
         }
@@ -3482,6 +3567,263 @@ bool ModShopRegistry::build_items(const ModShopMod& mod, PsoTableEditor& ed)
         }
     }
 
+    return !ed.failed();
+}
+
+bool ModShopRegistry::build_item_rows(const ModShopMod& mod, PsoTableEditor& ed)
+{
+    if (mod.items.empty())
+        return true;
+
+    int root_block = -1;
+    uint64_t root_off = 0u;
+    pso_ref_decode(ed.table().root, root_block, root_off);
+    const uint32_t root_shape = ed.block_kind(root_block);
+
+    std::vector<PsoTableEditor::RecordPlace> containers;
+    ed.find_places(root_shape, root_block, root_off, kModShopItemContainer, containers, 6);
+    if (ed.failed())
+        return false;
+    if (containers.size() != 1u) {
+        ed.fail("items: expected exactly one item container (0xEEE7C663)");
+        return false;
+    }
+    const auto& container = containers.front();
+
+    PsoListView rows{};
+    if (!ed.list_view(container.shape, container.block, container.offset, kModShopItemRows, rows))
+        return false;
+    if (rows.empty || rows.count == 0u || rows.stride < 8u) {
+        ed.fail("items: item rows list is empty");
+        return false;
+    }
+
+    // Reads the u32 at byte `at` of the item row keyed `key`.
+    const auto row_word = [&](uint32_t key, uint32_t at, uint32_t& out) -> bool {
+        uint32_t idx = 0u;
+        if (!ed.find_key(container.shape, container.block, container.offset, kModShopItemRows,
+                         key, &idx)) {
+            return false;
+        }
+        uint8_t word[4]{};
+        if (!ed.read_now(rows.elem_block,
+                         rows.elem_off + static_cast<uint64_t>(idx) * rows.stride + at, word, 4u)) {
+            return false;
+        }
+        out = load_u32(word);
+        return true;
+    };
+
+    // The word of an item row that names its part or kit: where the glass item's row
+    // holds GLASS_PART. Found once, only when an item sets `kit`.
+    uint32_t part_at = 0u;
+    const bool any_kit = std::any_of(mod.items.begin(), mod.items.end(),
+                                     [](const ModShopItem& it) { return it.kit != 0u; });
+    if (any_kit) {
+        uint32_t glass_idx = 0u;
+        if (!ed.find_key(container.shape, container.block, container.offset, kModShopItemRows,
+                         kModShopGlassItem, &glass_idx)) {
+            if (!ed.failed())
+                ed.fail("items: glass item row missing, the kit field cannot be found");
+            return false;
+        }
+        std::vector<uint8_t> glass_row(rows.stride);
+        if (!ed.read_now(rows.elem_block,
+                         rows.elem_off + static_cast<uint64_t>(glass_idx) * rows.stride,
+                         glass_row.data(), glass_row.size())) {
+            return false;
+        }
+        for (uint32_t off = 8u; off + 4u <= rows.stride; off += 4u) {
+            if (load_u32(glass_row.data() + off) == kModShopGlassPart) {
+                part_at = off;
+                break;
+            }
+        }
+        if (part_at == 0u) {
+            ed.fail("items: the glass item row names no part, the kit field cannot be found");
+            return false;
+        }
+    }
+
+    for (const auto& item : mod.items) {
+        if (!ed.find_key(container.shape, container.block, container.offset, kModShopItemRows,
+                         item.copy)) {
+            if (!ed.failed())
+                ed.fail("items: item.copy is not in the item rows");
+            return false;
+        }
+        std::array<PsoSwap, 2> swaps{};
+        int n = 0;
+        swaps[n++] = PsoSwap{item.copy, item.item};
+        if (item.kit != 0u) {
+            uint32_t template_kit = 0u;
+            if (!row_word(item.copy, part_at, template_kit))
+                return false;
+            if (template_kit == 0u) {
+                ed.fail("items: item.copy names no kit or part to replace");
+                return false;
+            }
+            if (template_kit != item.kit)
+                swaps[n++] = PsoSwap{template_kit, item.kit};
+        }
+        (void)ed.clone_row(container.shape, container.block, container.offset, kModShopItemRows,
+                           item.copy, item.item, swaps.data(), n);
+        if (ed.failed())
+            return false;
+    }
+
+    // The template's name row (0x50B297C8), when the root has that list and the template a row.
+    const PsoShape* rs = ed.find_shape(root_shape);
+    if (rs != nullptr && ed.find_member(*rs, kModShopNameList) != nullptr) {
+        for (const auto& item : mod.items) {
+            if (!ed.find_key(root_shape, root_block, root_off, kModShopNameList, item.copy)) {
+                if (ed.failed())
+                    return false;
+                continue;
+            }
+            const PsoSwap swap{item.copy, item.item};
+            (void)ed.clone_row(root_shape, root_block, root_off, kModShopNameList, item.copy,
+                               item.item, &swap, 1);
+            if (ed.failed())
+                return false;
+        }
+    }
+    return !ed.failed();
+}
+
+bool ModShopRegistry::build_item_prices(const ModShopMod& mod, PsoTableEditor& ed)
+{
+    if (mod.items.empty())
+        return true;
+
+    int root_block = -1;
+    uint64_t root_off = 0u;
+    pso_ref_decode(ed.table().root, root_block, root_off);
+    const uint32_t root_shape = ed.block_kind(root_block);
+    const PsoShape* rs = ed.find_shape(root_shape);
+    if (rs == nullptr) {
+        ed.fail("prices: root shape missing");
+        return false;
+    }
+
+    struct AmountCtx {
+        uint32_t item_hash;
+        uint32_t price;
+    };
+    const auto set_amount = [](PsoTableEditor& editor, uint32_t shape, uint8_t* bytes,
+                               uint32_t size, void* user) {
+        if (shape != kModShopCashShape || size < 8u)
+            return;
+        if (load_u32(bytes) != kModShopCashCurrency)
+            return;
+        const PsoShape* cs = editor.find_shape(kModShopCashShape);
+        if (cs == nullptr)
+            return;
+        const PsoMember* amt = editor.find_member(*cs, kModShopCashAmountMember);
+        if (amt == nullptr || amt->offset + 4u > size)
+            return;
+        auto* ctx = static_cast<AmountCtx*>(user);
+        store_u32(bytes + amt->offset, ctx->price);
+        editor.record_price_offset_in_current(ctx->item_hash, amt->offset);
+    };
+
+    for (const auto& item : mod.items) {
+        const uint32_t from = item.price_template();
+        const PsoSwap swap{from, item.item};
+        for (const uint32_t list_hash : kModShopPriceLists) {
+            if (ed.find_member(*rs, list_hash) == nullptr)
+                continue;
+            if (!ed.find_key(root_shape, root_block, root_off, list_hash, from)) {
+                if (ed.failed())
+                    return false;
+                continue;
+            }
+            AmountCtx ctx{item.item, item.price};
+            PsoEditRules rules{};
+            rules.swaps = &swap;
+            rules.swap_count = 1;
+            if (item.has_price) {
+                rules.each = set_amount;
+                rules.user = &ctx;
+            }
+            (void)ed.clone_row(root_shape, root_block, root_off, list_hash, from, item.item,
+                               rules);
+            if (ed.failed())
+                return false;
+        }
+    }
+    return !ed.failed();
+}
+
+bool ModShopRegistry::build_item_unlocks(const ModShopMod& mod, PsoTableEditor& ed)
+{
+    if (mod.items.empty())
+        return true;
+
+    // Every unlock owner (0x36A33199) embedded in any shape, as build_unlocks finds them,
+    // award lists included.
+    auto collect_embedded = [&](const auto& self, const PsoShape& sh, uint64_t base_off,
+                                int depth, std::vector<uint64_t>& offsets) -> void {
+        if (depth >= 6)
+            return;
+        if (sh.name == kModShopUnlockOwner)
+            offsets.push_back(base_off);
+        if (sh.members == nullptr)
+            return;
+        for (uint16_t i = 0u; i < sh.count; ++i) {
+            const PsoMember& m = sh.members[i];
+            if (m.name == kModShopMemberSkipName || m.type != 5u)
+                continue;
+            const PsoShape* sub = ed.find_shape(m.extra);
+            if (sub != nullptr && sub->size > 0u &&
+                static_cast<uint64_t>(m.offset) + sub->size <= sh.size) {
+                self(self, *sub, base_off + m.offset, depth + 1, offsets);
+            }
+        }
+    };
+
+    std::vector<PsoTableEditor::RecordPlace> owners;
+    const PsoTables& tbl = ed.table();
+    for (uint16_t si = 0u; si < tbl.shape_count; ++si) {
+        const PsoShape& outer = tbl.shapes[si];
+        if (outer.size == 0u)
+            continue;
+        std::vector<uint64_t> emb_offsets;
+        collect_embedded(collect_embedded, outer, 0u, 0, emb_offsets);
+        if (emb_offsets.empty())
+            continue;
+        for (int b = 0; b < static_cast<int>(tbl.block_count); ++b) {
+            if (ed.block_kind(b) != outer.name)
+                continue;
+            const uint32_t bsize = ed.block_size(b);
+            for (uint64_t rec_off = 0u; rec_off + outer.size <= bsize; rec_off += outer.size) {
+                for (const uint64_t emb_off : emb_offsets)
+                    owners.push_back(PsoTableEditor::RecordPlace{kModShopUnlockOwner, b,
+                                                                 rec_off + emb_off});
+            }
+        }
+    }
+
+    for (const auto& item : mod.items) {
+        const uint32_t from = item.price_template();
+        const PsoSwap swap{from, item.item};
+        for (const auto& owner : owners) {
+            PsoListView lv{};
+            if (!ed.list_view(owner.shape, owner.block, owner.offset, kModShopUnlockList, lv))
+                return false;
+            if (lv.empty || lv.count == 0u)
+                continue;
+            if (!ed.find_key(owner.shape, owner.block, owner.offset, kModShopUnlockList, from)) {
+                if (ed.failed())
+                    return false;
+                continue;
+            }
+            (void)ed.clone_row(owner.shape, owner.block, owner.offset, kModShopUnlockList, from,
+                               item.item, &swap, 1);
+            if (ed.failed())
+                return false;
+        }
+    }
     return !ed.failed();
 }
 
@@ -4156,8 +4498,10 @@ bool ModShopRegistry::apply_mod_to_table(const ModShopMod& mod,
                 }
             }
         }
-        if (ok)
+        if (ok && !mod.parts.empty())
             ok = build_prices(mod, ed);
+        if (ok)
+            ok = build_item_prices(mod, ed);
         if (ok) {
             for (const auto& p : mod.parts) {
                 if ((p.item == kModShopGlassItem || p.replace_existing) && p.has_price) {
@@ -4171,17 +4515,25 @@ bool ModShopRegistry::apply_mod_to_table(const ModShopMod& mod,
         break;
     case kPsoRootUnlocks:
         out_edit_bits |= VISE_MODSHOP_EDIT_BIT_UNLOCKS;
-        ok = build_unlocks(mod, ed);
+        ok = (mod.parts.empty() || build_unlocks(mod, ed)) && build_item_unlocks(mod, ed);
         break;
     case kPsoRootItems:
         out_edit_bits |= VISE_MODSHOP_EDIT_BIT_ITEMS;
-        ok = build_items(mod, ed);
+        ok = (mod.parts.empty() || build_items(mod, ed)) && build_item_rows(mod, ed);
         break;
     case kPsoRootShop:
+        if (mod.parts.empty()) {
+            out_status = PsoStatus::skipped;
+            return false;
+        }
         out_edit_bits |= VISE_MODSHOP_EDIT_BIT_SHOP;
         ok = build_shop(mod, ed);
         break;
     case kPsoRootVehicle: {
+        if (mod.parts.empty()) {
+            out_status = PsoStatus::skipped;
+            return false;
+        }
         const bool do_parts = has_block_kind(table, kModShopPartKind) &&
                               has_block_kind(table, kModShopSlotKind) &&
                               has_block_kind(table, kModShopMetalKind);
@@ -4226,6 +4578,8 @@ bool ModShopRegistry::apply_mod_to_table(const ModShopMod& mod,
             provenance_.push_back(ProvenanceEntry{mod.id, root_kind, p.item, p.part});
         }
     }
+    for (const auto& it : mod.items)
+        provenance_.push_back(ProvenanceEntry{mod.id, root_kind, it.item, it.kit});
 
     for (auto& rp : parts_) {
         if (rp.mod_id == mod.id) {
