@@ -2368,6 +2368,7 @@ inline void clone(vc::Psin& p, const Layout& l, const CloneSpec& spec) {
     struct Record {
         std::uint32_t type;
         std::size_t block;
+        std::size_t offset;  // where the original is
         Bytes bytes;
     };
     // The records of the item at `w`.
@@ -2387,13 +2388,30 @@ inline void clone(vc::Psin& p, const Layout& l, const CloneSpec& spec) {
             const auto st = l.structs.find(type);
             ensure(st != l.structs.end(), "a handling record of a structure the file does not describe");
             const Where at = deref(p, v, st->second.size);
-            out.push_back(Record{type, at.block, slice(p.blocks[at.block], at.offset, st->second.size)});
+            out.push_back(Record{type, at.block, at.offset, slice(p.blocks[at.block], at.offset, st->second.size)});
         }
         return out;
     };
-    std::vector<Record> records = records_of(donor);
+    // The donor's records and its parents' (nearest first), as they are in the file: each
+    // `set` is looked up there, so what an earlier `set` copied does not change where a later
+    // one goes.
+    std::vector<std::vector<Record>> levels{records_of(donor)};
+    if (!spec.set.empty()) {
+        std::set<std::uint32_t> seen{from_id};
+        std::uint32_t parent = u32(p.blocks[donor.block], donor.offset + parent_at);
+        for (std::size_t depth = 0; depth < kMaxParents; ++depth) {
+            if (seen.count(parent) != 0u || items.find(parent) == items.end()) {
+                break;
+            }
+            seen.insert(parent);
+            const Where w = one(parent, "0x" + hex32(parent));
+            levels.push_back(records_of(w));
+            parent = u32(p.blocks[w.block], w.offset + parent_at);
+        }
+    }
+    // The clone's records: copies of the donor's, then of the parents' records a `set` needs.
+    std::vector<Record> records = levels.front();
 
-    // The sets, on the donor's records or the nearest parent's.
     for (const auto& [name, value] : spec.set) {
         const SetName n = split_set_name(name);
         const std::uint32_t want_type = n.row.empty() ? 0u : schema_name(n.row);
@@ -2403,44 +2421,29 @@ inline void clone(vc::Psin& p, const Layout& l, const CloneSpec& spec) {
             }
             return member(l.structs.at(r.type), schema_name(n.path.front())) != nullptr;
         };
-        std::size_t target = records.size();
-        for (std::size_t i = 0; i < records.size(); ++i) {
-            if (fits(records[i])) {
-                if (target != records.size()) {
-                    fail("field '" + name + "': in more than one record type; name it as <record type>/" + name);
-                }
-                target = i;
-            }
-        }
-        if (target == records.size()) {
-            // Not in the donor's records: the nearest parent's record with it, copied.
-            std::set<std::uint32_t> seen{from_id};
-            std::uint32_t parent = u32(p.blocks[donor.block], donor.offset + parent_at);
-            for (std::size_t depth = 0; depth < kMaxParents && target == records.size(); ++depth) {
-                if (seen.count(parent) != 0u || items.find(parent) == items.end()) {
-                    break;
-                }
-                seen.insert(parent);
-                const Where w = one(parent, "0x" + hex32(parent));
-                std::vector<Record> theirs = records_of(w);
-                std::optional<std::size_t> hit;
-                for (std::size_t i = 0; i < theirs.size(); ++i) {
-                    if (fits(theirs[i])) {
-                        if (hit) {
-                            fail("field '" + name + "': in more than one record type; name it as <record type>/" + name);
-                        }
-                        hit = i;
+        const Record* source = nullptr;
+        for (const std::vector<Record>& level : levels) {
+            for (const Record& r : level) {
+                if (fits(r)) {
+                    if (source != nullptr) {
+                        fail("field '" + name + "': in more than one record type; name it as <record type>/" + name);
                     }
+                    source = &r;
                 }
-                if (hit) {
-                    records.push_back(std::move(theirs[*hit]));
-                    target = records.size() - 1u;
-                }
-                parent = u32(p.blocks[w.block], w.offset + parent_at);
+            }
+            if (source != nullptr) {
+                break;
             }
         }
-        if (target == records.size()) {
+        if (source == nullptr) {
             fail("set: no field '" + name + "' in the handling records of '" + spec.from + "' or its parents");
+        }
+        const auto copy = std::find_if(records.begin(), records.end(), [source](const Record& r) {
+            return r.block == source->block && r.offset == source->offset;
+        });
+        const std::size_t target = static_cast<std::size_t>(copy - records.begin());
+        if (copy == records.end()) {
+            records.push_back(*source);
         }
         // The field, through inline structures.
         Record& r = records[target];

@@ -1142,6 +1142,41 @@ void test_handling_clone() {
     refused(with("akane", "inner.nope", whole(1)), "a path to a field the structure lacks");
     refused(with("akane", "drive", named("DRIVE_FWD")), "an enum entry the enum lacks");
     refused(with("akane", "inner.nGears", real(6.5)), "a fraction for a whole number");
+    // Each set is looked up in the file's records, not in what an earlier set copied: with
+    // other's parent akane, fShared is akane's body's (nearest), whichever set comes first.
+    {
+        tmg::vc::Psin h = make_handling();
+        put32(h.blocks[2], 144u + 12u, jo("akane"));
+        const Bytes f = tmg::vc::build(h);
+        for (const bool engine_first : {true, false}) {
+            tmg::CloneSpec x;
+            x.from = "other";
+            x.as = "new";
+            x.set = {{"CEngineData/fForce", real(0.5)}, {"fShared", real(2.0)}};
+            if (!engine_first) {
+                std::swap(x.set[0], x.set[1]);
+            }
+            tmg::vc::Psin z = tmg::vc::parse(f);
+            bool done = false;
+            try {
+                tmg::handling::clone(z, layout, x);
+                done = true;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "  order: %s\n", ex.what());
+            }
+            const auto it = done ? handling_item(z, "new") : std::nullopt;
+            bool right = it.has_value() && get32(*it->block, it->at + 16u) == 2u;
+            for (std::size_t i = 0; right && i < 2u; ++i) {
+                const auto rec = handling_record(z, *it, i);
+                right = rec.first == 3u ? f32_at(z.blocks[3], rec.second + 20u) == 2.0f &&
+                                              f32_at(z.blocks[3], rec.second) == 1295.0f
+                                        : rec.first == 4u && f32_at(z.blocks[4], rec.second) == 0.5f &&
+                                              f32_at(z.blocks[4], rec.second + 4u) == 0.0f;
+            }
+            check(right, engine_first ? "engine first: akane's body gets fShared, base's engine fForce"
+                                      : "fShared first: the same records and values");
+        }
+    }
     tmg::vc::Psin bare = tmg::vc::parse(file);
     check(!throws([&] { tmg::handling::clone(bare, layout, with("other", "", {})); }) &&
               get32(*handling_item(bare, "new")->block, handling_item(bare, "new")->at + 16u) == 0u,
