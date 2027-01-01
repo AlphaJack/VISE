@@ -1450,6 +1450,7 @@ void test_stock_entries() {
 void test_served_over_named_copy() {
     static_assert(vise_vfs::stem_hash64("vehiclecontent") == 0xfbdbcf412c1e487full);
     static_assert(vise_vfs::stem_hash64("lights_and_vehicleinfo") == 0x6c515f365f7bdf08ull);
+    static_assert(vise_vfs::stem_hash64("vehicles_cars_compact") == 0x92769c3150ab96c9ull);
     // data.rpf keys its entries by their path: the title opens this one as platform:/data/vehiclehandling.zmt.
     static_assert(vise_vfs::stem_hash64("data/vehiclehandling") == 0xffa84d3f6db63be3ull);
     const auto root = make_root("served");
