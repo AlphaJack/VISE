@@ -163,6 +163,8 @@ end)
 
 `vise.anim.list_custom()` returns the add-on dictionaries currently registered.
 `vise.anim.play(ped, dict, clip, opts)` plays one clip on an explicit entity handle.
+With `upper_body = true`, it sets both `kFlagUpperBody` and `kFlagUpperBodyOnly`
+(bit 21) so the legs can keep moving during playback.
 
 In `vise-menu`, the animation player takes the same dictionary and clip. Type
 the dictionary stem (`custom@wave`, or its `0x` hash) and the clip name. The

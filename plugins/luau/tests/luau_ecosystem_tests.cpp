@@ -18353,6 +18353,7 @@ bool anim_library_tests()
     CHECK(natives.played_blend_override == -1.0f);
     CHECK((natives.played_flags & vise::luau::anim::kFlagLoop) != 0u);
     CHECK((natives.played_flags & vise::luau::anim::kFlagUpperBody) != 0u);
+    CHECK((natives.played_flags & vise::luau::anim::kFlagUpperBodyOnly) != 0u);
     CHECK((natives.played_flags & vise::luau::anim::kFlagSecondary) != 0u);
     const int removes_before = natives.removes;
     CHECK(live.queue("vise.log('anim_reloaded')\n") == VISE_OK);

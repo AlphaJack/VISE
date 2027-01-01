@@ -296,7 +296,7 @@ struct HashParse {
     if (opts.hold_last_frame)
         flags |= kFlagHoldLastFrame;
     if (opts.upper_body)
-        flags |= kFlagUpperBody;
+        flags |= kFlagUpperBody | kFlagUpperBodyOnly;
     if (opts.secondary)
         flags |= kFlagSecondary;
     if (opts.additive)
