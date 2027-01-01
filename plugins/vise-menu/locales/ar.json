@@ -1197,5 +1197,7 @@
   "studio.toast.cleared": "تم مسح {0} من معاينات 2D المؤقتة للبرستات",
   "studio.preset_row.studio": "{0} | استدعاء برست المصنع هذا (معاينة 2D من الاستوديو).",
   "studio.preset_row.auto_snap": "{0} | استدعاء برست المصنع هذا (معاينة 2D تلقائية).",
-  "studio.preset_row.base_model": "{0} | استدعاء برست المصنع هذا. الصورة تعرض الطراز الأساسي."
+  "studio.preset_row.base_model": "{0} | استدعاء برست المصنع هذا. الصورة تعرض الطراز الأساسي.",
+  "Always Teleport to Waypoint": "دائمًا الانتقال إلى علامة الخريطة",
+  "Automatically teleports you the moment you place a new map waypoint.": "ينقلك تلقائيًا إلى علامة الخريطة فور وضع علامة جديدة."
 }

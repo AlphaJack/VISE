@@ -251,5 +251,7 @@
   "studio.toast.cleared": "{0} zwischengespeicherte 2D-Vorschaubilder gelöscht",
   "studio.preset_row.studio": "{0} | Diese Werksvoreinstellung spawnen (Studio-2D-Vorschau).",
   "studio.preset_row.auto_snap": "{0} | Diese Werksvoreinstellung spawnen (Auto-Snap-2D-Vorschau).",
-  "studio.preset_row.base_model": "{0} | Diese Werksvoreinstellung spawnen. Das Bild zeigt das Basismodell."
+  "studio.preset_row.base_model": "{0} | Diese Werksvoreinstellung spawnen. Das Bild zeigt das Basismodell.",
+  "Always Teleport to Waypoint": "Immer zum Wegpunkt teleportieren",
+  "Automatically teleports you the moment you place a new map waypoint.": "Teleportiert dich sofort, sobald du einen neuen Wegpunkt auf der Karte setzt."
 }

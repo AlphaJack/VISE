@@ -6653,5 +6653,7 @@
   "studio.toast.cleared": "已清除 {0} 张本地预设 2D 预览图",
   "studio.preset_row.studio": "{0} · 生成此原厂预设（已显示本预设棚拍 2D 预览图）。",
   "studio.preset_row.auto_snap": "{0} · 生成此原厂预设（已显示本预设抓拍 2D 预览图）。",
-  "studio.preset_row.base_model": "{0} · 生成此原厂预设（预览图显示基础车型）。"
+  "studio.preset_row.base_model": "{0} · 生成此原厂预设（预览图显示基础车型）。",
+  "Always Teleport to Waypoint": "总是传送到地图标点",
+  "Automatically teleports you the moment you place a new map waypoint.": "每当你在新地图上设置新标点时，立即自动传送到该处。"
 }

@@ -4431,5 +4431,7 @@
   "studio.toast.cleared": "Đã xóa {0} ảnh xem trước preset 2D trên máy",
   "studio.preset_row.studio": "{0} · Gọi preset gốc này (ảnh xem trước 2D chụp studio).",
   "studio.preset_row.auto_snap": "{0} · Gọi preset gốc này (ảnh xem trước 2D chụp tự động).",
-  "studio.preset_row.base_model": "{0} · Gọi preset gốc này (ảnh xem trước là mẫu xe cơ bản)."
+  "studio.preset_row.base_model": "{0} · Gọi preset gốc này (ảnh xem trước là mẫu xe cơ bản).",
+  "Always Teleport to Waypoint": "Luôn dịch chuyển đến điểm đánh dấu",
+  "Automatically teleports you the moment you place a new map waypoint.": "Tự động dịch chuyển ngay khi bạn đặt điểm đánh dấu mới trên bản đồ."
 }

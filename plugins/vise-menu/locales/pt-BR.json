@@ -251,5 +251,7 @@
   "studio.toast.cleared": "{0} prévias 2D de predefinições em cache removidas",
   "studio.preset_row.studio": "{0} | Gerar esta predefinição de fábrica (prévia 2D de estúdio).",
   "studio.preset_row.auto_snap": "{0} | Gerar esta predefinição de fábrica (prévia 2D de captura auto).",
-  "studio.preset_row.base_model": "{0} | Gerar esta predefinição de fábrica. A imagem mostra o modelo base."
+  "studio.preset_row.base_model": "{0} | Gerar esta predefinição de fábrica. A imagem mostra o modelo base.",
+  "Always Teleport to Waypoint": "Sempre teletransportar para o marcador",
+  "Automatically teleports you the moment you place a new map waypoint.": "Teletransporta você na hora assim que você coloca um novo marcador no mapa."
 }

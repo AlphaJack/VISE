@@ -15,6 +15,7 @@
 #include "vehicle_catalog.hpp"
 #include "vehicle_hazard_logic.hpp"
 #include "wardrobe_logic.hpp"
+#include "waypoint_tp_logic.hpp"
 #include "world_poi_catalog.hpp"
 
 #include <vise/update_reminder.hpp>
@@ -1557,6 +1558,9 @@ struct TrainerRuntimeExt {
     float auto_drive_y = 0.0f;
     float auto_drive_z = 0.0f;
 
+    // Script-thread-only tracker for the "Always Teleport to Waypoint" toggle.
+    waypoint_tp::Tracker auto_waypoint_tracker{};
+
     void clear_all() noexcept {
         auto keep_bg = std::move(bg_io);
         *this = TrainerRuntimeExt{};
@@ -2639,6 +2643,7 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     advance_teleport(ped, dt);
+    poll_auto_waypoint_teleport(ped);
     if (addon_delete_until_ > 0.0) {
         const auto h = addon_handle_;
         if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
@@ -8955,6 +8960,51 @@ void Trainer::begin_waypoint_teleport(vise::NativeHandle ped) {
         return;
     }
     begin_ground_sweep_teleport(ped, wp.x, wp.y, "waypoint", 200.0f);
+}
+
+void Trainer::poll_auto_waypoint_teleport(vise::NativeHandle ped) {
+    if (!inv_.ready() || !ped.valid()) {
+        return;
+    }
+
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        enabled = teleport_.always_waypoint_tp;
+    }
+    auto& ext = *runtime_ext_;
+    if (!enabled) {
+        // Forget the last pin so switching the row on never fires for an old waypoint.
+        ext.auto_waypoint_tracker = {};
+        return;
+    }
+
+    const bool waypoint_active = inv_.call<bool>(natives::hash::IS_WAYPOINT_ACTIVE);
+    waypoint_tp::Point wp{};
+    if (waypoint_active) {
+        const vise::Vec3 coords = inv_.call<vise::Vec3>(natives::hash::GET_WAYPOINT_COORDS);
+        wp.x = coords.x;
+        wp.y = coords.y;
+        wp.z = coords.z;
+    }
+
+    const auto decision = waypoint_tp::decide(
+        ext.auto_waypoint_tracker, enabled, waypoint_active, wp, pending_tp_.active);
+    if (!decision.trigger) {
+        ext.auto_waypoint_tracker = decision.tracker;
+        return;
+    }
+
+    // A protagonist switch rejects teleports; keep the pin pending and retry
+    // silently on the next tick instead of repeating the refusal toast.
+    uint8_t raw_switch = 0u;
+    if (inv_.call<bool>(natives::hash::IS_PLAYER_SWITCH_IN_PROGRESS) ||
+        (scarlett::read_player_switch_in_progress(raw_switch) && raw_switch != 0u)) {
+        return;
+    }
+
+    ext.auto_waypoint_tracker = decision.tracker;
+    begin_waypoint_teleport(ped);
 }
 
 void Trainer::advance_teleport(vise::NativeHandle ped, double dt) {
@@ -18440,6 +18490,14 @@ MenuPage Trainer::build_teleport_page() {
         p.rows.push_back(make_action("Teleport to Waypoint", std::move(wp_desc),
             [this]() { trigger_quick_waypoint(); }, std::move(wp_badge)));
     }
+
+    p.rows.push_back(make_toggle("Always Teleport to Waypoint",
+        "Automatically teleports you the moment you place a new map waypoint.",
+        tst.always_waypoint_tp,
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            teleport_.always_waypoint_tp = v;
+        }));
 
     p.rows.push_back(make_action("Teleport to Nearest Road",
         "Finds the closest road node via PATH::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING (16B aligned, radians) and warps cleanly.",

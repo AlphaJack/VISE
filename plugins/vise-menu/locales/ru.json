@@ -251,5 +251,7 @@
   "studio.toast.cleared": "Очищено кэшированных 2D-превью: {0}",
   "studio.preset_row.studio": "{0} | Создать этот заводской пресет (студийное 2D-превью).",
   "studio.preset_row.auto_snap": "{0} | Создать этот заводской пресет (2D-превью, автоснимок).",
-  "studio.preset_row.base_model": "{0} | Создать этот заводской пресет. На превью показана базовая модель."
+  "studio.preset_row.base_model": "{0} | Создать этот заводской пресет. На превью показана базовая модель.",
+  "Always Teleport to Waypoint": "Всегда телепортироваться к метке",
+  "Automatically teleports you the moment you place a new map waypoint.": "Мгновенно телепортирует вас, как только вы ставите новую метку на карте."
 }

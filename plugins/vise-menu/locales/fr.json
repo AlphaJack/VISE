@@ -251,5 +251,7 @@
   "studio.toast.cleared": "{0} aperçus 2D de préréglages supprimés du cache",
   "studio.preset_row.studio": "{0} | Faire apparaître ce préréglage d'usine (aperçu 2D studio).",
   "studio.preset_row.auto_snap": "{0} | Faire apparaître ce préréglage d'usine (aperçu 2D capture auto).",
-  "studio.preset_row.base_model": "{0} | Faire apparaître ce préréglage d'usine. L'image montre le modèle de base."
+  "studio.preset_row.base_model": "{0} | Faire apparaître ce préréglage d'usine. L'image montre le modèle de base.",
+  "Always Teleport to Waypoint": "Toujours se téléporter au repère",
+  "Automatically teleports you the moment you place a new map waypoint.": "Vous téléporte immédiatement dès que vous placez un nouveau repère sur la carte."
 }
