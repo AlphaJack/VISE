@@ -94,6 +94,21 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x564953454F434931",
         "signature": "i32,i32->u64",
     },
+    "VISE::_SET_OUTFIT_CONTENT_TAG": {
+        "name": "VISE::_SET_OUTFIT_CONTENT_TAG",
+        "hash": "0x564953454F435431",
+        "signature": "u64,b->b",
+    },
+    "VISE::_IS_OUTFIT_CONTENT_TAG_ON": {
+        "name": "VISE::_IS_OUTFIT_CONTENT_TAG_ON",
+        "hash": "0x564953454F435432",
+        "signature": "u64->b",
+    },
+    "VISE::_GET_OUTFIT_ITEM_CONTENT_TAG": {
+        "name": "VISE::_GET_OUTFIT_ITEM_CONTENT_TAG",
+        "hash": "0x564953454F435433",
+        "signature": "u32,u32->u64",
+    },
     "VISE::_CREATE_VEHICLE": {
         "name": "VISE::_CREATE_VEHICLE",
         "hash": "0x5649534543525631",

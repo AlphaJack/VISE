@@ -16,6 +16,7 @@
 #include <vise/objective_text.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/outfit_collections.hpp>
+#include <vise/outfit_content_tags.hpp>
 #include <vise/outfit_items.hpp>
 #include <vise/ped_spawn.hpp>
 #include <vise/phone_comms.hpp>
@@ -163,6 +164,12 @@ static_assert(vise::items::request_model_outfit_hash ==
               vise::core::model_outfit_request_native_hash);
 static_assert(vise::items::get_outfit_collection_item_hash ==
               vise::core::outfit_collection_item_native_hash);
+static_assert(vise::items::set_outfit_content_tag_hash ==
+              vise::core::set_outfit_content_tag_native_hash);
+static_assert(vise::items::is_outfit_content_tag_on_hash ==
+              vise::core::is_outfit_content_tag_on_native_hash);
+static_assert(vise::items::get_outfit_item_content_tag_hash ==
+              vise::core::get_outfit_item_content_tag_native_hash);
 
 static_assert(vise::phone::notify_hash == vise::core::phone_notify_native_hash);
 static_assert(vise::phone::incoming_call_hash == vise::core::phone_incoming_call_native_hash);
@@ -247,7 +254,7 @@ struct BuiltinSpec {
     uint64_t hash;
 };
 
-constexpr std::array<BuiltinSpec, 170> kAllBuiltins{{
+constexpr std::array<BuiltinSpec, 173> kAllBuiltins{{
     // vise::subtitle (2)
     {"VISE::_SHOW_SUBTITLE", vise::subtitle::show_native_hash},
     {"VISE::_CLEAR_SUBTITLE", vise::subtitle::clear_native_hash},
@@ -358,6 +365,9 @@ constexpr std::array<BuiltinSpec, 170> kAllBuiltins{{
     {"VISE::_LOAD_OUTFIT_COLLECTION", vise::items::load_outfit_collection_hash},
     {"VISE::_REQUEST_MODEL_OUTFIT", vise::items::request_model_outfit_hash},
     {"VISE::_GET_OUTFIT_COLLECTION_ITEM", vise::items::get_outfit_collection_item_hash},
+    {"VISE::_SET_OUTFIT_CONTENT_TAG", vise::items::set_outfit_content_tag_hash},
+    {"VISE::_IS_OUTFIT_CONTENT_TAG_ON", vise::items::is_outfit_content_tag_on_hash},
+    {"VISE::_GET_OUTFIT_ITEM_CONTENT_TAG", vise::items::get_outfit_item_content_tag_hash},
     // vise::store (7)
     {"VISE::_STORE_ITEM_ADD", vise::store::item_add_hash},
     {"VISE::_STORE_ITEM_INFO", vise::store::item_info_hash},
@@ -757,6 +767,15 @@ vise_status_t mock_dispatch(void* user, vise::core::NativeCallContext& ctx) noex
     } else if constexpr (Hash == vise::items::get_outfit_collection_item_hash) {
         CHECK(ctx.arg_count == 2u);
         ctx.set_return_u64(0x00000002DEADBEEFull);
+    } else if constexpr (Hash == vise::items::set_outfit_content_tag_hash) {
+        CHECK(ctx.arg_count == 2u);
+        ctx.set_return_i32(1);
+    } else if constexpr (Hash == vise::items::is_outfit_content_tag_on_hash) {
+        CHECK(ctx.arg_count == 1u);
+        ctx.set_return_i32(1);
+    } else if constexpr (Hash == vise::items::get_outfit_item_content_tag_hash) {
+        CHECK(ctx.arg_count == 2u);
+        ctx.set_return_u64(0xE70F1EC058679A99ull);
     } else if constexpr (Hash == vise::store::item_add_hash) {
         CHECK(ctx.arg_count == 3u);
         ctx.set_return_i32(1);
@@ -1314,6 +1333,9 @@ void run_wrapper_checks(vise::Host host)
         CHECK(h.has_value() && h->lo == 0xAAAABBBBCCCCDDDDull && h->hi == 0x11223344ull);
     }
     CHECK(vise::items::get_outfit_collection_item(host, 12, 0) == 0x00000002DEADBEEFull);
+    CHECK(vise::items::set_outfit_content_tag(host, 0xE70F1EC058679A99ull, true) == true);
+    CHECK(vise::items::is_outfit_content_tag_on(host, 0xE70F1EC058679A99ull) == true);
+    CHECK(vise::items::get_outfit_item_content_tag(host, 0x11223344u, 2u) == 0xE70F1EC058679A99ull);
 
     // 12. vise::store (7)
     CHECK(vise::store::item_add(host, 0x1001u, 500u, 0x2002u) == 1);

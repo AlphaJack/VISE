@@ -1225,6 +1225,9 @@ inline constexpr uint64_t cost_clear_hash = 0x564953454943434Cull;              
 inline constexpr uint64_t load_outfit_collection_hash = 0x564953454F434C31ull;     // "VISEOCL1"
 inline constexpr uint64_t request_model_outfit_hash = 0x564953454D4F5231ull;       // "VISEMOR1"
 inline constexpr uint64_t get_outfit_collection_item_hash = 0x564953454F434931ull; // "VISEOCI1"
+inline constexpr uint64_t set_outfit_content_tag_hash = 0x564953454F435431ull;     // "VISEOCT1"
+inline constexpr uint64_t is_outfit_content_tag_on_hash = 0x564953454F435432ull;   // "VISEOCT2"
+inline constexpr uint64_t get_outfit_item_content_tag_hash = 0x564953454F435433ull;// "VISEOCT3"
 
 // VISE::_ITEM_INFO_FIND(item_hash) -> u64 CItemInfo address (0 when unknown).
 [[nodiscard]] inline std::optional<uint64_t> info_find(vise::Host host,
@@ -1407,6 +1410,48 @@ get_outfit_collection_item(vise::Host host, int32_t collection, int32_t index) n
     if (!call.push_i32(collection) || !call.push_i32(index))
         return std::nullopt;
     if (host.invoke_native(get_outfit_collection_item_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_u64();
+}
+
+// VISE::_SET_OUTFIT_CONTENT_TAG(tag, on) -> bool.
+[[nodiscard]] inline std::optional<bool>
+set_outfit_content_tag(vise::Host host, uint64_t tag, bool on) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u64(tag) || !call.push_bool(on))
+        return std::nullopt;
+    if (host.invoke_native(set_outfit_content_tag_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+// VISE::_IS_OUTFIT_CONTENT_TAG_ON(tag) -> bool.
+[[nodiscard]] inline std::optional<bool>
+is_outfit_content_tag_on(vise::Host host, uint64_t tag) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u64(tag))
+        return std::nullopt;
+    if (host.invoke_native(is_outfit_content_tag_on_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+// VISE::_GET_OUTFIT_ITEM_CONTENT_TAG(item_hash, variant) -> u64 tag (0 if none).
+[[nodiscard]] inline std::optional<uint64_t>
+get_outfit_item_content_tag(vise::Host host, uint32_t item_hash, uint32_t variant) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u32(item_hash) || !call.push_u32(variant))
+        return std::nullopt;
+    if (host.invoke_native(get_outfit_item_content_tag_hash, call) != VISE_OK ||
         call.ctx.return_count < 1u) {
         return std::nullopt;
     }
