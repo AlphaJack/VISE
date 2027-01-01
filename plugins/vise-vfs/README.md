@@ -204,7 +204,7 @@ The tables, the entries they replace and how the merged entry is served:
 | :--- | :--- | :--- | :--- | :--- |
 | `register` | `packs.rpf` (`0x323df7ea46ec4c21`) | `0x6c515f365f7bdf08` | RSC8 resource | `lights_and_vehicleinfo.zmt` |
 | `vehicles` | `packs.rpf` (`0x323df7ea46ec4c21`) | `0xfbdbcf412c1e487f` | plain `PSIN` | `vehiclecontent.zmt` |
-| `models` | `levels.rpf` (`0x3a60648d1eaddf1e`) | `0x92769c3150ab96c9` | plain `PSIN` | `0x<entry>.zmt` |
+| `models` | `levels.rpf` (`0x3a60648d1eaddf1e`) | `0x92769c3150ab96c9` | plain `PSIN` | `vehicles_cars_compact.zmt` |
 | `walk` | `navmeshes.rpf` (`0xf657f29853e656af`) | `0x9cb6b7b081fcd2d2` | RSC8 resource | `0x<entry>.zmt` |
 | `rig` | `anim.rpf` | `0x27b40c11f3f04259` | plain `RBF0` | `0x<entry>.zmt` |
 | `rims` | `levels.rpf` (`0xa82304007614c489`) | `0xa95e3468b8ac9fca` | plain `PSIN` | `0x<entry>.zmt` |
@@ -217,7 +217,7 @@ Rules:
 - **Order.** Per entry: the stock entry, then every diff in package order (`(load_order, id)`, then the order in `tables.json`), then the table's merge with every package's rows in that order. Two diffs that change the same bytes: the later one wins.
 - **Checked at load.** A diff whose stock entry has another size or FNV-1a (another game version) is skipped with one log line, as is a fragment, part or name the merge refuses. The other contributions still load. A `tables.json` that does not parse, has an unknown key or a bad path is rejected as a whole. An entry with nothing left to change is not served.
 - **Serving.** The title finds the tables in three ways, and each merged entry is served the way the title finds its stock one:
-  - **By name** (`register`, `vehicles`: `.zmt` entries of `vehicle_metadata.rpf`, whose entry is mm3 of the name). They are registered under their name when the archive mounts, and the `.zmt` streaming module finds no slot by the number: a file named `0x6c515f365f7bdf08.zmt` ends with `no stock asset of this type has this number`. So they are written as `mods/.vise_cache/tables/<name>.zmt` and replace the stock entry at its mount, as a package's `stream/vehiclecontent.zmt` does (`[stream:intercepted_at_mount]`). The stock entry must mount after `vise-vfs` hooks the stream registration.
+  - **By name** (`register`, `vehicles`: `.zmt` entries of `vehicle_metadata.rpf`; `models`: `vehicles_cars_compact`, a `.zmt` entry of a nested `levels.rpf` archive; each entry is mm3 of the name). They are registered under their name when the archive mounts, and the `.zmt` streaming module finds no slot by the number: a file named `0x6c515f365f7bdf08.zmt` ends with `no stock asset of this type has this number`. So they are written as `mods/.vise_cache/tables/<name>.zmt` and replace the stock entry at its mount, as a package's `stream/vehiclecontent.zmt` does (`[stream:intercepted_at_mount]`). The stock entry must mount after `vise-vfs` hooks the stream registration.
   - **By path** (`handling`: data.rpf keys its entries by their path, `0xffa84d3f6db63be3` is mm3 of `data/vehiclehandling`). The title opens it as `platform:/data/vehiclehandling.zmt`, so it is written as `mods/.vise_cache/table-paths/platform/data/vehiclehandling.zmt`, a folder served as the first package `overrides/` root (Layer 1).
   - **By number** (the others, and the entries `diffs` name). Written as `mods/.vise_cache/tables/0x<16 hex>.<ext>`, served as `mods/stream/0x<16 hex>.zmt` is. Not checked in the game yet for these tables.
 
