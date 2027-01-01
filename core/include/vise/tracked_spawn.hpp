@@ -144,6 +144,7 @@ struct TrackedSpawnNative {
         uint64_t handle_hi = 0u;
         std::array<uint32_t, 4> holder_words{};
         uintptr_t collector = 0u;
+        uint64_t generation = 0u;
     };
 
     // Game STREAMING::REQUEST_MODEL and optional STREAMING::HAS_MODEL_LOADED
@@ -226,3 +227,31 @@ vise_status_t register_tracked_spawn_natives(NativeRegistry& registry,
                                              TrackedSpawnNative& native);
 
 } // namespace vise::core
+
+namespace vise::tracked_spawn {
+
+// Like the slot APIs, use on the serialized spawn thread.
+struct Entity {
+    uint64_t lo;
+    uint64_t hi;
+};
+
+struct Receipt {
+    uint32_t request_id;
+    uint64_t generation;
+    uint64_t owner_id;
+    uint64_t world_generation;
+    Entity entity;
+};
+
+enum class Validation { Same, Stale, Unknown };
+
+bool try_receipt(const core::TrackedSpawnNative& native, uint32_t id, Receipt& out) noexcept;
+Validation validate_receipt(const core::TrackedSpawnNative& native, const Receipt& receipt) noexcept;
+
+// Each step permits one collection pass. Only cleaned_up and failed (no
+// entity) confirm drain. Unknown, stale_world and unresolved do not.
+core::TrackedSpawnDisposition cancel_and_drain(core::TrackedSpawnNative& native, uint32_t id,
+                                               uint32_t max_steps) noexcept;
+
+} // namespace vise::tracked_spawn

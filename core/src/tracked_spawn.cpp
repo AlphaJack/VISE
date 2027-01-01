@@ -315,6 +315,15 @@ void collect_tracked_spawns_with_owner(TrackedSpawnNative& native, uintptr_t own
         const bool has_valid_handle =
             probe.succeeded && (probe.handle_lo != 0u || probe.handle_hi != 0u);
 
+        // A later completion can reuse a handle while an older ready
+        // request still exists. Invalidate even for detached completions.
+        if (has_valid_handle) {
+            for (auto& previous : native.slots) {
+                if (previous.handle_lo == probe.handle_lo && previous.handle_hi == probe.handle_hi)
+                    previous.generation = 0u;
+            }
+        }
+
         if (slot.cancel_on_complete) {
             TrackedSpawnRecoveryRecord rec =
                 make_recovery_from_slot(slot, has_valid_handle ? probe.handle_lo : 0u,
@@ -331,9 +340,11 @@ void collect_tracked_spawns_with_owner(TrackedSpawnNative& native, uintptr_t own
             slot = {};
         } else if (has_valid_handle) {
             // Preserve a successful entity handle even if task unpin faulted (#503).
-            slot.state = TrackedSpawnState::ready;
             slot.handle_lo = probe.handle_lo;
             slot.handle_hi = probe.handle_hi;
+            static std::atomic<uint64_t> next_generation{1u};
+            slot.generation = next_generation.fetch_add(1u, std::memory_order_relaxed);
+            slot.state = TrackedSpawnState::ready;
             slot.unpin_faulted = unpin_faulted;
             if (unpin_faulted) {
                 TrackedSpawnRecoveryRecord rec =
@@ -1185,3 +1196,51 @@ vise_status_t register_tracked_spawn_natives(NativeRegistry& registry,
 }
 
 } // namespace vise::core
+
+namespace vise::tracked_spawn {
+
+bool try_receipt(const core::TrackedSpawnNative& native, uint32_t id, Receipt& out) noexcept
+{
+    const auto* slot = core::find_active_slot(native, id);
+    if (!slot || slot->state != core::TrackedSpawnState::ready || !slot->generation ||
+        (!slot->handle_lo && !slot->handle_hi) ||
+        slot->world_epoch != core::effective_world_epoch(native))
+        return false;
+    out = {id, slot->generation, slot->owner_id, slot->world_epoch,
+           {slot->handle_lo, slot->handle_hi}};
+    return true;
+}
+
+Validation validate_receipt(const core::TrackedSpawnNative& native, const Receipt& receipt) noexcept
+{
+    if (!receipt.request_id || !receipt.generation)
+        return Validation::Unknown;
+    Receipt current{};
+    if (!try_receipt(native, receipt.request_id, current) ||
+        current.generation != receipt.generation || current.owner_id != receipt.owner_id ||
+        current.world_generation != receipt.world_generation ||
+        current.entity.lo != receipt.entity.lo || current.entity.hi != receipt.entity.hi)
+        return Validation::Stale;
+    return Validation::Same;
+}
+
+core::TrackedSpawnDisposition cancel_and_drain(core::TrackedSpawnNative& native, uint32_t id,
+                                               uint32_t max_steps) noexcept
+{
+    using core::TrackedSpawnDisposition;
+    if (auto* slot = core::find_active_slot(native, id)) {
+        const auto index = static_cast<std::size_t>(slot - native.slots.data());
+        const auto result = core::cancel_slot_at(native, index, false);
+        if (result != TrackedSpawnDisposition::cancel_pending)
+            return result;
+    }
+    auto result = core::query_tracked_spawn_disposition(native, id);
+    for (uint32_t step = 0; step < max_steps && result == TrackedSpawnDisposition::cancel_pending;
+         ++step) {
+        core::collect_tracked_spawns(native);
+        result = core::query_tracked_spawn_disposition(native, id);
+    }
+    return result;
+}
+
+} // namespace vise::tracked_spawn

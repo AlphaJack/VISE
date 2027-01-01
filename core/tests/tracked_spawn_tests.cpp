@@ -957,8 +957,70 @@ void test_over_64_sequential_requests_return_to_baseline()
 
 } // namespace
 
+static void test_receipts_and_drain()
+{
+    using namespace vise::tracked_spawn;
+    using D = vise::core::TrackedSpawnDisposition;
+    FakeGameEnv env{};
+    vise::core::NativeRegistry registry{};
+    vise::core::TrackedSpawnNative state{};
+    setup_fixture(env, registry, state);
+    state.cleanup_entity = &fake_cleanup_entity;
+    state.current_owner = &fake_current_owner;
+    env.active_owner = 42u;
+    const auto submit = [&] { return submit_ped(registry, 123u, 1.f, 2.f, 3.f, 0.f); };
+    const auto id = submit();
+    Receipt first{};
+    auto& slot = state.slots[0];
+    slot.state = vise::core::TrackedSpawnState::ready;
+    CHECK(!try_receipt(state, id, first));
+    slot.state = vise::core::TrackedSpawnState::pending;
+    env.tasks[100u] = {true, true, 99u, 1u, false};
+    vise::core::collect_tracked_spawns(state);
+    CHECK(try_receipt(state, id, first));
+    CHECK(validate_receipt(state, first) == Validation::Same);
+    CHECK(vise::core::adopt_tracked_spawn(state, id, 43u, 42u));
+    CHECK(validate_receipt(state, first) == Validation::Stale);
+    CHECK(try_receipt(state, id, first));
+
+    const auto reused = submit();
+    env.tasks[101u] = env.tasks[100u];
+    vise::core::collect_tracked_spawns(state);
+    CHECK(validate_receipt(state, first) == Validation::Stale);
+    Receipt second{};
+    CHECK(try_receipt(state, reused, second));
+    CHECK(second.generation != first.generation);
+    auto old = second;
+    ++old.generation;
+    CHECK(validate_receipt(state, old) == Validation::Stale);
+
+    env.on_script_thread = false;
+    CHECK(cancel_and_drain(state, reused, 2u) == D::cancel_pending);
+    CHECK(state.pending.load() == 0u);
+    env.on_script_thread = true;
+    env.cleanup_return_value = false;
+    CHECK(cancel_and_drain(state, reused, 1u) == D::unresolved);
+    CHECK(cancel_and_drain(state, reused, 2u) == D::unresolved);
+
+    env.cleanup_return_value = true;
+    const auto late = submit();
+    CHECK(cancel_and_drain(state, late, 1u) == D::cancel_pending);
+    env.tasks[102u] = {true, true, 88u, 0u, false};
+    CHECK(cancel_and_drain(state, late, 1u) == D::cleaned_up);
+    CHECK(env.cleanups.back().request_id == late);
+    CHECK(!try_receipt(state, late, second));
+
+    const auto fresh = submit();
+    env.tasks[103u] = {true, true, 77u, 0u, false};
+    vise::core::collect_tracked_spawns(state);
+    CHECK(try_receipt(state, fresh, second));
+    ++state.world_epoch;
+    CHECK(validate_receipt(state, second) == Validation::Stale);
+}
+
 int main()
 {
+    test_receipts_and_drain();
     test_ped_vehicle_object_roundtrip();
     test_release_while_pending_keeps_pin_until_game_finishes();
     test_ids_never_reused_while_held_and_capacity_refuses();
