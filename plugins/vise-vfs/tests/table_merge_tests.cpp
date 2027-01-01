@@ -487,7 +487,8 @@ Bytes make_vehicle_register() {
                                       {kVc + 3u, 12u, 0x4au, 0u},
                                       {kVc + 4u, 16u, 0x4au, 0u},
                                       {kVc + 2u, 24u, 0x54fu, 0u},
-                                      {kVc + 5u, 124u, 0x4au, 0u}};
+                                      {kVc + 5u, 124u, 0x4au, 0u},
+                                      {tmg::detail::joaat_exact("year"), 32u, 0x14u, 0u}};
     const std::vector<Field> model_f{{0x100u, 0u, 0x4au, 0u},
                                      {kVc + 6u, 8u, 0x42u, 0u},
                                      {kVc + 7u, 64u, 0x5cu, 0u},
@@ -495,8 +496,13 @@ Bytes make_vehicle_register() {
                                      {kVc + 9u, 96u, 0x5cu, 0u},
                                      {kVc + 10u, 120u, 0x05u, kInner},
                                      {kVc + 4u, 172u, 0x4au, 0u},
-                                     {tmg::detail::joaat_exact("vehicleClass"), 176u, 0x62u, kEnum}};
-    const std::vector<Field> inner_f{{0x100u, 0u, 0x4au, 0u}, {kVc + 11u, 8u, 0x5cu, 0u}, {kVc + 12u, 24u, 0x5cu, 0u}};
+                                     {tmg::detail::joaat_exact("vehicleClass"), 176u, 0x62u, kEnum},
+                                     {tmg::detail::joaat_exact("mass"), 392u, 0x21u, 0u},
+                                     {tmg::detail::joaat_exact("engineKey"), 400u, 0x54fu, 0u}};
+    const std::vector<Field> inner_f{{0x100u, 0u, 0x4au, 0u},
+                                     {tmg::detail::joaat_exact("scale"), 4u, 0x21u, 0u},
+                                     {kVc + 11u, 8u, 0x5cu, 0u},
+                                     {kVc + 12u, 24u, 0x5cu, 0u}};
     struct Schema {
         std::uint32_t type;
         std::uint32_t size;
@@ -721,6 +727,127 @@ void test_register_clone() {
           "a register whose model rows have another size is refused");
 }
 
+float f32_at(const Bytes& d, std::size_t at) {
+    const std::uint32_t bits = get32(d, at);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+std::uint32_t f32_bits(float f) {
+    std::uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof bits);
+    return bits;
+}
+
+tmg::SetValue real(double v) {
+    tmg::SetValue x;
+    x.type = tmg::SetValue::Type::Real;
+    x.real = v;
+    return x;
+}
+
+tmg::SetValue whole(std::int64_t v) {
+    tmg::SetValue x;
+    x.type = tmg::SetValue::Type::Number;
+    x.number = v;
+    return x;
+}
+
+tmg::SetValue named(std::string v) {
+    tmg::SetValue x;
+    x.name = std::move(v);
+    return x;
+}
+
+// `set` on floats, 64-bit keys, fields of an inline structure and the preset rows.
+void test_register_clone_typed_set() {
+    const Bytes reg = make_vehicle_register();
+    tmg::CloneSpec spec;
+    spec.from = "akane";
+    spec.as = "typed";
+    char inner_hex[16];
+    std::snprintf(inner_hex, sizeof inner_hex, "0x%08x", static_cast<unsigned>(kVc + 10u));
+    const std::string inner = inner_hex;
+    spec.set = {{"mass", real(1234.5)},
+                {"engineKey", named("v8engine")},
+                {inner + ".scale", whole(2)},
+                {"year", whole(1983)},
+                {"preset/year", whole(1999)}};
+    Bytes merged;
+    try {
+        std::set<std::uint32_t> reserved;
+        merged = tmg::reg::merge(reg, {tmg::reg::clone_fragment(reg, spec, reserved)});
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "  typed clone: %s\n", ex.what());
+    }
+    check(!merged.empty(), "a clone with typed sets merges");
+    if (merged.empty()) {
+        return;
+    }
+    std::optional<std::size_t> model;
+    for (const std::size_t m : rows_of(merged, tmg::reg::kModel, 1152u)) {
+        if (name_at(merged, get64(merged, m + 8u)) == "typed") {
+            model = m;
+        }
+    }
+    check(model.has_value() && f32_at(merged, *model + 392u) == 1234.5f && get64(merged, *model + 400u) == key64("v8engine") &&
+              f32_at(merged, *model + 124u) == 2.0f,
+          "set: a float, a 64-bit key (mm3 of the name) and a float of the inline structure");
+    std::uint32_t family = 0u;
+    for (const std::size_t g : rows_of(merged, tmg::reg::kGroup, 208u)) {
+        if (get64(merged, g + 24u) == key64("typed")) {
+            family = get32(merged, g + 8u);
+        }
+    }
+    std::size_t presets = 0u;
+    for (const std::size_t p : rows_of(merged, tmg::reg::kPreset, 240u)) {
+        if (get32(merged, p + 12u) == family) {
+            ++presets;
+            check(get32(merged, p + 32u) == 1999u, "preset/year: set on the preset, not by the plain year");
+        }
+    }
+    std::size_t apps = 0u;
+    for (const std::size_t a : rows_of(merged, tmg::reg::kAppearance, 144u)) {
+        if (get32(merged, a + 16u) == family) {
+            ++apps;
+            check(get32(merged, a + 28u) == 1983u, "year without a row: the appearances");
+        }
+    }
+    check(presets == 1u && apps == 2u, "the clone's preset and appearances");
+    for (const std::size_t p : rows_of(merged, tmg::reg::kPreset, 240u)) {
+        if (get32(merged, p + 12u) == 0xF0000001u) {
+            check(get32(merged, p + 32u) == 0u, "the donor's preset is unchanged");
+        }
+    }
+    const auto with = [&](std::string name, tmg::SetValue v) {
+        tmg::CloneSpec x;
+        x.from = "akane";
+        x.as = "typed2";
+        x.set = {{std::move(name), std::move(v)}};
+        return x;
+    };
+    const auto refused = [&reg](const tmg::CloneSpec& x, const char* msg) {
+        std::set<std::uint32_t> r;
+        check(throws([&] { (void)tmg::reg::clone_fragment(reg, x, r); }), msg);
+    };
+    std::set<std::uint32_t> r;
+    Bytes exact;
+    check(!throws([&] { exact = tmg::reg::clone_fragment(reg, with("engineKey", named("0x0123456789ABCDEF")), r); }),
+          "a 64-bit key given as 0x and 16 hex digits");
+    refused(with("mass", named("heavy")), "a name for a float");
+    refused(with("mass", real(1e300)), "a float out of range");
+    refused(with("engineKey", whole(5)), "a number for a 64-bit key");
+    refused(with("year", real(1.5)), "a fraction for a 32-bit whole number");
+    refused(with("year.x", whole(1)), "a path through a field that is not a structure");
+    refused(with(inner + ".nope", whole(1)), "a path to a field the structure lacks");
+    refused(with("preset/paint", whole(1)), "a field the preset rows lack");
+    char parent_hex[16];
+    std::snprintf(parent_hex, sizeof parent_hex, "0x%08x", static_cast<unsigned>(kVc + 5u));
+    refused(with(std::string("preset/") + parent_hex, named("x")), "preset/: the parent the clone writes");
+    refused(with("model/year", whole(1)), "model/: a field the model lacks");
+}
+
 void test_walk_clone() {
     Bytes walk = make_walk();
     put64(walk, 0x60u, key64("akane"));
@@ -781,6 +908,308 @@ tmg::vc::Psin make_psin_parts() {
     p.rest.insert(p.rest.end(), {0u, 0u, 0u, 20u});
     p.rest.resize(20u, 0u);
     return p;
+}
+
+// A handling list as the title's is laid out: a root with the list of items (not at its
+// block's end), the items (name, parent, records), two record types (one with an inline
+// structure, an enum and a key) and their layout in LSCH, LENM and LRSC chunks. Items: base
+// (records: body, engine), akane (parent base; record: body), other (no records).
+constexpr std::uint32_t kHRoot = 0xc182020bu;
+constexpr std::uint32_t kHItem = 0x90779a14u;
+
+std::uint32_t jx(std::string_view s) {
+    return tmg::detail::joaat_exact(s);
+}
+
+tmg::vc::Psin make_handling() {
+    tmg::vc::Psin p;
+    p.head = text("PSIN");
+    p.head.resize(8u, 0u);
+    const std::uint32_t types[5] = {kHRoot, 7u, kHItem, jx("CBodyData"), jx("CEngineData")};
+    for (std::size_t k = 0; k < 5u; ++k) {
+        const std::size_t at = p.head.size();
+        put32(p.head, at, types[k]);
+        put32(p.head, at + 4u, 0u);
+        put64(p.head, at + 8u, k + 1u < 5u ? 0xAAAAAAAAAAAAAAAAull : 0u);
+    }
+    p.blocks.resize(5u);
+    p.blocks[0].assign(16u, 0u);
+    put64(p.blocks[0], 0u, ref(1u, 0u));
+    put16(p.blocks[0], 8u, 3u);
+    put16(p.blocks[0], 10u, 3u);
+    p.blocks[1].assign(48u, 0u);
+    for (std::size_t k = 0; k < 3u; ++k) {
+        put64(p.blocks[1], 8u * k, ref(2u, 72u * k));
+    }
+    put64(p.blocks[1], 24u, ref(3u, 0u));
+    put64(p.blocks[1], 32u, ref(4u, 0u));
+    put64(p.blocks[1], 40u, ref(3u, 24u));
+    p.blocks[2].assign(216u, 0u);
+    put32(p.blocks[2], 8u, jo("base"));
+    put32(p.blocks[2], 16u, 2u);
+    put32(p.blocks[2], 20u, 2u);
+    put64(p.blocks[2], 24u, ref(1u, 24u));
+    put32(p.blocks[2], 72u + 8u, jo("akane"));
+    put32(p.blocks[2], 72u + 12u, jo("base"));
+    put32(p.blocks[2], 72u + 16u, 1u);
+    put32(p.blocks[2], 72u + 20u, 1u);
+    put64(p.blocks[2], 72u + 24u, ref(1u, 40u));
+    put32(p.blocks[2], 144u + 8u, jo("other"));
+    // body: fMass, inner { fScale, nGears }, drive (enum), audio (key), fShared
+    p.blocks[3].assign(48u, 0u);
+    for (std::size_t k = 0; k < 2u; ++k) {
+        put32(p.blocks[3], 24u * k, f32_bits(k == 0u ? 1000.0f : 1295.0f));
+        put32(p.blocks[3], 24u * k + 4u, f32_bits(1.0f));
+        put32(p.blocks[3], 24u * k + 8u, 4u);
+        put32(p.blocks[3], 24u * k + 16u, jo("stock_audio"));
+    }
+    // engine: fForce, fShared
+    p.blocks[4].assign(8u, 0u);
+    put32(p.blocks[4], 0u, f32_bits(0.25f));
+    const auto be32 = [](Bytes& d, std::uint32_t v) {
+        for (int i = 3; i >= 0; --i) {
+            d.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+        }
+    };
+    const auto chunk = [&](const char* tag, const Bytes& payload) {
+        Bytes c = text(tag);
+        be32(c, static_cast<std::uint32_t>(payload.size() + 8u));
+        c.insert(c.end(), payload.begin(), payload.end());
+        return c;
+    };
+    struct M {
+        std::uint32_t name, offset;
+        std::uint8_t type;
+        std::uint32_t extra;
+    };
+    struct S {
+        std::uint32_t name, size;
+        std::vector<M> members;
+    };
+    const std::vector<S> structs{
+        {kHRoot, 16u, {{0x100u, 0u, 0x07u, 0u}, {tmg::handling::kList, 0u, 0x52u, 0u}}},
+        {kHItem, 72u, {{tmg::handling::kName, 8u, 0x4au, 0u}, {tmg::handling::kParent, 12u, 0x4au, 0u},
+                       {0x100u, 0u, 0x07u, 0u}, {tmg::handling::kRecords, 16u, 0x5cu, 0u}}},
+        {jx("CBodyData"), 24u, {{jx("fMass"), 0u, 0x21u, 0u}, {jx("inner"), 4u, 0x05u, jx("CInner")},
+                                {jx("drive"), 12u, 0x62u, jx("eDrive")}, {jx("audio"), 16u, 0x4au, 0u},
+                                {jx("fShared"), 20u, 0x21u, 0u}}},
+        {jx("CInner"), 8u, {{jx("fScale"), 0u, 0x21u, 0u}, {jx("nGears"), 4u, 0x14u, 0u}}},
+        {jx("CEngineData"), 8u, {{jx("fForce"), 0u, 0x21u, 0u}, {jx("fShared"), 4u, 0x21u, 0u}}}};
+    Bytes lsch;
+    Bytes members;
+    for (const S& st : structs) {
+        const std::size_t at = lsch.size();
+        lsch.resize(at + 0x20u, 0u);
+        put32(lsch, at, st.name);
+        put32(lsch, at + 0x18u, st.size);
+        put16(lsch, at + 0x1eu, static_cast<std::uint16_t>(st.members.size()));
+        for (const M& m : st.members) {
+            const std::size_t mat = members.size();
+            members.resize(mat + 16u, 0u);
+            put32(members, mat, m.name);
+            put32(members, mat + 4u, m.offset);
+            members[mat + 8u] = m.type;
+            put32(members, mat + 12u, m.extra);
+        }
+    }
+    lsch.insert(lsch.end(), members.begin(), members.end());
+    Bytes lenm(0x18u, 0u);
+    put32(lenm, 0u, jx("eDrive"));
+    put16(lenm, 0x10u, 2u);
+    lenm.resize(0x18u + 32u, 0u);
+    put64(lenm, 0x18u, 4u);
+    put32(lenm, 0x18u + 8u, jx("DRIVE_RWD"));
+    put64(lenm, 0x28u, 6u);
+    put32(lenm, 0x28u + 8u, jx("DRIVE_AWD"));
+    Bytes lrsc(80u, 0u);
+    put16(lrsc, 0x38u, static_cast<std::uint16_t>(structs.size()));
+    put16(lrsc, 0x3au, 1u);
+    for (const Bytes& c : {chunk("LSCH", lsch), chunk("LENM", lenm), chunk("LRSC", lrsc)}) {
+        p.rest.insert(p.rest.end(), c.begin(), c.end());
+    }
+    const Bytes chks = chunk("CHKS", Bytes(12u, 0u));
+    p.rest.insert(p.rest.end(), chks.begin(), chks.end());
+    return p;
+}
+
+// The item named `name` of a handling list and its records' references.
+struct HItem {
+    const Bytes* block = nullptr;
+    std::size_t at = 0u;
+};
+
+std::optional<HItem> handling_item(const tmg::vc::Psin& p, std::string_view name) {
+    const std::uint64_t q = get64(p.blocks[0], 0u);
+    const std::size_t n = get16(p.blocks[0], 8u);
+    const Bytes& list = p.blocks[(q & 0xfffffu) - 1u];
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::uint64_t v = get64(list, static_cast<std::size_t>(q >> 20u) + 8u * k);
+        const Bytes& b = p.blocks[(v & 0xfffffu) - 1u];
+        if (get32(b, static_cast<std::size_t>(v >> 20u) + 8u) == jo(name)) {
+            return HItem{&b, static_cast<std::size_t>(v >> 20u)};
+        }
+    }
+    return std::nullopt;
+}
+
+// The record `i` of an item: its block (0-based) and offset.
+std::pair<std::size_t, std::size_t> handling_record(const tmg::vc::Psin& p, const HItem& it, std::size_t i) {
+    const std::uint64_t q = get64(*it.block, it.at + 24u);
+    const std::uint64_t v = get64(p.blocks[(q & 0xfffffu) - 1u], static_cast<std::size_t>(q >> 20u) + 8u * i);
+    return {(v & 0xfffffu) - 1u, static_cast<std::size_t>(v >> 20u)};
+}
+
+void test_handling_clone() {
+    const Bytes file = tmg::vc::build(make_handling());
+    tmg::vc::Psin p = tmg::vc::parse(file);
+    tmg::handling::Layout layout;
+    check(!throws([&] { layout = tmg::handling::layout(p); }) && layout.structs.size() == 5u && layout.enums.size() == 1u,
+          "the handling list's structures and enum are read");
+    tmg::CloneSpec spec;
+    spec.from = "akane";
+    spec.as = "mycar";
+    spec.set = {{"fMass", real(1500.5)},
+                {"inner.nGears", whole(6)},
+                {"drive", named("DRIVE_AWD")},
+                {"audio", named("v8")},
+                {"CEngineData/fForce", real(0.3)}};
+    bool ok = false;
+    try {
+        tmg::handling::clone(p, layout, spec);
+        ok = true;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "  handling clone: %s\n", ex.what());
+    }
+    check(ok, "akane cloned as mycar");
+    if (!ok) {
+        return;
+    }
+    const Bytes out = tmg::vc::build(p);
+    const tmg::vc::Psin q = tmg::vc::parse(out);
+    check(get16(q.blocks[0], 8u) == 4u && get16(q.blocks[0], 10u) == 4u, "the list has four items");
+    check((get64(q.blocks[0], 0u) >> 20u) != 0u, "the list was moved to its block's end");
+    const auto mine = handling_item(q, "mycar");
+    const auto akane = handling_item(q, "akane");
+    check(mine.has_value() && akane.has_value(), "mycar and akane are listed");
+    if (!mine || !akane) {
+        return;
+    }
+    check(get32(*mine->block, mine->at + 12u) == jo("base") && get32(*mine->block, mine->at + 16u) == 2u &&
+              get32(*mine->block, mine->at + 20u) == 2u,
+          "mycar: akane's parent, its body and the engine taken from base");
+    const auto body = handling_record(q, *mine, 0u);
+    const auto engine = handling_record(q, *mine, 1u);
+    const Bytes& bb = q.blocks[body.first];
+    check(body.first == 3u && body.second == 48u && f32_at(bb, body.second) == 1500.5f &&
+              f32_at(bb, body.second + 4u) == 1.0f && get32(bb, body.second + 8u) == 6u &&
+              get32(bb, body.second + 12u) == 6u && get32(bb, body.second + 16u) == jo("v8"),
+          "body copied with fMass, inner.nGears, drive (DRIVE_AWD's value) and a key set");
+    check(engine.first == 4u && engine.second == 8u && get32(q.blocks[4], engine.second) == f32_bits(0.3f),
+          "base's engine record copied for mycar with fForce set");
+    const auto akane_body = handling_record(q, *akane, 0u);
+    check(f32_at(q.blocks[3], akane_body.second) == 1295.0f && get32(q.blocks[3], akane_body.second + 8u) == 4u &&
+              get32(q.blocks[4], 0u) == f32_bits(0.25f),
+          "akane's and base's records are unchanged");
+    check(get32(*akane->block, akane->at + 16u) == 1u, "akane keeps one record");
+    tmg::vc::Psin again = q;
+    check(throws([&] { tmg::handling::clone(again, layout, spec); }), "a name the list has already is refused");
+
+    const auto refused = [&](tmg::CloneSpec x, const char* msg) {
+        tmg::vc::Psin z = tmg::vc::parse(file);
+        check(throws([&] { tmg::handling::clone(z, layout, x); }), msg);
+    };
+    const auto with = [](std::string from, std::string name, tmg::SetValue v) {
+        tmg::CloneSpec x;
+        x.from = std::move(from);
+        x.as = "new";
+        if (!name.empty()) {
+            x.set = {{std::move(name), std::move(v)}};
+        }
+        return x;
+    };
+    check(throws([] { (void)tmg::handling::detail::reference(1u << 20u, 0u); }) &&
+              throws([] { (void)tmg::handling::detail::reference((1u << 20u) - 1u, 0u); }) &&
+              throws([] { (void)tmg::handling::detail::reference(0u, 1ull << 44u); }),
+          "handling references reject oversized offsets and one-based block ids");
+    for (const auto value : {2147483648ll, -2147483649ll}) {
+        auto h = make_handling();
+        auto invalid = layout;
+        for (auto& entry : invalid.enums.begin()->second) {
+            entry.first = value;
+        }
+        check(throws([&] { tmg::handling::clone(h, invalid, with("akane", "drive", named("DRIVE_AWD"))); }),
+              "handling enum outside int32");
+    }
+    {
+        auto h = make_handling();
+        h.rest.insert(h.rest.begin(), {76u, 83u, 67u, 72u, 0u, 0u, 0u, 8u});
+        check(throws([&] { (void)tmg::handling::layout(h); }), "duplicate LSCH");
+    }
+    refused(with("nope", "", {}), "a donor the list lacks");
+    tmg::CloneSpec taken = with("akane", "", {});
+    taken.as = "other";
+    refused(taken, "a name the list has");
+    refused(with("base", "fShared", real(1.0)), "a field in two of the donor's record types");
+    tmg::vc::Psin named_row = tmg::vc::parse(file);
+    check(!throws([&] { tmg::handling::clone(named_row, layout, with("base", "CBodyData/fShared", real(1.0))); }),
+          "the record type named picks one");
+    refused(with("akane", "noField", real(1.0)), "a field no record has");
+    refused(with("other", "fMass", real(1.0)), "a donor with no records and no parent");
+    refused(with("akane", "fMass", named("x")), "a name for a float");
+    refused(with("akane", "inner", whole(1)), "an inline structure as a value");
+    refused(with("akane", "inner.nope", whole(1)), "a path to a field the structure lacks");
+    refused(with("akane", "drive", named("DRIVE_FWD")), "an enum entry the enum lacks");
+    refused(with("akane", "inner.nGears", real(6.5)), "a fraction for a whole number");
+    // Each set is looked up in the file's records, not in what an earlier set copied: with
+    // other's parent akane, fShared is akane's body's (nearest), whichever set comes first.
+    {
+        tmg::vc::Psin h = make_handling();
+        put32(h.blocks[2], 144u + 12u, jo("akane"));
+        const Bytes f = tmg::vc::build(h);
+        for (const bool engine_first : {true, false}) {
+            tmg::CloneSpec x;
+            x.from = "other";
+            x.as = "new";
+            x.set = {{"CEngineData/fForce", real(0.5)}, {"fShared", real(2.0)}};
+            if (!engine_first) {
+                std::swap(x.set[0], x.set[1]);
+            }
+            tmg::vc::Psin z = tmg::vc::parse(f);
+            bool done = false;
+            try {
+                tmg::handling::clone(z, layout, x);
+                done = true;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "  order: %s\n", ex.what());
+            }
+            const auto it = done ? handling_item(z, "new") : std::nullopt;
+            bool right = it.has_value() && get32(*it->block, it->at + 16u) == 2u;
+            std::size_t bodies = 0u;
+            std::size_t engines = 0u;
+            for (std::size_t i = 0; right && i < 2u; ++i) {
+                const auto rec = handling_record(z, *it, i);
+                bodies += rec.first == 3u ? 1u : 0u;
+                engines += rec.first == 4u ? 1u : 0u;
+                right = rec.first == 3u ? f32_at(z.blocks[3], rec.second + 20u) == 2.0f &&
+                                              f32_at(z.blocks[3], rec.second) == 1295.0f
+                                        : rec.first == 4u && f32_at(z.blocks[4], rec.second) == 0.5f &&
+                                              f32_at(z.blocks[4], rec.second + 4u) == 0.0f;
+            }
+            right = right && bodies == 1u && engines == 1u;
+            check(right, engine_first ? "engine first: akane's body gets fShared, base's engine fForce"
+                                      : "fShared first: the same records and values");
+        }
+    }
+    tmg::vc::Psin bare = tmg::vc::parse(file);
+    check(!throws([&] { tmg::handling::clone(bare, layout, with("other", "", {})); }) &&
+              get32(*handling_item(bare, "new")->block, handling_item(bare, "new")->at + 16u) == 0u,
+          "a donor with no records gives an item with none");
+    // Another layout: the item has no records list.
+    tmg::handling::Layout other = layout;
+    other.structs[kHItem].members.pop_back();
+    tmg::vc::Psin z = tmg::vc::parse(file);
+    check(throws([&] { tmg::handling::clone(z, other, with("akane", "", {})); }),
+          "a list laid out otherwise is refused");
 }
 
 void test_psin_roundtrip_and_checksum() {
@@ -1000,7 +1429,27 @@ void test_manifest() {
                   c[0].spec.set[2].second.rgb[2] == 3u,
               "set values: a name, a number, a colour");
     }
-    rejects(R"("clone":[{"table":"handling","from":"akane","as":"golfgti"}])", "a table clone does not take");
+    rejects(R"("clone":[{"table":"models","from":"akane","as":"golfgti"}])", "a table clone does not take");
+    {
+        const auto h = tmg::parse_manifest(
+            R"({"schema":"vise.table_merge.v1","clone":[{"table":"handling","from":"akane","as":"golfgti",
+                "set":{"fMass":1500.5,"CCarHandlingData/inner.nGears":6,"x":1}},
+                {"table":"register","from":"akane","as":"golfgti","set":{"preset/year":1,"model/a.b":2.0,"paint":1}}]})");
+        check(h.ok && h.manifest.clones.size() == 2u && h.manifest.clones[0].kind == tmg::Kind::Handling,
+              "a handling clone with set, and register sets with rows and paths");
+        if (h.ok) {
+            const auto& set = h.manifest.clones[0].spec.set;
+            check(set[0].second.type == tmg::SetValue::Type::Real && set[0].second.real == 1500.5 &&
+                      set[1].second.type == tmg::SetValue::Type::Number,
+                  "set values: a number with a fraction, a whole number");
+        }
+    }
+    rejects(R"("clone":[{"table":"handling","from":"akane","as":"a","sheets":["hullinfo"]}])", "sheets on the handling list");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","set":{"wheel/x":1}}])", "a register row it lacks");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","set":{"preset/":1}}])", "a row without a field");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","set":{"a..b":1}}])", "an empty path part");
+    rejects(R"("clone":[{"table":"handling","from":"akane","as":"a","set":{"a/b/c":1}}])", "two rows");
+    rejects(R"("clone":[{"table":"handling","from":"akane","as":"a","set":{"/x":1}}])", "an empty record type");
     rejects(R"("clone":[{"table":"register","from":"akane"}])", "a clone with no new name");
     rejects(R"("clone":[{"table":"register","from":"akane","as":"Golfgti"}])", "an uppercase name");
     rejects(R"("clone":[{"table":"register","from":"akane","as":"sixteen_chars_xx"}])", "a name over 15 characters");
@@ -1008,7 +1457,7 @@ void test_manifest() {
     rejects(R"("clone":[{"table":"register","from":"akane","as":"a"},{"table":"register","from":"other","as":"a"}])",
             "one name cloned twice into a table");
     rejects(R"("clone":[{"table":"walk","from":"akane","as":"a","set":{"x":1}}])", "set on the walk list");
-    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","set":{"x":1.5}}])", "a fraction");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","set":{"x":true}}])", "a boolean");
     rejects(R"("clone":[{"table":"register","from":"akane","as":"a","set":{"x":[1,2,256]}}])", "a colour past 255");
     rejects(R"("clone":[{"table":"register","from":"akane","as":"a","sheets":["lights"]}])", "an unknown sheet");
     rejects(R"("clone":[{"table":"register","from":"akane","as":"a","sheets":["hullinfo","hullinfo"]}])",
@@ -1323,19 +1772,26 @@ void test_load_clones() {
             loose = as_rsc8(walk);
             return true;
         }
+        if (ref == table_ref(tmg::Kind::Handling)) {
+            loose = tmg::vc::build(make_handling());
+            return true;
+        }
         why = "no such entry";
         return false;
     };
     const auto a = root / "packages" / "aaa" / "tables";
     write_text(a / "tables.json", R"({"schema":"vise.table_merge.v1",
-        "clone":[{"table":"register","from":"akane","as":"golfgti","set":{"vehicleClass":"VC_COMPACT"}},
-                 {"table":"walk","from":"akane","as":"golfgti"}]})");
+        "clone":[{"table":"register","from":"akane","as":"golfgti","set":{"vehicleClass":"VC_COMPACT"},
+                  "sheets":["handlinginfo"]},
+                 {"table":"walk","from":"akane","as":"golfgti"},
+                 {"table":"handling","from":"akane","as":"golfgti","set":{"fMass":1500.5}}]})");
     const auto b = root / "packages" / "bbb" / "tables";
     write_text(b / "tables.json", R"({"schema":"vise.table_merge.v1",
         "clone":[{"table":"register","from":"akane","as":"golfgti"},
                  {"table":"register","from":"other","as":"golf2"},
                  {"table":"register","from":"nope","as":"golf3"},
-                 {"table":"walk","from":"akane","as":"golfgti"}]})");
+                 {"table":"walk","from":"akane","as":"golfgti"},
+                 {"table":"handling","from":"akane","as":"golfgti"}]})");
     // A package's own walk entry keeps its name: a clone of that name is skipped.
     const auto c = root / "packages" / "ccc" / "tables";
     write_text(c / "tables.json", R"({"schema":"vise.table_merge.v1",
@@ -1349,11 +1805,26 @@ void test_load_clones() {
     for (const std::string& line : report.messages) {
         std::printf("  note: %s\n", line.c_str());
     }
-    check(built.size() == 2u, "register and walk list served");
-    check(report.applied == 4u && report.skipped == 4u,
-          "applied: two register clones, one walk clone, one walk part; skipped: a name cloned twice (twice), a "
-          "donor not there, a name a walk part holds");
+    check(built.size() == 3u, "register, walk list and handling list served");
+    check(report.applied == 5u && report.skipped == 5u,
+          "applied: two register clones, one walk clone, one walk part, one handling clone; skipped: a name cloned "
+          "twice (three times), a donor not there, a name a walk part holds");
+    const auto noted = [&report](std::string_view s) {
+        return std::any_of(report.messages.begin(), report.messages.end(),
+                           [s](const std::string& m) { return m.find(s) != std::string::npos; });
+    };
+    check(noted("bbb clone[4] handling akane as golfgti: the handling list has a row named 'golfgti' already"),
+          "a handling row cloned twice: the earlier package keeps it");
     for (const tmg::BuiltEntry& e : built) {
+        if (e.entry == tmg::find_table(tmg::Kind::Handling)->entry) {
+            check(e.by_path() && e.file_name() == "platform/data/vehiclehandling.zmt", "the handling list served by path");
+            const tmg::vc::Psin h = tmg::vc::parse(e.bytes);
+            const auto golf = handling_item(h, "golfgti");
+            check(get16(h.blocks[0], 8u) == 4u && golf.has_value() &&
+                      f32_at(h.blocks[3], handling_record(h, *golf, 0u).second) == 1500.5f,
+                  "golfgti's handling row, with its fMass");
+            continue;
+        }
         const Bytes page(e.bytes.begin() + 16, e.bytes.end());
         if (e.entry == tmg::find_table(tmg::Kind::Register)->entry) {
             check(tmg::reg::count(page) == 9u + 5u + 4u, "golfgti (five rows) and golf2 (four rows) added");
@@ -1656,6 +2127,8 @@ int main() {
     test_tints_and_rig();
     test_loose_rsc8();
     test_register_clone();
+    test_register_clone_typed_set();
+    test_handling_clone();
     test_walk_clone();
     test_manifest();
     test_load();

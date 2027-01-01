@@ -242,27 +242,30 @@ The file formats and the merges are those of the builder of s21carloader by S21 
 
 #### Clones (`clone`)
 
-A vehicle that has the rows of a stock vehicle, apart from its name and a few fields, does not have to ship a register fragment or a walk entry: `clone` builds them from the stock table at each scan.
+A vehicle that has the rows of a stock vehicle, apart from its name and a few fields, does not have to ship a register fragment, a walk entry or a handling row: `clone` builds them from the stock table at each scan.
 
 ```json
 "clone": [
   { "table": "register", "from": "akane", "as": "mycar",
     "set": { "vehicleClass": "VC_SPORT", "paint": [200, 30, 30] },
     "sheets": ["vehicleinfostr", "hullinfo", "handlinginfo"] },
-  { "table": "walk", "from": "akane", "as": "mycar" }
+  { "table": "walk", "from": "akane", "as": "mycar" },
+  { "table": "handling", "from": "akane", "as": "mycar",
+    "set": { "fMass": 1450.0, "0xb4e0f8b0/fInitialDragCoeff": 0.0006 } }
 ]
 ```
 
 | Key | Meaning |
 | :--- | :--- |
-| `table` | `register` or `walk`. |
+| `table` | `register`, `walk` or `handling`. |
 | `from`, `as` | The stock vehicle and the new one: model names, 1 to 15 lowercase letters, digits or `_`, not the same. One `as` per table and manifest. |
-| `set` | Register only. Fields by the register's own field names (case as in the register), at most 64: an enum field takes an entry name, a 32-bit number field a whole number, a colour field `[red, green, blue]`, a key field a name (joaat of it lowercased) or `0x` and 8 hex digits. Each is set on the copied appearances and model where they have the field; a name neither has fails the clone, as does a field the clone writes itself (row keys, family links, the name, the handling id with `sheets`). |
+| `set` | Register and handling. Fields by the table's own field names (case as in the table, or `0x` and 8 hex digits), at most 64. A name is a field, or a path into inline structures (`inner.field`), after an optional row (`<row>/`). An enum field takes an entry name, a 32-bit whole number field a whole number, a 32-bit float field a number, a colour field `[red, green, blue]`, a 32-bit key field a name (joaat of it lowercased) or `0x` and 8 hex digits, a 64-bit key field (register) a name (mm3 of it lowercased) or `0x` and 16 hex digits. A name that fits no field fails the clone, as does a field the clone writes itself (row keys, family links, the name, the handling id with `sheets`). Register: a name without a row is set on the copied appearances and model where they have the field; `appearance/`, `preset/` or `model/` sets it on those rows only (the presets only this way). Handling: see below. |
 | `sheets` | Register only. The donor's sheets (`vehicleinfostr`, `hullinfo`, `handlinginfo`) the new vehicle has its own of: the model then names `<as>_<sheet>` instead of `<from>/<sheet>`, and with `handlinginfo` its rows name the handling id `as`. A sheet not named stays the donor's. The sheets themselves go in `stream/` or in `entries/` by `name` (`<as>_<sheet>`). |
 | `note` | Optional text, ignored. |
 
 - **Register.** The copy is the donor's group, the appearances and presets of its family and its model, with its name and its dependency keys. The copies get new keys: joaat of `<as>_<8 hex digits of the donor key>`, then with `_1`, `_2`... while the key is taken in the register or by another clone. The group, presets and model name `as`. Whatever else the rows point at stays shared with the donor. The copy is built from the stock register with the diffs applied, as a register fragment, and is merged as the packages' fragments are, in package order (a package's clones after its own `register`). The register's layout (row sizes, field types at the offsets used) is checked first: a register of another game version fails the clone alone. A donor with more than one group or model row, or a name the register or a package's own `register` has already, fails it too; the new keys avoid those of the packages' own fragments as well.
 - **Walk.** The donor's entry under the name `as`, merged as a `walk` part.
+- **Handling.** The donor's item of the handling list (named joaat of `from`) under the name joaat of `as`, the handling id `sheets: ["handlinginfo"]` gives the register's rows. The item keeps the donor's parent, and gets copies of the donor's records (one per record type, each holding what differs from the parent's); what the records point at stays shared with the donor. A `set` name is `<record type>/<path>` or `<path>`, the record type by its structure's name: the field is looked for in the donor's records, then in the nearest parent's, whose record is then copied for the clone too. A field in two record types of the same item needs the record type. The layout (the list, an item's name, parent and records) is read from the file's own structures (`LSCH`) and checked first; a table laid out otherwise fails the clone alone. Handling clones are merged with the `handling` parts in package order; a name the list has already (stock, a part, or an earlier clone) fails the clone. Not checked in the game yet.
 - A name cloned by two packages: the earlier package keeps it, the later clone is skipped (`'mycar' is cloned by aaa already`).
 
 ### Stock entries under new keys (`packages/<id>/entries/`)
