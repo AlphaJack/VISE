@@ -34,6 +34,11 @@ struct LikeParse {
     std::string error;    // empty when the file is good
 };
 
+// The stream file types that take an external texture list: `.zft`, `.zdr` and `.zdd`.
+[[nodiscard]] inline bool takes_texture_list(std::string_view ext) noexcept {
+    return ext == "zft" || ext == "zdr" || ext == "zdd";
+}
+
 // Jenkins one-at-a-time of the lowercase name: the 32-bit key of a streaming asset.
 [[nodiscard]] inline uint32_t like_joaat(std::string_view s) noexcept {
     uint32_t h = 0u;
@@ -146,7 +151,7 @@ struct LikeParse {
             messages.push_back(sidecar + ": no stream file " + target + " is used; ignored");
             continue;
         }
-        if (it->ext != "zft" && it->ext != "zdr" && it->ext != "zdd") {
+        if (!takes_texture_list(it->ext)) {
             messages.push_back(sidecar + ": only .zft, .zdr and .zdd files take a texture list; ignored");
             continue;
         }

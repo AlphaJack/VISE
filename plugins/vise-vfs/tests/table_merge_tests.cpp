@@ -1901,8 +1901,8 @@ void test_stock_entries() {
     }
     check(report.manifests == 3u && report.bad_manifests == 1u, "three manifests, one rejected");
     check(built.size() == 2u && built[0].entry == 1u && built[1].entry == 4u && built[0].bytes == model &&
-              built[0].file_name() == "0x0000000000000001.zdr",
-          "two entries under their new keys, the stock bytes as they are");
+              built[0].file_name() == "0x0000000000000001.zdr" && built[0].like == "0x00000000000000aa\n",
+          "two entries under their new keys, the stock bytes as they are, a model with from's texture list");
     check(report.added == 2u && report.skipped == 3u && report.bytes == 2u * model.size(),
           "skipped: another type, a stock entry not there, a key taken by an earlier package");
     check(se::format_summary(report, "initial scan").find("2 added, 3 skipped") != std::string::npos, "summary line");
@@ -2075,6 +2075,122 @@ void test_stock_entries_by_name() {
     std::filesystem::remove_all(root, ec);
 }
 
+// A model served under a new key or name takes a texture list: `from`'s, or the donor its
+// `like` names, through a `.like` sidecar written next to it.
+void test_stock_entries_like() {
+    namespace se = vise_vfs::stock_entries;
+    const auto ok = se::parse_manifest(R"({"schema":"vise.stock_entries.v1","entries":[
+        {"key":"0x0000000000000001","ext":"zft","from":"0x00000000000000aa","file":"a.rpf"},
+        {"key":"0x0000000000000002","ext":"zdr","from":"0x00000000000000aa","file":"a.rpf","like":"Blista"},
+        {"key":"0x0000000000000003","ext":"zdd","from":"0x00000000000000aa","file":"a.rpf","like":"0x00000000000000BB"},
+        {"key":"0x0000000000000004","ext":"zft","from":"0x00000000000000aa","file":"a.rpf","like":false},
+        {"key":"0x0000000000000005","ext":"zmt","from":"0x00000000000000aa","file":"a.rpf"},
+        {"name":"mycar","ext":"zft","from":"0x00000000000000aa","file":"a.rpf","like":"car-2.hi"}]})");
+    check(ok.ok, "an entries manifest with like parses");
+    if (ok.ok) {
+        check(ok.entries[0].like == "0x00000000000000aa" && ok.entries[1].like == "blista" &&
+                  ok.entries[2].like == "0x00000000000000bb" && ok.entries[3].like.empty() &&
+                  ok.entries[4].like.empty() && ok.entries[5].like == "car-2.hi",
+              "like: from by default for a model, a name lowercased, a key, false for none, none for a sheet");
+    }
+    const auto rejects = [](std::string_view like, const char* ext, const char* msg) {
+        const auto r = se::parse_manifest(
+            std::string(R"({"schema":"vise.stock_entries.v1","entries":[{"key":"0x0000000000000001","ext":")") + ext +
+            R"(","from":"0x00000000000000aa","file":"a.rpf","like":)" + std::string(like) + "}]}");
+        check(!r.ok, msg);
+    };
+    rejects(R"("blista")", "zmt", "like on an entry that is not a model");
+    rejects("false", "zmt", "like false on an entry that is not a model");
+    rejects(R"("")", "zft", "an empty like");
+    rejects("true", "zft", "like true");
+    rejects("1", "zft", "like a number");
+    rejects(R"("a b")", "zft", "like with a space");
+    rejects(R"("blista # x")", "zft", "like with a comment");
+    rejects(R"("a\nb")", "zft", "like with two lines");
+    rejects(R"("a/b")", "zft", "like with a slash");
+    rejects(R"("0x12")", "zft", "like with a short key");
+    rejects(std::string("\"") + std::string(256u, 'a') + "\"", "zft", "like over 255 bytes");
+    check(se::like_donor(std::string(255u, 'A')) == std::string(255u, 'a'), "a donor name of 255 bytes");
+
+    const auto root = make_root("entries-like");
+    const Bytes model = as_rsc8(Bytes(32u, 7u));
+    const Bytes sheet = text("PSIN-sheet");
+    const tmg::StockReader reader = [&](const tmg::StockRef& ref, Bytes& loose, std::string& ext, std::string& why) {
+        if (ref == tmg::StockRef{"levels.rpf", 0u, 0xAAu}) {
+            loose = model;
+            ext = "zft";
+            return true;
+        }
+        if (ref == tmg::StockRef{"packs.rpf", 0u, 0xCCu}) {
+            loose = sheet;
+            ext = "zmt";
+            return true;
+        }
+        why = "no such entry";
+        return false;
+    };
+    const auto a = root / "packages" / "aaa" / "entries";
+    write_text(a / "entries.json", R"({"schema":"vise.stock_entries.v1","entries":[
+        {"key":"0x0000000000000001","ext":"zft","from":"0x00000000000000aa","file":"levels.rpf"},
+        {"name":"mycar","ext":"zft","from":"0x00000000000000aa","file":"levels.rpf","like":"blista"},
+        {"key":"0x0000000000000002","ext":"zft","from":"0x00000000000000aa","file":"levels.rpf","like":false},
+        {"name":"mycar_hullinfo","ext":"zmt","from":"0x00000000000000cc","file":"packs.rpf"}]})");
+    se::LoadReport report;
+    const auto built = se::load({{"aaa", a}}, reader, report);
+    check(built.size() == 4u && report.added == 4u && report.skipped == 0u, "four entries added");
+    if (built.size() == 4u) {
+        check(built[0].like == "0x00000000000000aa\n" && built[1].like == "blista\n" && built[2].like.empty() &&
+                  built[3].like.empty(),
+              "the sidecar text of each entry");
+    }
+    const auto entries = root / "mods" / ".vise_cache" / "entries";
+    const auto out = entries / "addon";
+    std::string error;
+    check(tmg::publish(out, built, error, true) && read_file(out / "0x0000000000000001.zft") == model &&
+              read_file(out / "0x0000000000000001.zft.like") == text("0x00000000000000aa\n") &&
+              read_file(out / "mycar.zft.like") == text("blista\n") &&
+              !std::filesystem::exists(out / "0x0000000000000002.zft.like") &&
+              !std::filesystem::exists(out / "mycar_hullinfo.zmt.like"),
+          "a .like sidecar next to each model that takes a list, none next to the others");
+
+    // The stream scan of the entries folder finds the sidecars, and the models take the donors.
+    const auto loose = root / "mods" / "stream";
+    std::filesystem::create_directories(loose);
+    vise_vfs::StreamIndex index;
+    const auto st = index.scan(loose, 65536u, {entries});
+    std::vector<std::string> messages;
+    const auto donors = vise_vfs::load_like(st.like_sidecars, index.snapshot_entries(), messages);
+    for (const std::string& line : messages) {
+        std::printf("  note: %s\n", line.c_str());
+    }
+    check(st.like_sidecars.size() == 2u && donors.size() == 2u && messages.empty(), "both sidecars used");
+    const auto donor_of = [&donors](std::string_view leaf) -> const vise_vfs::TextureDonor* {
+        for (const auto& d : donors) {
+            if (std::filesystem::path(d.stream_path).filename().string() == leaf) {
+                return &d;
+            }
+        }
+        return nullptr;
+    };
+    const auto* by_key = donor_of("0x0000000000000001.zft");
+    const auto* by_name = donor_of("mycar.zft");
+    check(by_key != nullptr && by_key->hash64 == 0xAAu && by_key->hash32 == 0u && by_key->label == "0x00000000000000aa",
+          "a model under a new key takes from's list, by its number");
+    check(by_name != nullptr && by_name->hash64 == vise_vfs::stem_hash64("blista") &&
+              by_name->hash32 == vise_vfs::like_joaat("blista") && by_name->label == "blista",
+          "a model under a new name takes the list of the donor its like names");
+
+    // A Rescan where the model takes no list any more removes its sidecar.
+    std::vector<tmg::BuiltEntry> fewer = built;
+    fewer[0].like.clear();
+    check(tmg::publish(out, fewer, error, true) && std::filesystem::exists(out / "0x0000000000000001.zft") &&
+              !std::filesystem::exists(out / "0x0000000000000001.zft.like") &&
+              std::filesystem::exists(out / "mycar.zft.like"),
+          "a Rescan removes a sidecar no longer written");
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
 // The served table and a package's copy of it by name are one asset: the table wins,
 // a loose copy wins over the table.
 void test_served_over_named_copy() {
@@ -2193,6 +2309,7 @@ int main() {
     test_load_clones();
     test_stock_entries();
     test_stock_entries_by_name();
+    test_stock_entries_like();
     test_served_over_named_copy();
     test_load_tints();
     std::printf("vise_vfs_table_merge_tests: %d passed, %d failed\n", g_passes, g_failures);

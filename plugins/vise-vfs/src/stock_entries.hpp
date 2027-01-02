@@ -7,7 +7,10 @@
 // package's S21DIFF1 to it when it gives one, and serves it as a new asset under that key
 // (`addon/0x<16 hex>.<ext>`) or name (`addon/<name>.<ext>`, see plugin_entry.cpp). A vehicle
 // that reuses a stock model or sheet under its own key needs no copy of the title's bytes.
+// A model (`.zft`, `.zdr`, `.zdd`) is served with a `<file>.like` sidecar (stream_like.hpp)
+// naming `from`, or the entry's `like`, so it takes that model's texture list as a new asset.
 
+#include "stream_like.hpp"
 #include "table_merge.hpp"
 
 #include <algorithm>
@@ -58,6 +61,7 @@ struct EntryDecl {
     std::string file;           // the title archive holding it
     std::uint64_t nested = 0u;  // nested archive inside `file`, 0 for none
     std::string diff;           // S21DIFF1 over the stock entry, relative to entries/; empty: none
+    std::string like;           // a model's texture list donor (`.like` line); empty: no list
     std::size_t index = 0u;
 
     // `addon/` file name of the served entry.
@@ -65,6 +69,24 @@ struct EntryDecl {
         return (name.empty() ? "0x" + table_merge::detail::hex64(key) : name) + "." + ext;
     }
 };
+
+// The donor an entry's `like` names, as a `.like` sidecar line: an asset name (letters,
+// digits, `_`, `-`, `.`; any case, stored lowercase) or `0x` and 16 hex digits. Empty when
+// `text` is neither.
+[[nodiscard]] inline std::string like_donor(std::string_view text) {
+    const bool plain = !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+               c == '.';
+    });
+    if (!plain) {
+        return {};
+    }
+    const LikeParse parsed = parse_like(text);
+    if (!parsed.error.empty()) {
+        return {};
+    }
+    return parsed.name.empty() ? "0x" + table_merge::detail::hex64(parsed.number) : parsed.name;
+}
 
 struct ParseResult {
     bool ok = false;
@@ -125,8 +147,8 @@ struct ParseResult {
         if (item.type != JsonValue::Type::Object) {
             return fail(where + "must be an object");
         }
-        if (!table_merge::detail::only_keys(item, {"key", "name", "ext", "from", "file", "archive", "diff", "note"},
-                                            bad)) {
+        if (!table_merge::detail::only_keys(
+                item, {"key", "name", "ext", "from", "file", "archive", "diff", "like", "note"}, bad)) {
             return fail(where + "unknown key '" + bad + "'");
         }
         EntryDecl decl;
@@ -182,6 +204,21 @@ struct ParseResult {
                 return fail(where + "diff: a S21DIFF1 file under entries/" +
                             (diff->type == JsonValue::Type::String ? " (" + error + ")" : std::string()));
             }
+        }
+        // A model takes `from`'s texture list unless `like` names another donor or is false.
+        if (const JsonValue* like = table_merge::detail::field(item, "like"); like != nullptr) {
+            if (!takes_texture_list(decl.ext)) {
+                return fail(where + "like: only a .zft, .zdr or .zdd entry takes a texture list");
+            }
+            const bool none = like->type == JsonValue::Type::Bool && !like->bool_value;
+            if (!none && like->type == JsonValue::Type::String) {
+                decl.like = like_donor(like->text);
+            }
+            if (!none && decl.like.empty()) {
+                return fail(where + "like: the donor's asset name, \"0x\" and 16 hex digits, or false");
+            }
+        } else if (takes_texture_list(decl.ext)) {
+            decl.like = "0x" + table_merge::detail::hex64(decl.from);
         }
         if (const JsonValue* note = table_merge::detail::field(item, "note");
             note != nullptr && note->type != JsonValue::Type::String) {
@@ -299,6 +336,9 @@ struct LoadReport {
             b.bytes = std::move(loose);
             if (!e.name.empty()) {
                 b.served = e.file_name();
+            }
+            if (!e.like.empty()) {
+                b.like = e.like + "\n";
             }
             built.push_back(std::move(b));
             ++report.added;
