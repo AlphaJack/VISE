@@ -246,4 +246,18 @@ inline std::string host_folder_utf8(const std::filesystem::path& folder)
     return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
 
+// UTF-8 form of the file name in folder: the folder resolved as host_folder_utf8 does, the file itself
+// not (a link at it keeps its own name, as the host opens it by that name).
+inline std::string host_file_utf8(const std::filesystem::path& folder, std::string_view name)
+{
+    const std::string dir = host_folder_utf8(folder);
+    if (dir.empty())
+        return {};
+    const auto text =
+        (std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(dir.data()), dir.size())) /
+         std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(name.data()), name.size())))
+            .u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
 } // namespace vise::core

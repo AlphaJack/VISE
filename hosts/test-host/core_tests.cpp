@@ -3332,6 +3332,9 @@ bool abi_112_host_info()
         CHECK(vise::core::host_folder_utf8(root / "scripts" / ".." / "packages") ==
               vise::core::host_folder_utf8(root / "packages"));
         CHECK(vise::core::host_folder_utf8({}).empty());
+        CHECK(vise::core::host_file_utf8(root / "plugins" / "", "vise.ini") ==
+              vise::core::host_folder_utf8(root / "plugins") + static_cast<char>(std::filesystem::path::preferred_separator) +
+                  "vise.ini");
     }
     return true;
 }

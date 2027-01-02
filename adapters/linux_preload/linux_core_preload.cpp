@@ -1289,7 +1289,7 @@ private:
                 host_info.features = std::move(manifest.features);
                 host_info.runner_root = vise::core::host_folder_utf8(root_path);
                 host_info.game_dir = vise::core::host_folder_utf8(vise::core::title_dir_from_env());
-                host_info.config_file = vise::core::host_folder_utf8(root_path / "vise.ini");
+                host_info.config_file = vise::core::host_file_utf8(root_path, "vise.ini");
                 host_info.plugins_dir =
                     vise::core::host_folder_utf8(root_path / utf8_to_path(config.plugins_dir));
                 host_info.scripts_dir =

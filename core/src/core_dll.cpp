@@ -13743,7 +13743,7 @@ private:
             if (vise::core::has_title_data(title_dir))
                 host_info.game_dir = vise::core::host_folder_utf8(title_dir);
         }
-        host_info.config_file = vise::core::host_folder_utf8(root_path / L"vise.ini");
+        host_info.config_file = vise::core::host_file_utf8(root_path, "vise.ini");
         host_info.plugins_dir =
             vise::core::host_folder_utf8(root_path / utf8_to_path(config.plugins_dir));
         host_info.scripts_dir =
