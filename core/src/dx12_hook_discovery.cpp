@@ -449,15 +449,13 @@ constexpr const wchar_t* kFrameGenSubdirs[] = {
     L"amd",
     L"fsr",
     L"xess",
+    L"dlss",
     L"fidelityfx",
+    L"upscalers",
     L"streamline",
     L"nvidia",
     L"ngx",
     L"_nvngx",
-    L"xess",
-    L"dlss",
-    L"fsr",
-    L"upscalers",
 };
 
 constexpr LONG kFrameGenSharedMagic = 0x56474631L; // 'VFG1'
