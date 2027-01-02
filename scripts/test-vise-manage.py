@@ -2295,10 +2295,10 @@ class ViseManageTests(unittest.TestCase):
                 0,
             )
 
-            # Configure all three Luau limits outside vise-luau clamp bounds.
+            # Configure all four Luau limits outside vise-luau clamp bounds.
             (target / "vise.ini").write_text(
                 "[vise]\n"
-                "max_scripts = 512\n"
+                "max_scripts = 1024\n"
                 "max_source_bytes = 1024\n"
                 "max_storage_bytes = 2097152\n"
                 "max_memory_bytes = 1073741824\n",
@@ -6923,6 +6923,147 @@ class EngineHookWingVInVesperTests(unittest.TestCase):
         fg_warn = next(c for c in doc_off["checks"] if c["id"] == "compat.frame_gen")
         self.assertEqual(fg_warn["status"], "warn")
         self.assertIn("frame_gen_compat=off", fg_warn["message"])
+
+
+class Vise140PackageAndLogsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="vise-140-cli-")
+        self.root = Path(self._tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_new_140_templates_and_package_validate(self) -> None:
+        # 1) Luau package with --with-types copies sdk/luau/vise.d.luau into types/
+        luau_dir = self.root / "hyper_drift"
+        res_l = run_cli(
+            "new",
+            "hyper_drift",
+            "--type",
+            "package",
+            "--with-types",
+            "--out",
+            str(luau_dir),
+            "--author",
+            "Leticia",
+            "--json",
+        )
+        self.assertEqual(res_l.returncode, 0, res_l.stdout + res_l.stderr)
+        pl = json.loads(res_l.stdout)
+        self.assertTrue(pl.get("types_bundled"))
+        self.assertTrue((luau_dir / "types" / "vise.d.luau").is_file())
+        vs = json.loads((luau_dir / ".vscode" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(vs["luau-lsp.types.definitionFiles"], ["types/vise.d.luau"])
+        val_l = run_cli("package", "validate", str(luau_dir), "--strict", "--json")
+        self.assertEqual(val_l.returncode, 0, val_l.stdout + val_l.stderr)
+        self.assertTrue(json.loads(val_l.stdout)["ok"])
+
+        # 2) vfs-labels template
+        vfs_dir = self.root / "vice_labels"
+        res_v = run_cli("new", "vice_labels", "--type", "vfs-labels", "--out", str(vfs_dir), "--json")
+        self.assertEqual(res_v.returncode, 0, res_v.stdout + res_v.stderr)
+        self.assertTrue((vfs_dir / "labels" / "american.json").is_file())
+        self.assertTrue((vfs_dir / "labels" / "french.json").is_file())
+        val_v = run_cli("package", "validate", str(vfs_dir), "--strict", "--json")
+        self.assertEqual(val_v.returncode, 0, val_v.stdout + val_v.stderr)
+        self.assertTrue(json.loads(val_v.stdout)["ok"])
+
+        # 3) modshop-vehicle template
+        car_dir = self.root / "cheetah_gt"
+        res_c = run_cli("new", "cheetah_gt", "--type", "modshop-vehicle", "--out", str(car_dir), "--json")
+        self.assertEqual(res_c.returncode, 0, res_c.stdout + res_c.stderr)
+        self.assertTrue((car_dir / "modshop" / "cheetah_gt.modshop.json").is_file())
+        val_c = run_cli("package", "validate", str(car_dir), "--strict", "--json")
+        self.assertEqual(val_c.returncode, 0, val_c.stdout + val_c.stderr)
+        self.assertTrue(json.loads(val_c.stdout)["ok"])
+
+    def test_package_validate_catches_invalid_modshop_labels_and_caps(self) -> None:
+        pkg = self.root / "broken_pkg"
+        (pkg / "modshop").mkdir(parents=True)
+        (pkg / "labels").mkdir(parents=True)
+        (pkg / "vise.mod.json").write_text(
+            json.dumps(
+                {
+                    "schema": "vise.mod.v1",
+                    "id": "broken_pkg",
+                    "modshop": ["modshop/bad.modshop.json"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Invalid modshop (self-copy item + out-of-range price)
+        (pkg / "modshop" / "bad.modshop.json").write_text(
+            json.dumps(
+                {
+                    "schema": "vise.modshop.v1",
+                    "id": "broken_pkg",
+                    "items": [{"item": "dup", "copy": "dup", "price": 999_999_999}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Invalid label (0x00000000 reserved + control char)
+        (pkg / "labels" / "american.json").write_text(
+            json.dumps({"0x00000000": "bad", "ok_key": "hi\x01there"}),
+            encoding="utf-8",
+        )
+        res = run_cli("package", "validate", str(pkg), "--json")
+        self.assertEqual(res.returncode, 1)
+        rep = json.loads(res.stdout)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["caps"]["core_max_bytes"], 512 * 1024 * 1024)
+        self.assertEqual(rep["caps"]["luau_max_scripts_cap"], 512)
+        blob = "\n".join(rep["errors"])
+        self.assertIn("differ from its copy template", blob)
+        self.assertIn("0x00000000 is reserved", blob)
+        self.assertIn("control characters", blob)
+
+    def test_package_conflicts_and_doctor_integration(self) -> None:
+        runner = self.root / "runner"
+        (runner / "mods" / "common" / "data").mkdir(parents=True)
+        (runner / "mods" / "common" / "data" / "handling.meta").write_text("<loose/>", encoding="utf-8")
+
+        for pid, order in (("pkg_a", 1), ("pkg_b", 2)):
+            pdir = runner / "packages" / pid
+            (pdir / "overrides" / "common" / "data").mkdir(parents=True)
+            (pdir / "overrides" / "common" / "data" / "handling.meta").write_text(f"<{pid}/>", encoding="utf-8")
+            (pdir / "labels").mkdir(parents=True)
+            (pdir / "labels" / "american.json").write_text(json.dumps({"shared_lbl": pid}), encoding="utf-8")
+            (pdir / "vise.mod.json").write_text(
+                json.dumps({"schema": "vise.mod.v1", "id": pid, "load_order": order}),
+                encoding="utf-8",
+            )
+
+        res = run_cli("package", "conflicts", "--target", str(runner), "--json")
+        self.assertEqual(res.returncode, 1)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["schema"], "vise.package-conflicts.v1")
+        self.assertEqual(rep["override_conflicts"][0]["winner"], "mods/ (loose)")
+        self.assertEqual(rep["label_conflicts"][0]["winner"], "pkg_b")
+
+    def test_logs_structured_diagnostics_cli(self) -> None:
+        log_file = self.root / "vise.log"
+        log_file.write_text(
+            "\n".join(
+                [
+                    "[INFO] vise_core bootstrap started; root=D:\\Game",
+                    "[INFO] verified 6829 natives, skipped 0",
+                    "[WARN] [vise-vfs] labels/french.json skipped: invalid UTF-8",
+                    "[ERROR] [vise-luau] runtime error in drift.luau:19: nil index",
+                    "[ERROR] [fault-guard] caught 0xC0000005 in module=game_scarlett_master.exe rva=0x021365CF",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        res = run_cli("logs", "--log", str(log_file), "--level", "warn", "--json")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        diag = json.loads(res.stdout)
+        self.assertEqual(diag["schema"], "vise.log-diagnostics.v1")
+        self.assertEqual(diag["level_counts"]["error"], 2)
+        self.assertEqual(diag["level_counts"]["warn"], 1)
+        self.assertEqual(diag["matched_count"], 3)
+        self.assertEqual(diag["luau_script_errors"][0]["script"], "drift.luau")
+        self.assertEqual(diag["faults"][0]["exception_code"], "0xC0000005")
 
 
 if __name__ == "__main__":

@@ -203,9 +203,74 @@ VMOD_VERIFY_SCHEMA = "vise.vmod-verify.v1"
 VMOD_REMOVE_SCHEMA = "vise.vmod-remove.v1"
 NEW_SCAFFOLD_SCHEMA = "vise.new.v1"
 MOD_PACKAGE_SCHEMA = "vise.mod.v1"
+MOD_PACKAGE_MANIFEST_FILENAME = "vise.mod.json"
+MOD_PACKAGE_MAX_MANIFEST_BYTES = 64 * 1024
 MOD_PACKAGE_MAX_ID_BYTES = 64
+MOD_PACKAGE_MAX_REL_PATH_BYTES = 512
+MOD_PACKAGE_MAX_MODSHOP_FILES = 64
+MOD_PACKAGE_MAX_LOAD_ORDER = 1_000_000
+MOD_PACKAGE_MIN_LOAD_ORDER = -1_000_000
+MOD_PACKAGE_MAX_FILES = 2048
+MOD_PACKAGE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB (1.4.0 cap)
+MOD_PACKAGE_MAX_SCAN_ENTRIES = 8192
+MOD_PACKAGE_MAX_ASSET_FILES = 4096
+MOD_PACKAGE_MAX_ASSET_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+MOD_PACKAGE_MAX_ASSET_SCAN_ENTRIES = 16384
 MOD_PACKAGE_RESERVED_IDS = frozenset({"lib", "examples", ".data", ".disabled"})
+MOD_PACKAGE_RESERVED_BRIDGE_STEMS = frozenset({"vise-menu", "vise-luau", "vise-vfs", "vise-mnk"})
+MOD_PACKAGE_ASSET_SUBSYSTEM_DIRS = frozenset(
+    {"stream", "textures", "patches", "overrides", "ranges", "tables", "entries", "labels"}
+)
 MOD_PACKAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+MOD_PACKAGE_MANIFEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MODSHOP_SCHEMA = "vise.modshop.v1"
+MODSHOP_MAX_BYTES = 64 * 1024
+MODSHOP_MAX_DEPTH = 8
+MODSHOP_MAX_TABS = 32
+MODSHOP_MAX_ITEMS = 64
+MODSHOP_MAX_PARTS = 64
+MODSHOP_MAX_MODELS_PER_PART = 32
+MODSHOP_MAX_PRICE = 100_000_000
+LABELS_MAX_FILE_BYTES = 1024 * 1024
+LABELS_MAX_FILES_PER_PACKAGE = 64
+LABELS_MAX_LANGUAGE_NAME_BYTES = 32
+LABELS_MAX_KEY_BYTES = 128
+LABELS_MAX_VALUE_BYTES = 511
+LABELS_GAMEUI_MAX_BYTES = 255
+LABELS_MAX_MERGED = 4096
+STANDARD_GTA_LANGUAGES = frozenset(
+    {
+        "american",
+        "french",
+        "german",
+        "italian",
+        "spanish",
+        "portuguese",
+        "polish",
+        "russian",
+        "korean",
+        "chinese",
+        "japanese",
+        "mexican",
+        "chinesesimp",
+    }
+)
+VFS_LAYER1_SKIP_ROOT_DIRS = frozenset(
+    {
+        "stream",
+        "modshop",
+        "textures",
+        "patches",
+        "ranges",
+        "tables",
+        "entries",
+        "labels",
+        ".vise_cache",
+    }
+)
+PACKAGE_VALIDATE_SCHEMA = "vise.package-validate.v1"
+PACKAGE_CONFLICTS_SCHEMA = "vise.package-conflicts.v1"
+LOG_DIAGNOSTICS_SCHEMA = "vise.log-diagnostics.v1"
 TRAINER_PLUGIN = "plugins/vise-menu.asi"
 # VODKA and its fork Tequila share one launcher-config.json layout (paths.larpExe):
 # (settings folder, name, runner pattern, programs that are not the runner).
@@ -1659,6 +1724,22 @@ def suggest_fix_for_log_line(level: str, message: str) -> str:
         return (
             "Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render."
         )
+    if "enable_overlay=false" in low and ("vicehook" in low or "kerosene" in low):
+        return "Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render."
+    if "over max_scripts" in low or ("max_scripts" in low and "exceed" in low):
+        return (
+            f"Raise max_scripts under [luau] in vise.ini (1.4.0 supports up to {LUAU_MAX_SCRIPTS_UPPER}) "
+            "or disable unused scripts."
+        )
+    if "over 536870912" in low or "package_too_large" in low or "512 mib" in low:
+        return (
+            "Move large game assets into asset subsystem folders (stream/, textures/, overrides/, labels/) "
+            "which use the 2 GiB asset cap."
+        )
+    if ".modshop.json" in low or "modshop" in low and ("invalid" in low or "rejected" in low or "failed" in low):
+        return "Validate your .modshop.json manifest with 'vise-manage package validate <package_dir>'."
+    if "labels/" in low and ("invalid" in low or "refused" in low or "skipped" in low):
+        return "Validate packages/<id>/labels/<language>.json (flat JSON object, valid keys, 1..511B UTF-8 values)."
     if "vise.ini" in low or "config" in low:
         return "Check vise.ini syntax/keys or regenerate a clean config with 'vise-manage install --force-config'."
     if "script-thread inline hook skipped" in low:
@@ -7017,6 +7098,48 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "Move the runner folder closer to drive root or shorten mod filenames below 250 UTF-8 bytes.",
             )
 
+    if not mods_info["exists"]:
+        pass
+    # 5c-2. VISE 1.4.0 packages/ validation & cross-package conflict checks (when packages/ exists)
+    packages_dir = target_dir / "packages"
+    if packages_dir.is_dir() and not _is_reparse_point(packages_dir):
+        pkg_report = validate_package_target_140(packages_dir)
+        active_cnt = int(pkg_report.get("package_count", 0))
+        total_pkg_luau = int(pkg_report.get("total_luau_scripts", 0))
+        if pkg_report["errors"]:
+            add_check(
+                "packages.validation",
+                "warn",
+                (
+                    f"packages/ validation found {len(pkg_report['errors'])} error(s) across "
+                    f"{active_cnt} package(s): {pkg_report['errors'][0]}"
+                ),
+                "Run 'vise-manage package validate <runner_dir>/packages' to inspect all package issues.",
+            )
+        else:
+            add_check(
+                "packages.inventory",
+                "ok",
+                (
+                    f"packages/ inventory: {active_cnt} active package(s), "
+                    f"{total_pkg_luau}/{LUAU_MAX_SCRIPTS_UPPER} Luau script(s)"
+                ),
+            )
+        pkg_conflicts = pkg_report.get("conflicts") or {}
+        if pkg_conflicts.get("total_conflicts", 0) > 0:
+            add_check(
+                "packages.conflicts",
+                "warn",
+                (
+                    f"Detected {pkg_conflicts['total_conflicts']} cross-package conflict(s) "
+                    f"(overrides={len(pkg_conflicts.get('override_conflicts', []))}, "
+                    f"labels={len(pkg_conflicts.get('label_conflicts', []))}, "
+                    f"modshop={len(pkg_conflicts.get('modshop_conflicts', []))}, "
+                    f"plugins={len(pkg_conflicts.get('plugin_conflicts', []))})"
+                ),
+                "Run 'vise-manage package conflicts --target <runner_dir>' to inspect load-order winners.",
+            )
+
     # 5d. Plugin user configs (plugins/vise-mnk.ini & plugins/vise-menu-settings.json, when present)
     plugin_configs = _inspect_plugin_user_configs(plugins_dir)
     mnk_cfg_info = plugin_configs["vise_mnk_ini"]
@@ -8976,14 +9099,14 @@ def _scaffold_luau_test(mod_id: str) -> str:
     )
 
 
-def _scaffold_vscode_settings() -> str:
+def _scaffold_vscode_settings(defs_path: str = "sdk/luau/vise.d.luau") -> str:
     settings_doc = {
         "files.associations": {
             "*.luau": "luau",
         },
         "luau-lsp.platform.type": "standard",
         "luau-lsp.types.definitionFiles": [
-            "sdk/luau/vise.d.luau",
+            defs_path,
         ],
         "luau-lsp.types.disabledGlobals": [
             "os",
@@ -9118,6 +9241,48 @@ def _scaffold_cpp_plugin(mod_id: str, title: str, author: str) -> str:
 
 
 def _scaffold_readme(mod_id: str, title: str, author: str, mod_type: str) -> str:
+    if mod_type == "vfs-labels":
+        return (
+            f"# {title}\n"
+            f"\n"
+            f"VISE 1.4.0 VFS Override + Localized Text Labels package (`{mod_id}`) by {author}.\n"
+            f"\n"
+            f"## Layout\n"
+            f"\n"
+            f"- `vise.mod.json` — asset-only package manifest (`vise.mod.v1`)\n"
+            f"- `overrides/` — Layer 1 virtual mount overrides (`overrides/<mount>/<subpath>`)\n"
+            f"- `labels/american.json` — default English fallback text labels\n"
+            f"- `labels/french.json` — localized French text labels\n"
+            f"\n"
+            f"## Install & Validate\n"
+            f"\n"
+            f"Copy this folder to `<runner>/packages/{mod_id}/`.\n"
+            f"\n"
+            f"```bash\n"
+            f"python3 path/to/VISE/scripts/vise-manage.py package validate . --strict\n"
+            f"```\n"
+        )
+    if mod_type == "modshop-vehicle":
+        return (
+            f"# {title}\n"
+            f"\n"
+            f"VISE 1.4.0 Add-On Vehicle & ModShop package (`{mod_id}`) by {author}.\n"
+            f"\n"
+            f"## Layout\n"
+            f"\n"
+            f"- `vise.mod.json` — package manifest declaring `modshop/{mod_id}.modshop.json`\n"
+            f"- `modshop/{mod_id}.modshop.json` — declarative `vise.modshop.v1` catalogue item & upgrade part\n"
+            f"- `labels/american.json` — localized vehicle display name (`{mod_id}_name`) & make (`{mod_id}_make`)\n"
+            f"- `stream/addon/` — add-on vehicle `.zft` / `.ztd` streaming assets\n"
+            f"\n"
+            f"## Install & Validate\n"
+            f"\n"
+            f"Copy this folder to `<runner>/packages/{mod_id}/`.\n"
+            f"\n"
+            f"```bash\n"
+            f"python3 path/to/VISE/scripts/vise-manage.py package validate . --strict\n"
+            f"```\n"
+        )
     if mod_type == "package":
         return (
             f"# {title}\n"
@@ -9184,6 +9349,8 @@ def _build_scaffold_files(
     title: str,
     author: str,
     mod_type: str,
+    *,
+    defs_path: str = "sdk/luau/vise.d.luau",
 ) -> Dict[str, str]:
     if mod_type == "package":
         manifest = {
@@ -9200,9 +9367,94 @@ def _build_scaffold_files(
             "vise.mod.json": json.dumps(manifest, indent=2) + "\n",
             "scripts/main.luau": _scaffold_luau_entry(mod_id, title, author, is_package=True),
             "tests/mod.test.luau": _scaffold_luau_test(mod_id),
-            ".vscode/settings.json": _scaffold_vscode_settings(),
+            ".vscode/settings.json": _scaffold_vscode_settings(defs_path=defs_path),
             ".github/workflows/mod-tests.yml": _scaffold_github_mod_tests_workflow(),
             "README.md": _scaffold_readme(mod_id, title, author, "package"),
+        }
+    if mod_type == "vfs-labels":
+        manifest = {
+            "schema": MOD_PACKAGE_SCHEMA,
+            "id": mod_id,
+            "name": title,
+            "version": "0.1.0",
+            "author": author,
+            "load_order": 0,
+        }
+        en_labels = {
+            f"{mod_id}_title": title,
+            f"{mod_id}_desc": f"{title} custom localized labels and VFS overrides.",
+        }
+        fr_labels = {
+            f"{mod_id}_title": title,
+            f"{mod_id}_desc": f"{title} — textes localisés et remplacements VFS.",
+        }
+        overrides_readme = (
+            f"# {title} — Layer 1 VFS Overrides\n\n"
+            "Place loose RAGE mount overrides under `overrides/<mount>/<subpath>`.\n"
+            "Example: overrides/common/data/handling.meta -> common:/data/handling.meta\n\n"
+            "Files placed directly in `overrides/` (like this README) are ignored by vise-vfs.\n"
+        )
+        return {
+            "vise.mod.json": json.dumps(manifest, indent=2) + "\n",
+            "labels/american.json": json.dumps(en_labels, indent=2, ensure_ascii=False) + "\n",
+            "labels/french.json": json.dumps(fr_labels, indent=2, ensure_ascii=False) + "\n",
+            "overrides/README.txt": overrides_readme,
+            "README.md": _scaffold_readme(mod_id, title, author, "vfs-labels"),
+        }
+    if mod_type == "modshop-vehicle":
+        modshop_rel = f"modshop/{mod_id}.modshop.json"
+        manifest = {
+            "schema": MOD_PACKAGE_SCHEMA,
+            "id": mod_id,
+            "name": title,
+            "version": "0.1.0",
+            "author": author,
+            "modshop": [modshop_rel],
+            "load_order": 0,
+        }
+        modshop_doc = {
+            "schema": MODSHOP_SCHEMA,
+            "id": mod_id,
+            "load_order": 0,
+            "items": [
+                {
+                    "item": f"{mod_id}_item",
+                    "copy": "0x6f41c811",
+                    "prices": "0x89218095",
+                    "kit": f"{mod_id}_kit",
+                    "price": 125000,
+                }
+            ],
+            "parts": [
+                {
+                    "id": f"{mod_id}_sport_armor",
+                    "label": f"{title} Sport Armor",
+                    "price": 7500,
+                    "strength": 1.5,
+                    "share": 0.6,
+                    "coverage": 0.85,
+                    "dent_scale": 0.75,
+                }
+            ],
+            "labels": [
+                {"id": f"{mod_id}_sport_armor", "text": f"{title} Sport Armor"},
+            ],
+        }
+        en_labels = {
+            f"{mod_id}_name": title,
+            f"{mod_id}_make": author,
+        }
+        stream_readme = (
+            f"# {title} — Add-On Vehicle Stream Assets\n\n"
+            f"Drop add-on RSC8 streaming files here (e.g. `{mod_id}.zft`, `{mod_id}.ztd`,\n"
+            f"and optional `{mod_id}.zft.like` / `{mod_id}.zft.needs` sidecars).\n"
+        )
+        return {
+            "vise.mod.json": json.dumps(manifest, indent=2) + "\n",
+            modshop_rel: json.dumps(modshop_doc, indent=2, ensure_ascii=False) + "\n",
+            "labels/american.json": json.dumps(en_labels, indent=2, ensure_ascii=False) + "\n",
+            "stream/addon/README.txt": stream_readme,
+            "README.md": _scaffold_readme(mod_id, title, author, "modshop-vehicle"),
         }
     if mod_type == "luau":
         return {
@@ -9238,13 +9490,25 @@ def cmd_new(args: argparse.Namespace) -> int:
     else:
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    files_map = _build_scaffold_files(mod_id, title, author, mod_type)
+    with_types = bool(getattr(args, "with_types", False))
+    defs_src = Path(__file__).resolve().parent.parent / "sdk" / "luau" / "vise.d.luau"
+    copy_types = with_types and mod_type in ("package", "luau") and defs_src.is_file()
+    defs_path = "types/vise.d.luau" if copy_types else "sdk/luau/vise.d.luau"
+
+    files_map = _build_scaffold_files(mod_id, title, author, mod_type, defs_path=defs_path)
     written_rel: List[str] = []
     for rel_path in sorted(files_map):
         dest = ensure_safe_write_target(out_dir, out_dir / rel_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(files_map[rel_path], encoding="utf-8", newline="\n")
         written_rel.append(rel_path)
+
+    if copy_types:
+        types_dest = ensure_safe_write_target(out_dir, out_dir / "types" / "vise.d.luau")
+        types_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(defs_src, types_dest)
+        written_rel.append("types/vise.d.luau")
+        written_rel.sort()
 
     payload: Dict[str, Any] = {
         "schema": NEW_SCAFFOLD_SCHEMA,
@@ -9255,6 +9519,8 @@ def cmd_new(args: argparse.Namespace) -> int:
         "out_dir": str(out_dir.resolve()),
         "files": written_rel,
     }
+    if copy_types:
+        payload["types_bundled"] = True
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
@@ -10883,6 +11149,1255 @@ def cmd_mod_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# VISE 1.4.0 Package Validation, Conflict Detection & Structured Log Diagnostics
+# ---------------------------------------------------------------------------
+
+_HEX8_RE_140 = re.compile(r"^0[xX]([0-9A-Fa-f]{8})$")
+_HEX_U32_RE_140 = re.compile(r"^0[xX]([0-9A-Fa-f]{1,8})$")
+_LANG_STEM_RE_140 = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_RE_LOG_LINE_140 = re.compile(r"^\[(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\]\s*(.*)$", re.IGNORECASE)
+_RE_SUBSYSTEM_TAG_140 = re.compile(r"^\[([A-Za-z0-9_.\-:]+)\]\s*(.*)$")
+_RE_LUAU_SCRIPT_ERR_140 = re.compile(
+    r"(?:runtime|syntax|load)\s+error\s+in\s+([^\s:]+)(?::(\d+))?", re.IGNORECASE
+)
+_RE_FAULT_140 = re.compile(
+    r"(0x(?:C000|8000|E06D)[0-9A-Fa-f]{4})|(?:module=([^\s,;]+)\s+rva=(0x[0-9A-Fa-f]+))",
+    re.IGNORECASE,
+)
+_LOG_LEVEL_RANK_140 = {"trace": 0, "debug": 1, "info": 2, "warn": 3, "error": 4}
+
+
+def joaat32_lower_140(text: str) -> int:
+    """Standard GTA/RAGE lowercased JOAAT32 hash (matches package_labels.hpp & modshop)."""
+    h = 0
+    for b in text.encode("utf-8"):
+        if 65 <= b <= 90:
+            b += 32
+        h = (h + b) & 0xFFFFFFFF
+        h = (h + ((h << 10) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        h ^= h >> 6
+    h = (h + ((h << 3) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    h ^= h >> 11
+    h = (h + ((h << 15) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    return h
+
+
+def _fmt_hex32_140(val: int) -> str:
+    return f"0x{val & 0xFFFFFFFF:08x}"
+
+
+def _json_depth_140(obj: Any, depth: int = 0) -> int:
+    if isinstance(obj, dict):
+        return max((_json_depth_140(v, depth + 1) for v in obj.values()), default=depth + 1)
+    if isinstance(obj, list):
+        return max((_json_depth_140(v, depth + 1) for v in obj), default=depth + 1)
+    return depth
+
+
+def _loads_strict_json_140(
+    raw: bytes,
+    *,
+    allow_bom: bool = False,
+    max_depth: Optional[int] = None,
+    reject_proto: bool = False,
+) -> Tuple[Any, Optional[str]]:
+    if raw.startswith(b"\xef\xbb\xbf"):
+        if not allow_bom:
+            return None, "UTF-8 BOM is not allowed"
+        raw = raw[3:]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return None, f"invalid UTF-8: {exc}"
+    err_list: List[str] = []
+
+    def _pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if "\x00" in k:
+                err_list.append(f"object key contains NUL byte: {k!r}")
+            if reject_proto and k == "__proto__":
+                err_list.append("forbidden object key '__proto__'")
+            if k in out:
+                err_list.append(f"duplicate object key '{k}'")
+            out[k] = v
+        return out
+
+    def _bad_const(tok: str) -> Any:
+        raise ValueError(f"non-standard JSON constant {tok!r} is not allowed")
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=_pairs, parse_constant=_bad_const)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, f"malformed JSON: {exc}"
+    if err_list:
+        return None, err_list[0]
+    if max_depth is not None and _json_depth_140(parsed) > max_depth:
+        return None, f"JSON nesting depth exceeds maximum of {max_depth}"
+    return parsed, None
+
+
+def _strict_int_140(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _strict_num_140(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    return isinstance(val, int) or (isinstance(val, float) and math.isfinite(val))
+
+
+def _valid_manifest_id_140(pkg_id: str) -> Optional[str]:
+    if not pkg_id:
+        return "id is empty"
+    if len(pkg_id.encode("utf-8")) > MOD_PACKAGE_MAX_ID_BYTES:
+        return f"id is longer than {MOD_PACKAGE_MAX_ID_BYTES} bytes"
+    if not MOD_PACKAGE_MANIFEST_ID_RE.fullmatch(pkg_id):
+        return "id must start with an ASCII letter/digit and use only ASCII letters, digits, '.', '_', '-'"
+    lower = pkg_id.lower()
+    if lower in MOD_PACKAGE_RESERVED_IDS:
+        return f"id '{pkg_id}' is reserved"
+    if pkg_id.endswith(".") or ".." in pkg_id:
+        return "id must not end with '.' or contain '..'"
+    if lower.split(".", 1)[0] in WINDOWS_RESERVED_NAMES:
+        return f"id '{pkg_id}' is a Windows reserved device name"
+    return None
+
+
+def _valid_rel_file_140(rel: str, ext: str) -> Optional[str]:
+    if not rel:
+        return "path is empty"
+    if len(rel.encode("utf-8")) > MOD_PACKAGE_MAX_REL_PATH_BYTES:
+        return f"path is longer than {MOD_PACKAGE_MAX_REL_PATH_BYTES} bytes"
+    if rel.startswith("/") or "\\" in rel or "\x00" in rel or rel.endswith("/"):
+        return "path must be a relative '/'-separated file path"
+    if len(rel) >= 2 and rel[0].isascii() and rel[0].isalnum() and rel[1] == ":":
+        return "path must not contain a drive letter"
+    for comp in rel.split("/"):
+        if not comp or comp in (".", ".."):
+            return "path must not contain empty, '.', or '..' components"
+    if not rel.lower().endswith(ext.lower()) or len(rel) <= len(ext):
+        return f"path must end with '{ext}'"
+    return None
+
+
+def _is_bridge_plugin_140(rel: str) -> bool:
+    fname = rel.rsplit("/", 1)[-1]
+    dot = fname.rfind(".")
+    if dot < 0:
+        return False
+    ext = fname[dot:].lower()
+    if ext not in (".asi", ".so"):
+        return False
+    stem = fname[:dot].lower()
+    if ext == ".so":
+        if not stem.startswith("lib"):
+            return False
+        stem = stem[3:]
+    return stem in MOD_PACKAGE_RESERVED_BRIDGE_STEMS
+
+
+def _path_within_140(child: Path, root: Path) -> bool:
+    try:
+        c = child.resolve()
+        r = root.resolve()
+        c.relative_to(r)
+        return c != r
+    except (OSError, ValueError):
+        return False
+
+
+def _parse_modshop_u32_140(val: Any) -> Optional[int]:
+    if _strict_int_140(val):
+        return int(val) if 1 <= val <= 0xFFFFFFFF else None
+    if isinstance(val, str) and val and len(val) <= 128:
+        m = _HEX_U32_RE_140.fullmatch(val)
+        if m:
+            parsed = int(m.group(1), 16)
+            return parsed if parsed != 0 else None
+        h = joaat32_lower_140(val)
+        return h if h != 0 else None
+    return None
+
+
+def validate_modshop_bytes_140(
+    raw: bytes, *, source_name: str = "<memory>", fallback_id: str = ""
+) -> Dict[str, Any]:
+    """Validate declarative .modshop.json against core/src/modshop_tables.cpp."""
+    errors: List[str] = []
+    warnings: List[str] = []
+    out: Dict[str, Any] = {
+        "ok": False,
+        "source": source_name,
+        "size_bytes": len(raw),
+        "id": None,
+        "schema": None,
+        "load_order": 0,
+        "tabs_count": 0,
+        "items_count": 0,
+        "parts_count": 0,
+        "labels_count": 0,
+        "item_hashes": [],
+        "part_hashes": [],
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if len(raw) > MODSHOP_MAX_BYTES:
+        errors.append(f"file size {len(raw)} B exceeds {MODSHOP_MAX_BYTES} B (64 KiB) cap")
+        return out
+    data, perr = _loads_strict_json_140(
+        raw, allow_bom=False, max_depth=MODSHOP_MAX_DEPTH, reject_proto=True
+    )
+    if perr is not None:
+        errors.append(perr)
+        return out
+    if not isinstance(data, dict):
+        errors.append("modshop root must be a JSON object")
+        return out
+
+    has_schema = False
+    has_version = False
+    if "schema" in data:
+        if data["schema"] != MODSHOP_SCHEMA:
+            errors.append(f"unsupported schema (expected '{MODSHOP_SCHEMA}')")
+        else:
+            has_schema = True
+            out["schema"] = MODSHOP_SCHEMA
+    if "version" in data:
+        if not _strict_int_140(data["version"]) or data["version"] != 1:
+            errors.append("unsupported version (expected integer 1)")
+        else:
+            has_version = True
+            out["schema"] = out["schema"] or "version:1"
+    if not has_schema and not has_version:
+        errors.append(f"missing 'schema' ('{MODSHOP_SCHEMA}') or 'version' (1)")
+
+    if "id" in data:
+        if not isinstance(data["id"], str):
+            errors.append("'id' must be a string")
+        else:
+            id_err = _valid_manifest_id_140(data["id"])
+            if id_err:
+                errors.append(f"invalid modshop id: {id_err}")
+            else:
+                out["id"] = data["id"]
+    elif fallback_id:
+        out["id"] = fallback_id
+    elif has_version:
+        out["id"] = "modshop"
+    else:
+        errors.append("missing required 'id'")
+
+    if "load_order" in data:
+        lo = data["load_order"]
+        if not _strict_int_140(lo) or lo < MOD_PACKAGE_MIN_LOAD_ORDER or lo > MOD_PACKAGE_MAX_LOAD_ORDER:
+            errors.append("load_order must be an integer in -1000000..1000000")
+        else:
+            out["load_order"] = lo
+    if "shop" in data and _parse_modshop_u32_140(data["shop"]) is None:
+        errors.append("invalid 'shop' identifier")
+
+    if "tab" in data:
+        tab = data["tab"]
+        if isinstance(tab, str):
+            if not tab or len(tab.encode("utf-8")) > 64:
+                errors.append("'tab' string must be 1..64 bytes")
+        elif isinstance(tab, dict):
+            if "id" in tab and _parse_modshop_u32_140(tab["id"]) is None:
+                errors.append("invalid tab.id")
+            if "parent" in tab and _parse_modshop_u32_140(tab["parent"]) is None:
+                errors.append("invalid tab.parent")
+            if "label" in tab and (
+                not isinstance(tab["label"], str) or not tab["label"] or len(tab["label"].encode("utf-8")) > 64
+            ):
+                errors.append("tab.label must be a 1..64 byte string")
+        else:
+            errors.append("'tab' must be a string or object")
+
+    declared_tabs: set[str] = set()
+    if "tabs" in data:
+        tabs = data["tabs"]
+        if not isinstance(tabs, list):
+            errors.append("'tabs' must be an array")
+        else:
+            if len(tabs) > MODSHOP_MAX_TABS:
+                errors.append(f"too many tabs ({len(tabs)}, max {MODSHOP_MAX_TABS})")
+            for idx, t in enumerate(tabs):
+                if not isinstance(t, dict):
+                    errors.append(f"tabs[{idx}] must be an object")
+                    continue
+                tid = t.get("id")
+                if not isinstance(tid, str) or not tid or len(tid.encode("utf-8")) > 64:
+                    errors.append(f"tabs[{idx}].id must be a 1..64 byte string")
+                elif tid in declared_tabs:
+                    errors.append(f"duplicate tab id '{tid}'")
+                else:
+                    declared_tabs.add(tid)
+                if "label" in t and (
+                    not isinstance(t["label"], str) or not t["label"] or len(t["label"].encode("utf-8")) > 64
+                ):
+                    errors.append(f"tabs[{idx}].label must be a 1..64 byte string")
+                for fld in ("shop", "list", "parent"):
+                    if fld in t and _parse_modshop_u32_140(t[fld]) is None:
+                        errors.append(f"invalid tabs[{idx}].{fld}")
+            out["tabs_count"] = len(tabs)
+
+    if "labels" in data:
+        lbls = data["labels"]
+        if not isinstance(lbls, list):
+            errors.append("'labels' must be an array")
+        else:
+            for idx, entry in enumerate(lbls):
+                if (
+                    not isinstance(entry, dict)
+                    or not isinstance(entry.get("id"), str)
+                    or not entry["id"]
+                    or not isinstance(entry.get("text"), str)
+                    or not entry["text"]
+                    or len(entry["text"].encode("utf-8")) > LABELS_MAX_VALUE_BYTES
+                ):
+                    errors.append(
+                        f"labels[{idx}] requires non-empty string 'id' and 'text' (<= {LABELS_MAX_VALUE_BYTES} B)"
+                    )
+            out["labels_count"] = len(lbls)
+
+    seen_items: set[int] = set()
+    item_hashes: List[Dict[str, Any]] = []
+    has_items = False
+    if "items" in data:
+        items = data["items"]
+        if not isinstance(items, list) or not items:
+            errors.append("'items' must be a non-empty array")
+        else:
+            if len(items) > MODSHOP_MAX_ITEMS:
+                errors.append(f"'items' exceeds cap of {MODSHOP_MAX_ITEMS} entries")
+            for idx, it in enumerate(items):
+                if not isinstance(it, dict):
+                    errors.append(f"items[{idx}] must be an object")
+                    continue
+                ih = _parse_modshop_u32_140(it.get("item"))
+                ch = _parse_modshop_u32_140(it.get("copy"))
+                if ih is None:
+                    errors.append(f"items[{idx}].item must be a name or non-zero u32 hash")
+                if ch is None:
+                    errors.append(f"items[{idx}].copy must be a name or non-zero u32 hash")
+                ph = None
+                if "prices" in it:
+                    ph = _parse_modshop_u32_140(it["prices"])
+                    if ph is None:
+                        errors.append(f"invalid items[{idx}].prices")
+                if "kit" in it and _parse_modshop_u32_140(it["kit"]) is None:
+                    errors.append(f"invalid items[{idx}].kit")
+                if "price" in it and (
+                    not _strict_int_140(it["price"]) or it["price"] < 0 or it["price"] > MODSHOP_MAX_PRICE
+                ):
+                    errors.append(f"items[{idx}].price must be an integer in 0..{MODSHOP_MAX_PRICE}")
+                if ih is not None:
+                    if ch is not None and ih == ch:
+                        errors.append(f"items[{idx}].item must differ from its copy template")
+                    if ph is not None and ih == ph:
+                        errors.append(f"items[{idx}].item must differ from its prices template")
+                    if ih in seen_items:
+                        errors.append(f"duplicate item hash {_fmt_hex32_140(ih)} inside manifest")
+                    else:
+                        seen_items.add(ih)
+                        item_hashes.append({"key": str(it.get("item")), "hash": _fmt_hex32_140(ih), "kind": "item"})
+            out["items_count"] = len(items)
+            has_items = len(items) > 0
+
+    part_hashes: List[Dict[str, Any]] = []
+    if "parts" not in data:
+        if not has_items:
+            errors.append("missing required 'parts' array (or non-empty 'items' array)")
+    else:
+        parts = data["parts"]
+        if not isinstance(parts, list) or not parts:
+            errors.append("'parts' must be a non-empty array")
+        else:
+            if len(parts) > MODSHOP_MAX_PARTS:
+                errors.append(f"'parts' exceeds cap of {MODSHOP_MAX_PARTS} entries")
+            seen_ig: set[Tuple[str, str]] = set()
+            seen_metals: set[int] = set()
+            for idx, p in enumerate(parts):
+                if not isinstance(p, dict):
+                    errors.append(f"parts[{idx}] must be an object")
+                    continue
+                pid = ""
+                pgrade = ""
+                if "id" in p:
+                    if not isinstance(p["id"], str) or not p["id"] or len(p["id"].encode("utf-8")) > 64:
+                        errors.append(f"parts[{idx}].id must be a 1..64 byte string")
+                    else:
+                        pid = p["id"]
+                if "grade" in p:
+                    if not isinstance(p["grade"], str) or not p["grade"] or len(p["grade"].encode("utf-8")) > 64:
+                        errors.append(f"parts[{idx}].grade must be a 1..64 byte string")
+                    else:
+                        pgrade = p["grade"]
+                if "tab" in p:
+                    if not isinstance(p["tab"], str) or not p["tab"]:
+                        errors.append(f"parts[{idx}].tab must be a non-empty string")
+                    elif declared_tabs and p["tab"] not in declared_tabs:
+                        errors.append(f"parts[{idx}].tab '{p['tab']}' does not match any declared tab")
+                if "label" in p and (not isinstance(p["label"], str) or len(p["label"].encode("utf-8")) > 255):
+                    errors.append(f"parts[{idx}].label must be a string <= 255 bytes")
+                pitem_h: Optional[int] = None
+                if "item" in p:
+                    pitem_h = _parse_modshop_u32_140(p["item"])
+                    if pitem_h is None:
+                        errors.append(f"invalid parts[{idx}].item")
+                    elif not pid and isinstance(p["item"], str):
+                        pid = p["item"]
+                elif "template_item" in p:
+                    pitem_h = _parse_modshop_u32_140(p["template_item"])
+                    if pitem_h is None:
+                        errors.append(f"invalid parts[{idx}].template_item")
+                ppart_h = None
+                if "part" in p:
+                    ppart_h = _parse_modshop_u32_140(p["part"])
+                    if ppart_h is None:
+                        errors.append(f"invalid parts[{idx}].part")
+                elif "template_part" in p:
+                    ppart_h = _parse_modshop_u32_140(p["template_part"])
+                    if ppart_h is None:
+                        errors.append(f"invalid parts[{idx}].template_part")
+                if not pid and pitem_h is None and ppart_h is None:
+                    errors.append(f"parts[{idx}] requires 'id' or 'item'")
+                if pid:
+                    if (pid, pgrade) in seen_ig:
+                        errors.append(f"duplicate part id/grade '{pid}'")
+                    else:
+                        seen_ig.add((pid, pgrade))
+                    if pitem_h is None:
+                        pitem_h = joaat32_lower_140(f"{pid}:{pgrade}" if pgrade else pid)
+                if pitem_h is not None:
+                    if pitem_h in seen_items:
+                        errors.append(f"duplicate part item hash {_fmt_hex32_140(pitem_h)} inside manifest")
+                    else:
+                        seen_items.add(pitem_h)
+                        part_hashes.append({"key": pid or str(p.get("item", "")), "hash": _fmt_hex32_140(pitem_h), "kind": "part"})
+                if "price" in p and (not _strict_int_140(p["price"]) or p["price"] < 0 or p["price"] > MODSHOP_MAX_PRICE):
+                    errors.append(f"parts[{idx}].price must be an integer in 0..{MODSHOP_MAX_PRICE}")
+                if "strength" in p and (not _strict_num_140(p["strength"]) or p["strength"] <= 0.0 or p["strength"] > 10.0):
+                    errors.append(f"parts[{idx}].strength must be a finite number in (0, 10]")
+                if "share" in p and (not _strict_num_140(p["share"]) or p["share"] <= 0.0 or p["share"] > 1.0):
+                    errors.append(f"parts[{idx}].share must be a finite number in (0, 1]")
+                if "coverage" in p and (not _strict_num_140(p["coverage"]) or p["coverage"] < 0.0 or p["coverage"] > 1.0):
+                    errors.append(f"parts[{idx}].coverage must be a finite number in [0, 1]")
+                if "dent_scale" in p and (not _strict_num_140(p["dent_scale"]) or p["dent_scale"] < 0.0 or p["dent_scale"] > 4.0):
+                    errors.append(f"parts[{idx}].dent_scale must be a finite number in [0, 4]")
+                for bk in ("stock", "replace"):
+                    if bk in p and not isinstance(p[bk], bool):
+                        errors.append(f"parts[{idx}].{bk} must be a boolean")
+                if "offer_after" in p and (not _strict_int_140(p["offer_after"]) or p["offer_after"] not in (0, 1)):
+                    errors.append(f"parts[{idx}].offer_after must be 0 or 1")
+                for mlk in ("allow_models", "deny_models"):
+                    if mlk in p:
+                        ml = p[mlk]
+                        if not isinstance(ml, list):
+                            errors.append(f"parts[{idx}].{mlk} must be an array")
+                        elif len(ml) > MODSHOP_MAX_MODELS_PER_PART:
+                            errors.append(f"parts[{idx}].{mlk} exceeds {MODSHOP_MAX_MODELS_PER_PART} entries")
+                if "metals" in p:
+                    metals = p["metals"]
+                    if not isinstance(metals, list):
+                        errors.append(f"parts[{idx}].metals must be an array")
+                    else:
+                        for midx, m in enumerate(metals):
+                            if not isinstance(m, dict):
+                                errors.append(f"parts[{idx}].metals[{midx}] must be an object")
+                                continue
+                            mh = _parse_modshop_u32_140(m.get("id"))
+                            if mh is None:
+                                errors.append(f"parts[{idx}].metals[{midx}] requires valid 'id'")
+                            elif mh in seen_metals:
+                                errors.append(f"duplicate metal box id in parts[{idx}].metals[{midx}]")
+                            else:
+                                seen_metals.add(mh)
+            out["parts_count"] = len(parts)
+
+    out["item_hashes"] = item_hashes
+    out["part_hashes"] = part_hashes
+    out["ok"] = len(errors) == 0
+    return out
+
+
+def validate_label_file_140(path: Path) -> Dict[str, Any]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    entries: Dict[str, Dict[str, str]] = {}
+    out: Dict[str, Any] = {
+        "ok": False,
+        "path": str(path),
+        "language": None,
+        "size_bytes": 0,
+        "entry_count": 0,
+        "entries": entries,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    if _is_reparse_point(path) or not path.is_file():
+        errors.append(f"'{path}' must be a regular non-symlink file")
+        return out
+    stem = path.stem.lower()
+    if (
+        not stem
+        or len(stem.encode("utf-8")) > LABELS_MAX_LANGUAGE_NAME_BYTES
+        or not _LANG_STEM_RE_140.fullmatch(stem)
+        or stem in WINDOWS_RESERVED_NAMES
+    ):
+        errors.append(f"invalid language filename stem '{path.stem}'")
+    else:
+        out["language"] = stem
+        if stem not in STANDARD_GTA_LANGUAGES:
+            warnings.append(f"non-standard GTA language archive name '{stem}'")
+
+    raw = path.read_bytes()
+    out["size_bytes"] = len(raw)
+    if len(raw) > LABELS_MAX_FILE_BYTES:
+        errors.append(f"file size {len(raw)} B exceeds {LABELS_MAX_FILE_BYTES} B (1 MiB) cap")
+        return out
+    parsed, perr = _loads_strict_json_140(raw, allow_bom=True)
+    if perr is not None:
+        errors.append(perr)
+        return out
+    if not isinstance(parsed, dict):
+        errors.append("label file root must be a flat JSON object")
+        return out
+
+    for k, v in parsed.items():
+        if not k or len(k.encode("utf-8")) > LABELS_MAX_KEY_BYTES:
+            errors.append(f"key {k!r}: key must be 1..{LABELS_MAX_KEY_BYTES} characters")
+            continue
+        if k.startswith(("0x", "0X")):
+            m = _HEX8_RE_140.fullmatch(k)
+            if not m:
+                errors.append(f"key {k!r}: hex key must be '0x' followed by 8 hex digits")
+                continue
+            h = int(m.group(1), 16)
+            if h == 0:
+                errors.append(f"key {k!r}: hash 0x00000000 is reserved")
+                continue
+        else:
+            if any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in k):
+                errors.append(f"key {k!r}: label name must be printable ASCII without spaces")
+                continue
+            h = joaat32_lower_140(k)
+            if h == 0:
+                errors.append(f"key {k!r}: label hashes to reserved 0x00000000")
+                continue
+        if not isinstance(v, str):
+            errors.append(f"key {k!r}: value must be a string")
+            continue
+        vb = len(v.encode("utf-8"))
+        if vb == 0 or vb > LABELS_MAX_VALUE_BYTES:
+            errors.append(f"key {k!r}: value must be 1..{LABELS_MAX_VALUE_BYTES} UTF-8 bytes")
+            continue
+        if any(ord(c) < 0x20 or ord(c) == 0x7F or (0x80 <= ord(c) <= 0x9F) for c in v):
+            errors.append(f"key {k!r}: value contains forbidden C0/DEL/C1 control characters")
+            continue
+        if vb > LABELS_GAMEUI_MAX_BYTES:
+            warnings.append(
+                f"key {k!r}: value ({vb} B) exceeds GameUI 255-byte direct override cap (falls back to VISE::_SET_TEXT_LABEL)"
+            )
+        hex_h = _fmt_hex32_140(h)
+        if hex_h in entries:
+            errors.append(f"key {k!r} collides with '{entries[hex_h]['key']}' ({hex_h})")
+            continue
+        entries[hex_h] = {"key": k, "value": v}
+
+    out["entry_count"] = len(entries)
+    out["ok"] = len(errors) == 0
+    return out
+
+
+def validate_labels_dir_140(labels_dir: Path) -> Dict[str, Any]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    files_out: List[Dict[str, Any]] = []
+    languages: List[str] = []
+    total_entries = 0
+    if _is_reparse_point(labels_dir):
+        errors.append(f"labels directory '{labels_dir}' must not be a symlink or reparse point")
+        return {"ok": False, "path": str(labels_dir), "languages": [], "file_count": 0, "total_entries": 0, "files": [], "errors": errors, "warnings": warnings}
+    if not labels_dir.is_dir():
+        return {"ok": True, "path": str(labels_dir), "languages": [], "file_count": 0, "total_entries": 0, "files": [], "errors": [], "warnings": []}
+    jfiles = sorted((p for p in labels_dir.iterdir() if p.name.lower().endswith(".json")), key=lambda p: p.name.lower())
+    if len(jfiles) > LABELS_MAX_FILES_PER_PACKAGE:
+        errors.append(f"labels/ contains {len(jfiles)} .json files (cap {LABELS_MAX_FILES_PER_PACKAGE})")
+    for fp in jfiles:
+        fres = validate_label_file_140(fp)
+        files_out.append(fres)
+        if fres.get("language"):
+            languages.append(fres["language"])
+        total_entries += int(fres.get("entry_count", 0))
+        errors.extend(f"labels/{fp.name}: {e}" for e in fres["errors"])
+        warnings.extend(f"labels/{fp.name}: {w}" for w in fres["warnings"])
+    if languages and "american" not in languages:
+        warnings.append("labels/ has localized language file(s) without 'american.json' fallback")
+    return {
+        "ok": len(errors) == 0,
+        "path": str(labels_dir),
+        "languages": languages,
+        "file_count": len(jfiles),
+        "total_entries": total_entries,
+        "files": files_out,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def inspect_package_caps_140(pkg_dir: Path) -> Dict[str, Any]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    core_files = core_bytes = core_scanned = 0
+    asset_files = asset_bytes = asset_scanned = 0
+    luau_scripts = 0
+
+    def _walk(folder: Path, in_asset: bool, depth: int) -> None:
+        nonlocal core_files, core_bytes, core_scanned, asset_files, asset_bytes, asset_scanned, luau_scripts
+        for entry in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+            is_link = _is_reparse_point(entry)
+            child_asset = in_asset or (depth == 0 and not is_link and entry.is_dir() and entry.name.lower() in MOD_PACKAGE_ASSET_SUBSYSTEM_DIRS)
+            if child_asset:
+                asset_scanned += 1
+            else:
+                core_scanned += 1
+            if is_link:
+                warnings.append(f"symlink/reparse point skipped: {entry.relative_to(pkg_dir).as_posix()}")
+                continue
+            if entry.is_dir():
+                _walk(entry, child_asset, depth + 1)
+                continue
+            if not entry.is_file():
+                continue
+            fsize = entry.stat().st_size
+            if entry.suffix.lower() == ".luau":
+                luau_scripts += 1
+            if child_asset:
+                asset_files += 1
+                asset_bytes += fsize
+            else:
+                core_files += 1
+                core_bytes += fsize
+
+    _walk(pkg_dir, False, 0)
+    if core_scanned > MOD_PACKAGE_MAX_SCAN_ENTRIES:
+        errors.append(f"core package entries ({core_scanned}) exceed cap of {MOD_PACKAGE_MAX_SCAN_ENTRIES}")
+    if core_files > MOD_PACKAGE_MAX_FILES:
+        errors.append(f"core package files ({core_files}) exceed cap of {MOD_PACKAGE_MAX_FILES}")
+    if core_bytes > MOD_PACKAGE_MAX_BYTES:
+        errors.append(f"core package size ({core_bytes} B) exceeds 1.4.0 cap of 512 MiB ({MOD_PACKAGE_MAX_BYTES} B)")
+    if asset_scanned > MOD_PACKAGE_MAX_ASSET_SCAN_ENTRIES:
+        errors.append(f"asset entries ({asset_scanned}) exceed cap of {MOD_PACKAGE_MAX_ASSET_SCAN_ENTRIES}")
+    if asset_files > MOD_PACKAGE_MAX_ASSET_FILES:
+        errors.append(f"asset files ({asset_files}) exceed cap of {MOD_PACKAGE_MAX_ASSET_FILES}")
+    if asset_bytes > MOD_PACKAGE_MAX_ASSET_BYTES:
+        errors.append(f"asset size ({asset_bytes} B) exceeds cap of 2 GiB ({MOD_PACKAGE_MAX_ASSET_BYTES} B)")
+    if luau_scripts > LUAU_MAX_SCRIPTS_UPPER:
+        errors.append(f"package contains {luau_scripts} .luau files (exceeds 1.4.0 cap of {LUAU_MAX_SCRIPTS_UPPER})")
+    elif luau_scripts > int(DEFAULT_CONFIG["max_scripts"]):
+        warnings.append(
+            f"package contains {luau_scripts} .luau files (> default max_scripts={DEFAULT_CONFIG['max_scripts']}; raise [luau] max_scripts up to {LUAU_MAX_SCRIPTS_UPPER})"
+        )
+    return {
+        "ok": len(errors) == 0,
+        "core_files": core_files,
+        "core_bytes": core_bytes,
+        "core_max_bytes": MOD_PACKAGE_MAX_BYTES,
+        "asset_files": asset_files,
+        "asset_bytes": asset_bytes,
+        "asset_max_bytes": MOD_PACKAGE_MAX_ASSET_BYTES,
+        "luau_script_count": luau_scripts,
+        "luau_max_scripts_cap": LUAU_MAX_SCRIPTS_UPPER,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def validate_single_package_140(
+    pkg_dir: Path, *, check_dir_name: bool = True, strict: bool = False
+) -> Dict[str, Any]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    out: Dict[str, Any] = {
+        "schema": PACKAGE_VALIDATE_SCHEMA,
+        "ok": False,
+        "kind": "package",
+        "path": str(pkg_dir),
+        "manifest": None,
+        "caps": None,
+        "modshop": [],
+        "labels": None,
+        "errors": errors,
+        "warnings": warnings,
+    }
+    mf_path = pkg_dir / MOD_PACKAGE_MANIFEST_FILENAME
+    if _is_reparse_point(pkg_dir) or not pkg_dir.is_dir():
+        errors.append(f"'{pkg_dir}' is not a regular directory")
+        return out
+    if _is_reparse_point(mf_path) or not mf_path.is_file():
+        errors.append(f"missing regular '{MOD_PACKAGE_MANIFEST_FILENAME}' in '{pkg_dir}'")
+        return out
+    raw_mf = mf_path.read_bytes()
+    if len(raw_mf) > MOD_PACKAGE_MAX_MANIFEST_BYTES:
+        errors.append(f"vise.mod.json ({len(raw_mf)} B) exceeds 64 KiB cap")
+        return out
+    parsed, perr = _loads_strict_json_140(raw_mf, allow_bom=True, max_depth=16)
+    if perr is not None or not isinstance(parsed, dict):
+        errors.append(f"vise.mod.json: {perr or 'manifest root must be a JSON object'}")
+        return out
+
+    if parsed.get("schema") != MOD_PACKAGE_SCHEMA:
+        errors.append(f"vise.mod.json: expected schema '{MOD_PACKAGE_SCHEMA}', got {parsed.get('schema')!r}")
+    pkg_id = parsed.get("id")
+    pkg_id_str = pkg_id if isinstance(pkg_id, str) else ""
+    if not pkg_id_str:
+        errors.append("vise.mod.json: missing required string 'id'")
+    else:
+        id_err = _valid_manifest_id_140(pkg_id_str)
+        if id_err:
+            errors.append(f"vise.mod.json: invalid id '{pkg_id_str}': {id_err}")
+        elif check_dir_name and pkg_dir.name.lower() != pkg_id_str.lower():
+            errors.append(f"vise.mod.json: id '{pkg_id_str}' does not match folder name '{pkg_dir.name}'")
+
+    entry = parsed.get("entry")
+    if entry is not None:
+        if not isinstance(entry, str):
+            errors.append("vise.mod.json: 'entry' must be a string")
+        else:
+            e_err = _valid_rel_file_140(entry, ".luau")
+            if e_err:
+                errors.append(f"vise.mod.json: invalid entry '{entry}': {e_err}")
+            else:
+                ep = pkg_dir / entry
+                if _is_reparse_point(ep) or not ep.is_file() or not _path_within_140(ep, pkg_dir):
+                    errors.append(f"vise.mod.json: declared entry '{entry}' is missing or invalid")
+
+    plugins_out: List[str] = []
+    if "plugins" in parsed:
+        if not isinstance(parsed["plugins"], list):
+            errors.append("vise.mod.json: 'plugins' must be an array")
+        else:
+            seen_p: set[str] = set()
+            for item in parsed["plugins"]:
+                if not isinstance(item, str):
+                    errors.append("vise.mod.json: 'plugins' entries must be strings")
+                    continue
+                if _valid_rel_file_140(item, ".asi") is not None and _valid_rel_file_140(item, ".so") is not None:
+                    errors.append(f"vise.mod.json: invalid plugin '{item}'")
+                    continue
+                if _is_bridge_plugin_140(item):
+                    errors.append(f"vise.mod.json: plugin '{item}' uses a reserved bridge name")
+                    continue
+                nk = item.lower() if os.name == "nt" else item
+                if nk in seen_p:
+                    errors.append(f"vise.mod.json: duplicate plugin '{item}'")
+                    continue
+                seen_p.add(nk)
+                plugins_out.append(item)
+                pp = pkg_dir / item
+                if _is_reparse_point(pp) or not _path_within_140(pp, pkg_dir):
+                    errors.append(f"vise.mod.json: plugin '{item}' escapes package or is symlinked")
+                elif not pp.is_file():
+                    warnings.append(f"vise.mod.json: optional plugin '{item}' is not present")
+
+    modshop_declared: List[str] = []
+    if "modshop" in parsed:
+        if not isinstance(parsed["modshop"], list):
+            errors.append("vise.mod.json: 'modshop' must be an array")
+        else:
+            if len(parsed["modshop"]) > MOD_PACKAGE_MAX_MODSHOP_FILES:
+                errors.append(f"vise.mod.json: 'modshop' exceeds {MOD_PACKAGE_MAX_MODSHOP_FILES} files")
+            seen_m: set[str] = set()
+            for item in parsed["modshop"]:
+                if not isinstance(item, str) or _valid_rel_file_140(item, ".modshop.json") is not None:
+                    errors.append(f"vise.mod.json: invalid modshop entry {item!r}")
+                    continue
+                nk = item.lower() if os.name == "nt" else item
+                if nk in seen_m:
+                    errors.append(f"vise.mod.json: duplicate modshop entry '{item}'")
+                    continue
+                seen_m.add(nk)
+                modshop_declared.append(item)
+
+    load_order = 0
+    if "load_order" in parsed:
+        lo = parsed["load_order"]
+        if not _strict_int_140(lo) or lo < MOD_PACKAGE_MIN_LOAD_ORDER or lo > MOD_PACKAGE_MAX_LOAD_ORDER:
+            errors.append("vise.mod.json: 'load_order' must be an integer in -1000000..1000000")
+        else:
+            load_order = lo
+
+    out["manifest"] = {
+        "schema": parsed.get("schema"),
+        "id": pkg_id_str,
+        "name": parsed.get("name", pkg_id_str),
+        "version": parsed.get("version", ""),
+        "entry": entry,
+        "plugins": plugins_out,
+        "modshop": modshop_declared,
+        "load_order": load_order,
+    }
+    caps = inspect_package_caps_140(pkg_dir)
+    out["caps"] = caps
+    errors.extend(caps["errors"])
+    warnings.extend(caps["warnings"])
+
+    ms_items: List[Tuple[str, Path]] = []
+    seen_ms: set[str] = set()
+    for rel in modshop_declared:
+        p = pkg_dir / rel
+        if _path_within_140(p, pkg_dir):
+            ms_items.append((rel, p))
+            seen_ms.add(str(p.resolve()).lower())
+        else:
+            errors.append(f"modshop '{rel}' escapes package directory")
+    fb_ms = pkg_dir / "modshop"
+    if fb_ms.is_dir() and not _is_reparse_point(fb_ms):
+        for fp in sorted(fb_ms.iterdir(), key=lambda x: x.name.lower()):
+            if fp.name.lower().endswith(".modshop.json"):
+                rk = str(fp.resolve()).lower()
+                if rk not in seen_ms:
+                    ms_items.append((f"modshop/{fp.name}", fp))
+                    seen_ms.add(rk)
+    for rel, mp in ms_items:
+        if _is_reparse_point(mp) or not mp.is_file():
+            mres = {"ok": False, "source": str(mp), "relative_path": rel, "errors": [f"'{rel}' missing or symlink"], "warnings": []}
+        else:
+            mres = validate_modshop_bytes_140(mp.read_bytes(), source_name=str(mp), fallback_id=pkg_id_str)
+            mres["relative_path"] = rel
+        out["modshop"].append(mres)
+        errors.extend(f"{rel}: {e}" for e in mres["errors"])
+        warnings.extend(f"{rel}: {w}" for w in mres["warnings"])
+
+    ldir = pkg_dir / "labels"
+    if ldir.exists():
+        lres = validate_labels_dir_140(ldir)
+        out["labels"] = lres
+        errors.extend(lres["errors"])
+        warnings.extend(lres["warnings"])
+
+    out["ok"] = len(errors) == 0 and (not strict or len(warnings) == 0)
+    return out
+
+
+def _scan_override_root_140(root: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not root.is_dir() or _is_reparse_point(root):
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        depth = len(cur.relative_to(root).parts)
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if not _is_reparse_point(cur / d) and not (depth == 0 and d.lower() in VFS_LAYER1_SKIP_ROOT_DIRS)
+        ]
+        if depth == 0:
+            continue
+        for fname in sorted(filenames):
+            if fname.lower().endswith(".vpatch.json"):
+                continue
+            fp = cur / fname
+            if _is_reparse_point(fp) or not fp.is_file():
+                continue
+            rel = fp.relative_to(root)
+            mount = rel.parts[0].lower()
+            sub = "/".join(p.lower() for p in rel.parts[1:])
+            if sub:
+                out[f"{mount}:/{sub}"] = str(fp)
+    return out
+
+
+def check_package_conflicts_140(
+    *, packages_dir: Optional[Path] = None, mods_dir: Optional[Path] = None
+) -> Dict[str, Any]:
+    active_pkgs: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+    if packages_dir is not None and packages_dir.is_dir():
+        for entry in sorted(packages_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir() or entry.name.lower() == ".disabled":
+                continue
+            if _is_reparse_point(entry):
+                skipped.append({"name": entry.name, "reason": "symlink/reparse point"})
+                continue
+            mf = entry / MOD_PACKAGE_MANIFEST_FILENAME
+            if not mf.is_file():
+                skipped.append({"name": entry.name, "reason": "missing vise.mod.json"})
+                continue
+            parsed, perr = _loads_strict_json_140(mf.read_bytes(), allow_bom=True, max_depth=16)
+            if perr or not isinstance(parsed, dict):
+                skipped.append({"name": entry.name, "reason": perr or "invalid manifest"})
+                continue
+            raw_lo = parsed.get("load_order", 0)
+            active_pkgs.append(
+                {
+                    "id": str(parsed.get("id") or entry.name),
+                    "load_order": raw_lo if _strict_int_140(raw_lo) else 0,
+                    "path": entry,
+                    "manifest": parsed,
+                }
+            )
+    active_pkgs.sort(key=lambda p: (p["load_order"], p["id"].lower()))
+
+    ov_provs: Dict[str, List[Dict[str, Any]]] = {}
+    if mods_dir is not None and mods_dir.is_dir():
+        for k, lp in _scan_override_root_140(mods_dir).items():
+            ov_provs.setdefault(k, []).append({"source": "mods/ (loose)", "kind": "loose_mods", "load_order": None, "path": lp})
+    for pkg in active_pkgs:
+        od = pkg["path"] / "overrides"
+        if od.is_dir() and not _is_reparse_point(od):
+            for k, lp in _scan_override_root_140(od).items():
+                ov_provs.setdefault(k, []).append({"source": pkg["id"], "kind": "package", "load_order": pkg["load_order"], "path": lp})
+    override_conflicts = [
+        {"vfs_path": k, "winner": v[0]["source"], "providers": v}
+        for k, v in sorted(ov_provs.items()) if len(v) > 1
+    ]
+
+    lbl_provs: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for pkg in active_pkgs:
+        ld = pkg["path"] / "labels"
+        if ld.is_dir() and not _is_reparse_point(ld):
+            lres = validate_labels_dir_140(ld)
+            for fres in lres["files"]:
+                lang = fres.get("language")
+                if not lang:
+                    continue
+                for hh, ent in fres.get("entries", {}).items():
+                    lbl_provs.setdefault((lang, hh), []).append(
+                        {"package": pkg["id"], "load_order": pkg["load_order"], "key": ent["key"], "value": ent["value"]}
+                    )
+    label_conflicts = [
+        {"language": lang, "hash": hh, "winner": provs[-1]["package"], "providers": provs}
+        for (lang, hh), provs in sorted(lbl_provs.items()) if len(provs) > 1
+    ]
+
+    ms_id_provs: Dict[str, List[Dict[str, Any]]] = {}
+    ms_hash_provs: Dict[str, List[Dict[str, Any]]] = {}
+
+    def _rec_ms(src: str, lo: Optional[int], mp: Path, fb: str) -> None:
+        mres = validate_modshop_bytes_140(mp.read_bytes(), source_name=str(mp), fallback_id=fb)
+        if mres.get("id"):
+            ms_id_provs.setdefault(mres["id"].lower(), []).append({"source": src, "load_order": lo, "modshop_id": mres["id"], "path": str(mp)})
+        for ent in (*mres.get("item_hashes", []), *mres.get("part_hashes", [])):
+            ms_hash_provs.setdefault(ent["hash"], []).append({"source": src, "load_order": lo, "key": ent["key"], "kind": ent["kind"], "path": str(mp)})
+
+    for pkg in active_pkgs:
+        seen_p: set[str] = set()
+        for rel in (pkg["manifest"].get("modshop") or []):
+            if isinstance(rel, str):
+                p = pkg["path"] / rel
+                if p.is_file() and _path_within_140(p, pkg["path"]):
+                    seen_p.add(str(p.resolve()).lower())
+                    _rec_ms(pkg["id"], pkg["load_order"], p, pkg["id"])
+        msd = pkg["path"] / "modshop"
+        if msd.is_dir() and not _is_reparse_point(msd):
+            for fp in sorted(msd.iterdir(), key=lambda x: x.name.lower()):
+                if fp.name.lower().endswith(".modshop.json") and fp.is_file():
+                    rk = str(fp.resolve()).lower()
+                    if rk not in seen_p:
+                        seen_p.add(rk)
+                        _rec_ms(pkg["id"], pkg["load_order"], fp, pkg["id"])
+    if mods_dir is not None:
+        lms = mods_dir / "modshop"
+        if lms.is_dir() and not _is_reparse_point(lms):
+            for fp in sorted(lms.iterdir(), key=lambda x: x.name.lower()):
+                if fp.name.lower().endswith(".modshop.json") and fp.is_file():
+                    _rec_ms("mods/modshop (loose)", None, fp, fp.stem)
+
+    modshop_conflicts: List[Dict[str, Any]] = []
+    for k, provs in sorted(ms_id_provs.items()):
+        if len(provs) > 1:
+            modshop_conflicts.append({"type": "duplicate_modshop_id", "id": provs[0]["modshop_id"], "winner": provs[0]["source"], "providers": provs})
+    for k, provs in sorted(ms_hash_provs.items()):
+        if len(provs) > 1:
+            modshop_conflicts.append({"type": "duplicate_item_hash", "hash": k, "winner": provs[0]["source"], "providers": provs})
+
+    pl_provs: Dict[str, List[Dict[str, Any]]] = {}
+    for pkg in active_pkgs:
+        for rel in (pkg["manifest"].get("plugins") or []):
+            if isinstance(rel, str):
+                fn = rel.rsplit("/", 1)[-1]
+                pl_provs.setdefault(fn.lower(), []).append({"package": pkg["id"], "load_order": pkg["load_order"], "relative_path": rel})
+    plugin_conflicts = [
+        {"plugin": fn, "winner": provs[0]["package"], "providers": provs}
+        for fn, provs in sorted(pl_provs.items()) if len(provs) > 1
+    ]
+
+    total = len(override_conflicts) + len(label_conflicts) + len(modshop_conflicts) + len(plugin_conflicts)
+    return {
+        "schema": PACKAGE_CONFLICTS_SCHEMA,
+        "ok": total == 0,
+        "packages_dir": str(packages_dir) if packages_dir else None,
+        "mods_dir": str(mods_dir) if mods_dir else None,
+        "active_package_count": len(active_pkgs),
+        "skipped_packages": skipped,
+        "total_conflicts": total,
+        "override_conflicts": override_conflicts,
+        "label_conflicts": label_conflicts,
+        "modshop_conflicts": modshop_conflicts,
+        "plugin_conflicts": plugin_conflicts,
+    }
+
+
+def validate_package_target_140(target: Path, *, strict: bool = False) -> Dict[str, Any]:
+    if not target.exists():
+        return {"schema": PACKAGE_VALIDATE_SCHEMA, "ok": False, "kind": "missing", "path": str(target), "errors": [f"path does not exist: '{target}'"], "warnings": []}
+    if target.is_file():
+        low = target.name.lower()
+        if low.endswith(".modshop.json"):
+            res = validate_modshop_bytes_140(target.read_bytes(), source_name=str(target))
+            res["schema"] = PACKAGE_VALIDATE_SCHEMA
+            res["kind"] = "modshop_file"
+            res["ok"] = len(res["errors"]) == 0 and (not strict or len(res["warnings"]) == 0)
+            return res
+        if low == MOD_PACKAGE_MANIFEST_FILENAME:
+            return validate_single_package_140(target.parent, check_dir_name=False, strict=strict)
+        if low.endswith(".json"):
+            res = validate_label_file_140(target)
+            res["schema"] = PACKAGE_VALIDATE_SCHEMA
+            res["kind"] = "label_file"
+            res["ok"] = len(res["errors"]) == 0 and (not strict or len(res["warnings"]) == 0)
+            return res
+        return {"schema": PACKAGE_VALIDATE_SCHEMA, "ok": False, "kind": "unsupported", "path": str(target), "errors": [f"unsupported file '{target.name}'"], "warnings": []}
+
+    if (target / MOD_PACKAGE_MANIFEST_FILENAME).exists():
+        return validate_single_package_140(target, check_dir_name=(target.parent.name.lower() == "packages"), strict=strict)
+    if target.name.lower() == "labels" and any(p.name.lower().endswith(".json") for p in target.iterdir()):
+        res = validate_labels_dir_140(target)
+        res["schema"] = PACKAGE_VALIDATE_SCHEMA
+        res["kind"] = "labels_dir"
+        res["ok"] = len(res["errors"]) == 0 and (not strict or len(res["warnings"]) == 0)
+        return res
+
+    pkgs_root = target / "packages" if (target / "packages").is_dir() else target
+    dirs = [d for d in sorted(pkgs_root.iterdir(), key=lambda p: p.name.lower()) if d.is_dir() and d.name.lower() != ".disabled" and not _is_reparse_point(d)]
+    pkgs_out: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    warnings: List[str] = []
+    total_luau = 0
+    for d in dirs:
+        pres = validate_single_package_140(d, check_dir_name=True, strict=strict)
+        pkgs_out.append(pres)
+        if pres.get("caps"):
+            total_luau += int(pres["caps"].get("luau_script_count", 0))
+        errors.extend(f"[{d.name}] {e}" for e in pres["errors"])
+        warnings.extend(f"[{d.name}] {w}" for w in pres["warnings"])
+    if total_luau > LUAU_MAX_SCRIPTS_UPPER:
+        errors.append(f"total .luau scripts across packages ({total_luau}) exceed 1.4.0 cap of {LUAU_MAX_SCRIPTS_UPPER}")
+    mods_dir = pkgs_root.parent / "mods" if (pkgs_root.parent / "mods").is_dir() else None
+    conflicts = check_package_conflicts_140(packages_dir=pkgs_root, mods_dir=mods_dir)
+    if conflicts["total_conflicts"] > 0:
+        warnings.append(f"detected {conflicts['total_conflicts']} cross-package conflict(s)")
+    return {
+        "schema": PACKAGE_VALIDATE_SCHEMA,
+        "ok": len(errors) == 0 and (not strict or len(warnings) == 0),
+        "kind": "packages_dir",
+        "path": str(pkgs_root),
+        "package_count": len(pkgs_out),
+        "total_luau_scripts": total_luau,
+        "luau_max_scripts_cap": LUAU_MAX_SCRIPTS_UPPER,
+        "packages": pkgs_out,
+        "conflicts": conflicts,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def parse_vise_log_diagnostics_140(
+    path: Path,
+    *,
+    min_level: str = "trace",
+    subsystem: Optional[str] = None,
+    grep: Optional[str] = None,
+    max_entries: int = 200,
+) -> Dict[str, Any]:
+    if not path.is_file():
+        raise CliError(f"vise.log not found at '{path}'.")
+    norm_lvl = min_level.strip().lower() or "trace"
+    if norm_lvl not in _LOG_LEVEL_RANK_140:
+        raise CliError(f"Invalid log level '{min_level}'.")
+    rx = None
+    if grep:
+        try:
+            rx = re.compile(grep, re.IGNORECASE)
+        except re.error as exc:
+            raise CliError(f"Invalid grep regex '{grep}': {exc}") from exc
+
+    base_parsed = parse_vise_log(path)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    level_counts = {k: 0 for k in _LOG_LEVEL_RANK_140}
+    subsystem_counts: Dict[str, int] = {}
+    entries: List[Dict[str, Any]] = []
+    faults: List[Dict[str, Any]] = []
+    luau_script_errors: List[Dict[str, Any]] = []
+    recommendations: List[str] = []
+    seen_recs: set[str] = set()
+    sub_filter = subsystem.strip().lower() if subsystem else None
+    min_rank = _LOG_LEVEL_RANK_140[norm_lvl]
+    clamped_max = max(1, min(2000, int(max_entries)))
+
+    for idx, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        lvl = "info"
+        body = line
+        m_lvl = _RE_LOG_LINE_140.match(line)
+        if m_lvl:
+            raw_l = m_lvl.group(1).lower()
+            lvl = "error" if raw_l == "fatal" else raw_l
+            body = m_lvl.group(2)
+        sub = "core"
+        msg = body
+        m_sub = _RE_SUBSYSTEM_TAG_140.match(body)
+        if m_sub:
+            sub = m_sub.group(1).lower()
+            msg = m_sub.group(2)
+        level_counts[lvl] = level_counts.get(lvl, 0) + 1
+        subsystem_counts[sub] = subsystem_counts.get(sub, 0) + 1
+
+        m_lerr = _RE_LUAU_SCRIPT_ERR_140.search(msg)
+        if m_lerr:
+            luau_script_errors.append(
+                {"line": idx, "script": m_lerr.group(1), "script_line": int(m_lerr.group(2)) if m_lerr.group(2) else None, "message": msg}
+            )
+        m_fault = _RE_FAULT_140.search(body)
+        if m_fault or sub == "fault-guard":
+            raw_exc = m_fault.group(1) if m_fault and m_fault.group(1) else None
+            raw_rva = m_fault.group(3) if m_fault and m_fault.group(3) else None
+            faults.append(
+                {
+                    "line": idx,
+                    "level": lvl,
+                    "subsystem": sub,
+                    "exception_code": ("0x" + raw_exc[2:].upper()) if raw_exc else None,
+                    "module": m_fault.group(2) if m_fault and m_fault.group(2) else None,
+                    "rva": ("0x" + raw_rva[2:].upper()) if raw_rva else None,
+                    "message": msg,
+                }
+            )
+        if lvl in ("warn", "error"):
+            fix = suggest_fix_for_log_line(lvl.upper(), body)
+            if fix and fix not in seen_recs:
+                seen_recs.add(fix)
+                recommendations.append(fix)
+        if _LOG_LEVEL_RANK_140.get(lvl, 2) < min_rank:
+            continue
+        if sub_filter and sub_filter not in sub:
+            continue
+        if rx and not (rx.search(msg) or rx.search(sub) or rx.search(lvl)):
+            continue
+        if len(entries) < clamped_max:
+            entries.append({"line": idx, "level": lvl, "subsystem": sub, "message": msg})
+
+    return {
+        "schema": LOG_DIAGNOSTICS_SCHEMA,
+        "ok": True,
+        "path": str(path),
+        "line_count": len(lines),
+        "level_counts": level_counts,
+        "subsystem_counts": dict(sorted(subsystem_counts.items())),
+        "startup": {
+            "bootstrap_root": base_parsed["bootstrap_root"],
+            "matched_image": base_parsed["matched_image"],
+            "verified_natives": base_parsed["verified_natives"],
+            "skipped_natives": base_parsed["skipped_natives"],
+            "total_registered_natives": base_parsed["total_registered_natives"],
+            "loaded_plugins": base_parsed["loaded_plugins"],
+            "plugin_load_counts": base_parsed["plugin_load_counts"],
+            "overlay_status": base_parsed["overlay_status"],
+        },
+        "luau_script_errors": luau_script_errors,
+        "faults": faults,
+        "warning_count": len(base_parsed["warnings"]),
+        "error_count": len(base_parsed["errors"]),
+        "recommendations": recommendations,
+        "matched_count": len(entries),
+        "entries": entries,
+    }
+
+
+def cmd_package_validate(args: argparse.Namespace) -> int:
+    report = validate_package_target_140(Path(args.path).expanduser(), strict=bool(args.strict))
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        status = "PASS" if report["ok"] else "FAIL"
+        print(f"VISE 1.4.0 Package Validation [{status}] ({report['kind']}): {report['path']}")
+        for e in report.get("errors", []):
+            print(f"  [ERROR] {e}")
+        for w in report.get("warnings", []):
+            print(f"  [WARN]  {w}")
+        if not report.get("errors") and not report.get("warnings"):
+            print("  No errors or warnings.")
+    return 0 if report["ok"] else 1
+
+
+def cmd_package_conflicts(args: argparse.Namespace) -> int:
+    raw_target = getattr(args, "target_opt", None) or getattr(args, "runner_dir", None)
+    packages_dir = Path(args.packages_dir).expanduser() if args.packages_dir else None
+    mods_dir = Path(args.mods_dir).expanduser() if args.mods_dir else None
+    if raw_target:
+        target_dir, _, _, _ = resolve_runner_dir(raw_target)
+        packages_dir = packages_dir or (target_dir / "packages")
+        mods_dir = mods_dir or (target_dir / "mods")
+    if packages_dir is None:
+        raise CliError("Provide a runner directory, --target, or --packages-dir.")
+    if mods_dir is None and (packages_dir.parent / "mods").is_dir():
+        mods_dir = packages_dir.parent / "mods"
+    report = check_package_conflicts_140(packages_dir=packages_dir, mods_dir=mods_dir)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        total = report["total_conflicts"]
+        print(f"VISE 1.4.0 Conflict Check: {'CLEAN (0 conflicts)' if total == 0 else f'{total} conflict(s)'}")
+        for c in report["override_conflicts"]:
+            print(f"  [override] {c['vfs_path']} -> winner: {c['winner']}")
+        for c in report["label_conflicts"]:
+            print(f"  [label:{c['language']}] {c['hash']} -> winner: {c['winner']}")
+        for c in report["modshop_conflicts"]:
+            print(f"  [modshop:{c['type']}] {c.get('id') or c.get('hash')} -> winner: {c['winner']}")
+        for c in report["plugin_conflicts"]:
+            print(f"  [plugin] {c['plugin']} -> winner: {c['winner']}")
+    return 0 if report["ok"] else 1
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    if args.log:
+        log_path = Path(args.log).expanduser()
+    else:
+        raw_target = getattr(args, "target_opt", None) or getattr(args, "runner_dir", None)
+        if not raw_target:
+            raise CliError("Provide a runner directory, --target, or --log PATH.")
+        target_dir, _, _, _ = resolve_runner_dir(raw_target)
+        log_path = target_dir / "vise.log"
+    report = parse_vise_log_diagnostics_140(
+        log_path,
+        min_level=args.level,
+        subsystem=args.subsystem,
+        grep=args.grep,
+        max_entries=args.limit,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        lc = report["level_counts"]
+        print(
+            f"VISE Structured Log Diagnostics ({report['path']}): "
+            f"{report['line_count']} lines | error={lc['error']} warn={lc['warn']} info={lc['info']}"
+        )
+        for e in report["entries"]:
+            print(f"  L{e['line']} [{e['level'].upper()}] [{e['subsystem']}] {e['message']}")
+        if report["recommendations"]:
+            print("Recommendations:")
+            for r in report["recommendations"]:
+                print(f"  - {r}")
+    return 0
+
+
 def cmd_pengvin(args: argparse.Namespace) -> int:
     """Print the native PengVIn launch line and refresh run-with-vise.sh when the core is present."""
     chosen = _optional_explicit_target(args)
@@ -11200,9 +12715,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_scaffold.add_argument("name", help="Lowercase mod/package ID slug (e.g. my_mod).")
     p_scaffold.add_argument(
         "--type",
-        choices=("luau", "package", "cpp"),
+        choices=("luau", "package", "cpp", "vfs-labels", "modshop-vehicle"),
         default="package",
-        help="Scaffold type: package (default, packages/<id>/), luau (standalone script), or cpp (CMake C++20 plugin).",
+        help=(
+            "Scaffold type: package (default, Luau packages/<id>/), vfs-labels (VFS overrides + labels/), "
+            "modshop-vehicle (.modshop.json add-on vehicle), luau (standalone script), or cpp (CMake C++20 plugin)."
+        ),
     )
     p_scaffold.add_argument(
         "--out",
@@ -11218,6 +12736,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--title",
         default=None,
         help="Display name for the mod (default: title-cased <name>).",
+    )
+    p_scaffold.add_argument(
+        "--with-types",
+        action="store_true",
+        help="Copy sdk/luau/vise.d.luau into types/vise.d.luau and wire .vscode/settings.json.",
     )
     p_scaffold.add_argument(
         "--force",
@@ -11416,6 +12939,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_mod_remove.add_argument("--target", required=True, help="Runner directory.")
     p_mod_remove.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_mod_remove.set_defaults(func=cmd_mod_remove)
+
+    # package (VISE 1.4.0 one-folder packages/<id>/ validation & conflict checks)
+    p_pkg = sub.add_parser(
+        "package",
+        help="Validate VISE 1.4.0 packages (vise.mod.json, .modshop.json, labels/) and check cross-package conflicts.",
+    )
+    pkg_sub = p_pkg.add_subparsers(dest="package_command", required=True)
+
+    p_pkg_val = pkg_sub.add_parser(
+        "validate",
+        help="Validate a 1.4.0 package folder, packages/ root, .modshop.json, or labels/ directory.",
+    )
+    p_pkg_val.add_argument("path", help="Target package dir, packages/ root, vise.mod.json, *.modshop.json, or labels/ path.")
+    p_pkg_val.add_argument("--strict", action="store_true", help="Treat warnings as validation failures.")
+    p_pkg_val.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_pkg_val.set_defaults(func=cmd_package_validate)
+
+    p_pkg_conf = pkg_sub.add_parser(
+        "conflicts",
+        help="Check overrides/, labels/, .modshop.json, and plugin conflicts across packages/ and loose mods/.",
+    )
+    p_pkg_conf.add_argument("runner_dir", nargs="?", default=None, help="Runner directory containing packages/ and mods/.")
+    p_pkg_conf.add_argument("--target", dest="target_opt", default=None, help="Runner directory override.")
+    p_pkg_conf.add_argument("--packages-dir", default=None, help="Explicit packages/ directory override.")
+    p_pkg_conf.add_argument("--mods-dir", default=None, help="Explicit loose mods/ directory override.")
+    p_pkg_conf.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_pkg_conf.set_defaults(func=cmd_package_conflicts)
+
+    # logs (structured 1.4.0 vise.log diagnostics parser)
+    p_logs = sub.add_parser(
+        "logs",
+        help="Parse vise.log into structured 1.4.0 diagnostics (startup, subsystems, faults, fix hints).",
+    )
+    p_logs.add_argument("runner_dir", nargs="?", default=None, help="Runner directory containing vise.log.")
+    p_logs.add_argument("--target", dest="target_opt", default=None, help="Runner directory override.")
+    p_logs.add_argument("--log", default=None, help="Explicit vise.log path.")
+    p_logs.add_argument("--level", choices=tuple(sorted(VALID_LOG_LEVELS, key=lambda l: ("trace", "debug", "info", "warn", "error").index(l))), default="trace", help="Minimum log level (default: trace).")
+    p_logs.add_argument("--subsystem", default=None, help="Subsystem substring filter (e.g. vise-vfs, vise-luau, modshop).")
+    p_logs.add_argument("--grep", default=None, help="Case-insensitive regex filter.")
+    p_logs.add_argument("--limit", type=int, default=200, help="Max matched entries (default: 200).")
+    p_logs.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_logs.set_defaults(func=cmd_logs)
 
     return parser
 
