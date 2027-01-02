@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 12
+#define VISE_ABI_MINOR 13
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -413,7 +413,14 @@ typedef struct vise_target_image_info_v1 {
  * the host session. Folder views are absolute paths without a trailing
  * separator. A view the host does not know is empty (data NULL, len 0).
  * features points at feature_count views, the "features" of the installed
- * vise-bundle.json (such as "packages"); it is NULL when the count is 0. */
+ * vise-bundle.json (such as "packages"); it is NULL when the count is 0.
+ *
+ * ABI 1.13 appends vfs_packages_dir: the package root vise-vfs reads
+ * packages/<id>/ files from (packages_dir in vise-vfs.ini; the same folder as
+ * packages_dir unless a player set it). A plugin that writes a package for
+ * vise-vfs to serve writes it there. The host accepts size >=
+ * VISE_HOST_INFO_V1_V112_SIZE, fills only what fits and sets size to what it
+ * filled, so check size >= VISE_HOST_INFO_V1_VFS_SIZE before reading it. */
 typedef struct vise_host_info_v1 {
     uint32_t size;                  /* Caller sets sizeof(vise_host_info_v1) */
     uint32_t reserved;              /* Must be 0 */
@@ -428,7 +435,14 @@ typedef struct vise_host_info_v1 {
     vise_str_view_t profiles_dir;   /* Build profiles (profiles_dir in vise.ini) */
     const vise_str_view_t *features;
     size_t feature_count;
+    /* ABI 1.13: present when size >= VISE_HOST_INFO_V1_VFS_SIZE. */
+    vise_str_view_t vfs_packages_dir; /* Package root vise-vfs reads (packages_dir in vise-vfs.ini) */
 } vise_host_info_v1;
+
+/* ABI 1.12 callers keep their prefix, up to feature_count. */
+#define VISE_HOST_INFO_V1_V112_SIZE (offsetof(vise_host_info_v1, vfs_packages_dir))
+#define VISE_HOST_INFO_V1_VFS_SIZE \
+    (offsetof(vise_host_info_v1, vfs_packages_dir) + sizeof(vise_str_view_t))
 
 /*
  * Size-tagged host vtable. Always check size, abi_major, and abi_minor
