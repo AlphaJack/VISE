@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Texture List of Stock Models under New Keys (`plugins/vise-vfs/`):** a `.zft`, `.zdr` or `.zdd` in `entries/entries.json` is served with a `<file>.like` sidecar naming `from`, so it takes its donor's texture list as a new asset; an optional `like` names another donor (by name or `0x` key) or `false` for none.
 - **Own Body for Register Clones (`plugins/vise-vfs/`):** a `register` clone in `tables.json` takes `body` (`omit`, `clear_slots`, `clear_visuals`): the donor's body visual and body part are copied under the new vehicle, listed attachments taken off, one appearance kept and the presets that choose the body rewritten, with cleared choices set to nothing.
+- **Host Folders, Version & Features for Plugins (`sdk/`, `core/`, `adapters/linux_preload/`, ABI 1.12):** appends `host_info` to `vise_host_api_v1` (`"host_info"` capability). It fills `vise_host_info_v1` with the runner root, the title's folder, `vise.ini`, the plugins, scripts, packages, mods and profiles folders VISE uses, the VISE release and the `features` list of the installed `vise-bundle.json`, so plugins no longer read `vise.ini`, guess the package root or search for the title's folder. `vise::Host::host_info()` and `vise::Host::has_feature()` wrap it, and the core exports `vise_core_get_host_info_v1` for `vise_plugin_start_early`, which has no host table. Older plugins are unaffected.
 
 ### Changed
 

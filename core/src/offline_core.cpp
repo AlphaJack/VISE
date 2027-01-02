@@ -406,6 +406,27 @@ const vise::core::LogHistory* Core::log_history() const noexcept
     return log_history_.load(std::memory_order_acquire);
 }
 
+bool Core::set_host_info(vise::core::HostInfo info)
+{
+    // Plugins keep views into the strings, so they only change while no plugin exists.
+    if (plugin_objects_.load(std::memory_order_acquire) != 0u)
+        return false;
+    has_host_info_.store(false, std::memory_order_release);
+    try {
+        host_info_ = std::make_unique<const vise::core::PublishedHostInfo>(std::move(info));
+    } catch (...) {
+        host_info_.reset();
+        return false;
+    }
+    has_host_info_.store(true, std::memory_order_release);
+    return true;
+}
+
+bool Core::has_host_info() const noexcept
+{
+    return has_host_info_.load(std::memory_order_acquire);
+}
+
 bool Core::natives_enabled() const noexcept
 {
     return native_registry_ != nullptr;
@@ -2179,7 +2200,7 @@ Core::Plugin::Plugin(Core& core) noexcept
            register_hud, unregister_hud, register_key, unregister_key,
            register_pause_entry, unregister_pause_entry,
            set_pause_page_active, return_to_pause_entry,
-           register_hook, unregister_hook, read_log}
+           register_hook, unregister_hook, read_log, host_info}
 {
     core_.plugin_objects_.fetch_add(1u, std::memory_order_acq_rel);
 }
@@ -2428,7 +2449,8 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       (plugin.core_.has_target_image() && capability == "target_image") ||
                       (plugin.core_.pause_menu_enabled() && capability == "pause_menu") ||
                       (plugin.core_.hooks_enabled() && capability == "hooks") ||
-                      (plugin.core_.log_history() != nullptr && capability == "log_read"));
+                      (plugin.core_.log_history() != nullptr && capability == "log_read") ||
+                      (plugin.core_.has_host_info() && capability == "host_info"));
     return VISE_OK;
 }
 
@@ -2449,6 +2471,18 @@ vise_status_t VISE_CALL Core::Plugin::read_log(void* ctx, uint64_t after_sequenc
     const uint64_t last = history->read(after_sequence, callback, user);
     if (out_last_sequence)
         *out_last_sequence = last;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::host_info(void* ctx, vise_host_info_v1* out_info) noexcept
+{
+    if (!ctx || !out_info || out_info->size < sizeof(vise_host_info_v1))
+        return VISE_ERR_INVALID_ARG;
+    const auto& plugin = *static_cast<const Plugin*>(ctx);
+    if (plugin.state_ == State::stopped || !plugin.core_.has_host_info())
+        return VISE_ERR_UNAVAILABLE;
+
+    vise::core::fill_host_info(*plugin.core_.host_info_, out_info);
     return VISE_OK;
 }
 

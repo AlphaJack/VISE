@@ -4,6 +4,7 @@
 #include <vise/entry_hook.hpp>
 #include <vise/fault_guard.hpp>
 #include <vise/fiber_scheduler.hpp>
+#include <vise/host_info.hpp>
 #include <vise/log_history.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/perf_budget.hpp>
@@ -13,6 +14,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -134,6 +136,12 @@ public:
     // not supported: set_log_history ignores the call then and returns false.
     bool set_log_history(const vise::core::LogHistory* history) noexcept;
     const vise::core::LogHistory* log_history() const noexcept;
+
+    // Folders, version and features exposed via ABI 1.12 ("host_info" capability,
+    // host->host_info). Plugins keep borrowed views into it, so it can only be set
+    // while no plugin exists: set_host_info ignores the call then and returns false.
+    bool set_host_info(vise::core::HostInfo info);
+    bool has_host_info() const noexcept;
 
     // Menu/UI input capture state exposed via ABI 1.2 (host->is_menu_open).
     void set_menu_open(bool open) noexcept;
@@ -338,6 +346,7 @@ public:
         static vise_status_t VISE_CALL unregister_hook(void*, vise_handle_t) noexcept;
         static vise_status_t VISE_CALL read_log(void*, uint64_t, vise_log_line_fn, void*,
                                                 uint64_t*) noexcept;
+        static vise_status_t VISE_CALL host_info(void*, vise_host_info_v1*) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -581,6 +590,8 @@ private:
     const vise::core::NativeRegistry* native_registry_ = nullptr;
     std::atomic<const vise::core::LogHistory*> log_history_{nullptr};
     std::atomic<std::size_t> plugin_objects_{0}; // Live Plugin objects; see set_log_history.
+    std::unique_ptr<const vise::core::PublishedHostInfo> host_info_{};
+    std::atomic<bool> has_host_info_{false};
     std::atomic<bool> overlay_enabled_{false};
     bool lifecycle_active_ = false;
     bool dispatching_ = false;

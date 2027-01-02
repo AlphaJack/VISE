@@ -6,8 +6,10 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -3181,6 +3183,162 @@ bool callback_capacity_limits()
     first.stop();
     return true;
 }
+std::string_view info_text(vise_str_view_t view)
+{
+    return view.data ? std::string_view(view.data, view.len) : std::string_view{};
+}
+
+vise_host_info_v1 init_host_info{};
+vise_status_t init_host_info_status = VISE_ERR_INTERNAL;
+
+vise_status_t VISE_CALL init_info_reader(const vise_host_api_v1* host, vise_plugin_info_v1* info)
+{
+    // The information is there during init, before the plugin is running.
+    first_api = host;
+    init_host_info = {};
+    init_host_info.size = sizeof(init_host_info);
+    init_host_info_status = host->host_info(host->ctx, &init_host_info);
+    return vise::fill_info(info, "info-reader", "1", "test");
+}
+
+bool abi_112_host_info()
+{
+    static_assert(offsetof(vise_host_api_v1, host_info) ==
+                  offsetof(vise_host_api_v1, read_log) + sizeof(void*));
+
+    // 1. Without information the capability is absent and calls are refused.
+    {
+        Core core;
+        CHECK(!core.has_host_info());
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        CHECK(!api.has_capability("host_info"));
+        vise_host_info_v1 info{};
+        info.size = sizeof(info);
+        CHECK(api.host_info(&info) == VISE_ERR_UNAVAILABLE);
+        CHECK(!api.has_feature("packages"));
+        CHECK(api.host_info(nullptr) == VISE_ERR_INVALID_ARG);
+    }
+
+    // 2. What the host set is readable from init on, with stable views.
+    {
+        Core core;
+        vise::core::HostInfo set;
+        set.version = "1.3.0";
+        set.runner_root = "/games/runner";
+        set.game_dir = "/games/title";
+        set.config_file = "/games/runner/vise.ini";
+        set.plugins_dir = "/games/runner/plugins";
+        set.scripts_dir = "/games/runner/scripts";
+        set.packages_dir = "/games/runner/packages";
+        set.mods_dir = "/games/runner/mods";
+        set.profiles_dir = "/games/runner/profiles";
+        set.features = {"packages", "byte_ranges"};
+        CHECK(core.set_host_info(set));
+        CHECK(core.has_host_info());
+
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_info_reader) == VISE_OK);
+        CHECK(init_host_info_status == VISE_OK);
+        CHECK(init_host_info.size == sizeof(vise_host_info_v1));
+        CHECK(info_text(init_host_info.version) == "1.3.0");
+        CHECK(info_text(init_host_info.packages_dir) == "/games/runner/packages");
+        CHECK(init_host_info.feature_count == 2u && init_host_info.features != nullptr);
+        CHECK(info_text(init_host_info.features[1]) == "byte_ranges");
+
+        const vise::Host api(first_api);
+        CHECK(api.has_capability("host_info"));
+        vise_host_info_v1 info{};
+        CHECK(api.host_info(&info) == VISE_OK); // size 0 is filled in by the wrapper
+        CHECK(info_text(info.runner_root) == "/games/runner");
+        CHECK(info_text(info.game_dir) == "/games/title");
+        CHECK(info_text(info.config_file) == "/games/runner/vise.ini");
+        CHECK(info_text(info.plugins_dir) == "/games/runner/plugins");
+        CHECK(info_text(info.scripts_dir) == "/games/runner/scripts");
+        CHECK(info_text(info.mods_dir) == "/games/runner/mods");
+        CHECK(info_text(info.profiles_dir) == "/games/runner/profiles");
+        CHECK(info.version.data == init_host_info.version.data);
+        CHECK(info.features == init_host_info.features);
+        CHECK(api.has_feature("packages") && api.has_feature("byte_ranges"));
+        CHECK(!api.has_feature("pack") && !api.has_feature(""));
+
+        vise_host_info_v1 small{};
+        small.size = sizeof(small) - 1u;
+        CHECK(first_api->host_info(first_api->ctx, &small) == VISE_ERR_INVALID_ARG);
+        CHECK(first_api->host_info(nullptr, &info) == VISE_ERR_INVALID_ARG);
+
+        // It cannot change while a plugin may hold views into it.
+        CHECK(!core.set_host_info({}));
+        CHECK(api.host_info(&info) == VISE_OK && info_text(info.version) == "1.3.0");
+
+        plugin.stop();
+        CHECK(api.host_info(&info) == VISE_ERR_UNAVAILABLE);
+    }
+
+    // 3. Unknown values are empty views; no features is a null list.
+    {
+        Core core;
+        vise::core::HostInfo set;
+        set.runner_root = "/r";
+        CHECK(core.set_host_info(set));
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        vise_host_info_v1 info{};
+        info.size = sizeof(info);
+        CHECK(vise::Host(first_api).host_info(&info) == VISE_OK);
+        CHECK(info.version.data == nullptr && info.version.len == 0u);
+        CHECK(info.game_dir.data == nullptr && info.game_dir.len == 0u);
+        CHECK(info.features == nullptr && info.feature_count == 0u);
+        CHECK(info_text(info.runner_root) == "/r");
+    }
+
+    // 4. vise-bundle.json: top-level version and features only, plain values.
+    {
+        const auto manifest = vise::core::parse_bundle_manifest(R"({
+  "schema": "vise.bundle_manifest.v1",
+  "nested": {"version": "9.9.9", "features": ["nested"]},
+  "version": "1.3.0",
+  "abi": "1.12",
+  "features": [ "packages","byte_ranges" , "packages", "bad\\escape", "", "needs" ],
+  "bundled_plugins": ["plugins/hello.asi"]
+})");
+        CHECK(manifest.version == "1.3.0");
+        CHECK(manifest.features.size() == 3u);
+        CHECK(manifest.features[0] == "packages" && manifest.features[1] == "byte_ranges" &&
+              manifest.features[2] == "needs");
+    }
+    {
+        const auto manifest = vise::core::parse_bundle_manifest(
+            R"({"version":"0.3.1","platform":"linux-x64"})");
+        CHECK(manifest.version == "0.3.1" && manifest.features.empty());
+        CHECK(vise::core::parse_bundle_manifest("").version.empty());
+        CHECK(vise::core::parse_bundle_manifest(R"({"features": [)").features.empty());
+        CHECK(vise::core::parse_bundle_manifest(R"({"features":)").features.empty());
+        const auto quoted = vise::core::parse_bundle_manifest(R"({"features":["bad\"name","packages"]})");
+        CHECK(quoted.features.size() == 1u && quoted.features[0] == "packages");
+        CHECK(vise::core::parse_bundle_manifest(R"({"version": 3})").version.empty());
+        const auto missing = vise::core::read_bundle_manifest("missing/vise-bundle.json");
+        CHECK(missing.version.empty() && missing.features.empty());
+    }
+
+    // 5. Folders are normal absolute paths without a trailing separator.
+    {
+        const std::filesystem::path root = std::filesystem::current_path();
+        const std::string text = vise::core::host_folder_utf8(root / "plugins" / "");
+        const std::string expected = vise::core::host_folder_utf8(root / "plugins");
+        CHECK(!text.empty() && text == expected);
+        CHECK(text.back() != '/' && text.back() != '\\');
+        CHECK(vise::core::host_folder_utf8(root / "scripts" / ".." / "packages") ==
+              vise::core::host_folder_utf8(root / "packages"));
+        CHECK(vise::core::host_folder_utf8({}).empty());
+        CHECK(vise::core::host_file_utf8(root / "plugins" / "", "vise.ini") ==
+              vise::core::host_folder_utf8(root / "plugins") + static_cast<char>(std::filesystem::path::preferred_separator) +
+                  "vise.ini");
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -3223,10 +3381,13 @@ int main(int argc, char** argv)
     if (scenario == "log_read_abi")
         return abi_16_log_read() ? 0 : 1;
 
+    if (scenario == "host_info_abi")
+        return abi_112_host_info() ? 0 : 1;
+
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "
-        "ui_overlay, natives_abi, events_abi, sdk_14, callback_drain, pause_menu_abi, or "
-        "log_read_abi\n",
+        "ui_overlay, natives_abi, events_abi, sdk_14, callback_drain, pause_menu_abi, "
+        "log_read_abi, or host_info_abi\n",
         stderr);
     return 2;
 }
