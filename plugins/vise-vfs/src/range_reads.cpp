@@ -1176,6 +1176,21 @@ std::string install_ds_hooks(std::uintptr_t title_base) {
     if (g_ds_hooks.load(std::memory_order_acquire)) {
         return {};
     }
+    {
+        wchar_t exe_buf[MAX_PATH]{};
+        const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+        if (exe_len > 0u && exe_len < MAX_PATH) {
+            const wchar_t* base = exe_buf;
+            for (const wchar_t* p = exe_buf; *p != L'\0'; ++p) {
+                if (*p == L'\\' || *p == L'/') {
+                    base = p + 1;
+                }
+            }
+            if (_wcsnicmp(base, L"enginehook", 10u) == 0) {
+                return "EngineHook has no callable DirectStorage factory (DStorageGetFactory traps)";
+            }
+        }
+    }
     if (!pin_self()) {
         return "could not keep vise-vfs loaded";
     }

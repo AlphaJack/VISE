@@ -489,9 +489,9 @@ namespace detail {
     }
 
     // Longer names first so "victorybogdy" is not reported as "victory" or "bogdy".
-    for (const char* runner : {"victorybogdy", "oceandrive", "cointosser", "kittygasm",
+    for (const char* runner : {"victorybogdy", "oceandrive", "cointosser", "enginehook", "kittygasm",
                                "kelvaroq", "scarlett", "fidelity", "hustler",
-                               "victory", "pengvin", "suspect", "tequila", "gimzzy", "minixs",
+                               "victory", "wingvin", "pengvin", "suspect", "tequila", "gimzzy", "minixs",
                                "darner", "thanos", "coroq", "vodka", "dilih", "bogdy",
                                "jaxe", "nerr", "vice"}) {
         const std::string_view token(runner);
@@ -517,7 +517,7 @@ namespace detail {
     }
     // Embedded in a compound module or folder (BogdyMenu.asi, PengVIn, notpengvin).
     // "victory" is intentionally not a substring: "revictory" must stay active.
-    for (const char* embedded : {"victorybogdy", "bogdy", "tequila", "pengvin"}) {
+    for (const char* embedded : {"victorybogdy", "bogdy", "tequila", "wingvin", "pengvin", "enginehook"}) {
         if (stem.find(embedded) != std::string_view::npos) {
             return embedded;
         }

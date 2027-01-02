@@ -675,6 +675,24 @@ bool runner_verifies_hal_iat() noexcept {
     return GetModuleHandleW(L"larp_hal.dll") != nullptr;
 }
 
+// EngineHook serves the game's reads at the game's own calls and leaves DStorageGetFactory
+// as a trap that ends the process ("STRICT STOP ... DStorageGetFactory"). Never call or
+// hook that import when hosted by enginehook.exe.
+bool host_is_enginehook() noexcept {
+    wchar_t path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (len == 0u || len >= MAX_PATH) {
+        return false;
+    }
+    const wchar_t* base = path;
+    for (const wchar_t* p = path; *p != L'\0'; ++p) {
+        if (*p == L'\\' || *p == L'/') {
+            base = p + 1;
+        }
+    }
+    return _wcsnicmp(base, L"enginehook", 10u) == 0;
+}
+
 void** factory_slot() { return reinterpret_cast<void**>(g_game + kGetFactoryIatRva); }
 
 bool hook_queue_vtable_locked(void** qm) {
@@ -786,6 +804,9 @@ std::string install_ds_hooks_with(GetFactoryFn get_factory) {
 }
 
 std::string install_ds_hooks() {
+    if (host_is_enginehook()) {
+        return "EngineHook has no callable DirectStorage factory (DStorageGetFactory traps)";
+    }
     void** const iat = factory_slot();
     if (!readable_ptr(iat, sizeof(void*), false)) {
         return "the game's DirectStorage import is not readable";
@@ -875,6 +896,9 @@ void disarm_iat_hook_locked() {
 }
 
 std::string install_before_game() {
+    if (host_is_enginehook()) {
+        return "EngineHook has no callable DirectStorage factory (DStorageGetFactory traps)";
+    }
     const auto wait = [](int ms) {
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         return !g_stop.load(std::memory_order_acquire);
@@ -1863,8 +1887,9 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
         log_line("game folder: " + narrow(game_root.wstring()));
         // Arm the DStorageGetFactory IAT hook synchronously BEFORE spawning staging/worker
         // so the game's first DirectStorage call cannot beat us — unless the runner reads
-        // pools directly or verifies its HAL IAT slots on startup (LMB 0.9.1+).
-        if (!hook_runner_files(base_dir) && !runner_verifies_hal_iat()) {
+        // pools directly, verifies its HAL IAT slots on startup (LMB 0.9.1+), or traps
+        // DStorageGetFactory (EngineHook).
+        if (!hook_runner_files(base_dir) && !runner_verifies_hal_iat() && !host_is_enginehook()) {
             std::string arm_err;
             (void)try_arm_iat_hook_now(arm_err);
         }

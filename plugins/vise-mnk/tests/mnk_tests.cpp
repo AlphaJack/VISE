@@ -1146,14 +1146,22 @@ void test_modern_native_runners_and_standby_hooks() {
         false, NativeMnkRunnerProbe{"BogdyMenu.asi", false, false}, &reason));
     EXPECT(reason_is(reason, "bogdy"));
 
-    // Tequila, NERR, PengVIn, including version and case variants.
+    // Tequila, NERR, PengVIn, WingVIn, EngineHook, including version and case variants.
     for (const char* exe : {"tequila.exe", "Tequila-2.exe", "tequila_v3.exe",
                             "nerr.exe", "NERR_v3.exe", "nerr2.exe",
+                            "WingVIn.exe", "wingvin-0.1.23.exe",
+                            "enginehook.exe", "EngineHook-3.5.1.exe",
                             "PengVIn.exe", "pengvin-linux", "PENGVIN.EXE"}) {
         EXPECT(vise_mnk::should_auto_standby_for_native_runner(
             false, NativeMnkRunnerProbe{exe, false, false}, &reason));
         EXPECT(reason != nullptr);
     }
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"WingVIn.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "wingvin"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"enginehook.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "enginehook"));
     EXPECT(vise_mnk::should_auto_standby_for_native_runner(
         false, NativeMnkRunnerProbe{"tequila.exe", false, false}, &reason));
     EXPECT(reason_is(reason, "tequila"));

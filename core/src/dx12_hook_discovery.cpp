@@ -454,6 +454,10 @@ constexpr const wchar_t* kFrameGenSubdirs[] = {
     L"nvidia",
     L"ngx",
     L"_nvngx",
+    L"xess",
+    L"dlss",
+    L"fsr",
+    L"upscalers",
 };
 
 constexpr LONG kFrameGenSharedMagic = 0x56474631L; // 'VFG1'
