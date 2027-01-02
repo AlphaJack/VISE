@@ -2839,8 +2839,8 @@ void test_load_tints() {
     std::filesystem::remove_all(root, ec);
 }
 
-// Untyped entries of common.rpf replaced whole (`replace`): parsed, checked against the stock
-// entry and given in the report only when the rebuilt common.rpf is asked for.
+// Untyped entries of common.rpf and audio.rpf replaced whole (`replace`): parsed, checked
+// against the stock entry and given in the report only when the rebuilt archives are asked for.
 void test_load_replace() {
     const auto parse = [](std::string_view body) {
         return tmg::parse_manifest(std::string(R"({"schema":"vise.table_merge.v1","replace":)") + std::string(body) +
@@ -2849,10 +2849,19 @@ void test_load_replace() {
     const tmg::ParseResult ok =
         parse(R"([{"entry":"0x00000000000000a1","file":"Common.rpf","data":"a.xml","note":"n"}])");
     check(ok.ok && ok.manifest.replaces.size() == 1u && ok.manifest.replaces[0].entry == 0xa1u &&
-              ok.manifest.replaces[0].data == "a.xml",
+              ok.manifest.replaces[0].file == "common.rpf" && ok.manifest.replaces[0].data == "a.xml",
           "replace parsed, the archive named in any case");
     check(!parse(R"([{"entry":"0x00000000000000a1","file":"data.rpf","data":"a.xml"}])").ok,
-          "replace: common.rpf only");
+          "replace: common.rpf or audio.rpf only");
+    const tmg::ParseResult audio = parse(R"([{"entry":"0x247939e0c7e03c72","file":"AUDIO.rpf","data":"a.txt"},
+                                             {"entry":"0x00000000000000a1","file":"audio.rpf","data":"b.txt"},
+                                             {"entry":"0x00000000000000a1","file":"common.rpf","data":"c.xml"}])");
+    check(audio.ok && audio.manifest.replaces.size() == 3u && audio.manifest.replaces[0].file == "audio.rpf" &&
+              audio.manifest.replaces[1].file == "audio.rpf" && audio.manifest.replaces[2].file == "common.rpf",
+          "replace: audio.rpf in any case, the tints list's key outside common.rpf, one key in both archives");
+    check(!parse(R"([{"entry":"0x00000000000000a1","file":"audio.rpf","data":"a.txt"},
+                     {"entry":"0x00000000000000A1","file":"Audio.rpf","data":"b.txt"}])").ok,
+          "replace: an entry once per archive per manifest");
     check(!parse(R"([{"entry":"0x247939e0c7e03c72","file":"common.rpf","data":"a.xml"}])").ok,
           "replace: not the tints list");
     check(!parse(R"([{"entry":"tints","file":"common.rpf","data":"a.xml"}])").ok, "replace: a key, not a table name");
@@ -2867,6 +2876,11 @@ void test_load_replace() {
 
     const auto root = make_root("replace");
     const tmg::StockReader reader = [](const tmg::StockRef& ref, Bytes& loose, std::string& ext, std::string& why) {
+        if (ref.file == "audio.rpf" && ref.nested == 0u && ref.entry == 0xa1u) {
+            loose = text("BaseCommon:game_common:GameObjects\n");
+            ext.clear();
+            return true;
+        }
         if (ref.file != "common.rpf" || ref.nested != 0u) {
             why = "not common.rpf";
             return false;
@@ -2889,10 +2903,12 @@ void test_load_replace() {
         {"entry":"0x00000000000000a1","file":"common.rpf","data":"a.xml"},
         {"entry":"0x00000000000000b2","file":"common.rpf","data":"b.bin"},
         {"entry":"0x00000000000000c3","file":"common.rpf","data":"c.xml"},
-        {"entry":"0x00000000000000d4","file":"common.rpf","data":"missing.xml"}]})");
+        {"entry":"0x00000000000000d4","file":"common.rpf","data":"missing.xml"},
+        {"entry":"0x00000000000000a1","file":"audio.rpf","data":"names.txt"}]})");
     write_text(a / "a.xml", "<a>a longer list than the stock one</a>");
     write_text(a / "b.bin", "bytes");
     write_text(a / "c.xml", "<c/>");
+    write_text(a / "names.txt", "BaseCommon:game_common:GameObjects\nBaseCommon:my_sounds:GameObjects\n");
     const auto b = root / "packages" / "bbb" / "tables";
     write_text(b / "tables.json", R"({"schema":"vise.table_merge.v1","replace":[
         {"entry":"0x00000000000000a1","file":"common.rpf","data":"a.xml"}]})");
@@ -2901,7 +2917,7 @@ void test_load_replace() {
 
     tmg::LoadReport off;
     const auto none = tmg::load(order, reader, off);
-    check(none.empty() && off.replaced.empty() && off.skipped == 5u && off.bad_manifests == 0u,
+    check(none.empty() && off.replaced.empty() && off.skipped == 6u && off.bad_manifests == 0u,
           "replaced entries skipped unless the rebuilt common.rpf is asked for");
 
     tmg::LoadReport on;
@@ -2909,17 +2925,26 @@ void test_load_replace() {
     for (const std::string& line : on.messages) {
         std::printf("  note: %s\n", line.c_str());
     }
-    check(built.empty() && !on.tints && on.replaced.size() == 1u, "one entry replaced, not served as an entry");
-    if (on.replaced.size() == 1u) {
+    check(built.empty() && !on.tints && on.replaced.size() == 2u, "two entries replaced, not served as entries");
+    if (on.replaced.size() == 2u) {
         const tmg::ReplacedEntry& r = on.replaced[0];
-        check(r.entry == 0xa1u && r.package == "aaa" && r.bytes == text("<a>a longer list than the stock one</a>"),
+        check(r.entry == 0xa1u && r.file == "common.rpf" && r.package == "aaa" &&
+                  r.bytes == text("<a>a longer list than the stock one</a>"),
               "the earlier package keeps an entry two replace, whatever its size");
+        const tmg::ReplacedEntry& n = on.replaced[1];
+        check(n.entry == 0xa1u && n.file == "audio.rpf" && n.package == "aaa" &&
+                  n.bytes == text("BaseCommon:game_common:GameObjects\nBaseCommon:my_sounds:GameObjects\n") &&
+                  n.label.find("audio.rpf/0x00000000000000a1") != std::string::npos,
+              "an untyped audio.rpf entry with the key of a common.rpf one replaced too, for audio.rpf");
     }
     const auto noted = [&on](std::string_view what) {
         return std::any_of(on.messages.begin(), on.messages.end(),
                            [what](const std::string& m) { return m.find(what) != std::string::npos; });
     };
-    check(on.applied == 1u && on.skipped == 4u && noted("replaced by aaa already") && noted(".zmt entry") &&
+    check(std::any_of(on.built.begin(), on.built.end(),
+                      [](const std::string& m) { return m.find("in the rebuilt audio.rpf") != std::string::npos; }),
+          "an audio.rpf entry goes in the rebuilt audio.rpf");
+    check(on.applied == 2u && on.skipped == 4u && noted("replaced by aaa already") && noted(".zmt entry") &&
               noted("no such entry") && noted("missing.xml"),
           "a duplicate, a typed entry, a missing entry and a missing file skipped, each with a line");
 
