@@ -17186,6 +17186,440 @@ bool exports_tests()
     return true;
 }
 
+// vise.state + vise.hotreload: automatic per-script hot-reload state preservation.
+bool hotreload_state_tests()
+{
+    const auto has_error = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.errors)
+            if (line.find(needle) != std::string::npos)
+                return true;
+        return false;
+    };
+    const auto has_info = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.infos)
+            if (line == needle)
+                return true;
+        return false;
+    };
+
+    // Part 1: vise.state mutability, vise.hotreload.preserve/forget/clear/keys/is_reloading/generation,
+    // falsy values (false, 0, ""), default values, nested mutation, shared refs, cycles, buffers.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            assert(type(vise.state) == "table")
+            assert(not pcall(function() vise.state = nil end))
+            assert(not pcall(function() vise.hotreload = nil end))
+            assert(not pcall(function() vise.hotreload.preserve = nil end))
+            assert(not pcall(vise.hotreload.preserve, "", function() return 1 end))
+            assert(not pcall(vise.hotreload.preserve, 123, function() return 1 end))
+            assert(vise.hotreload.is_reloading() == false)
+            assert(vise.hotreload.generation() == 0)
+
+            local init_calls = 0
+            local hud = vise.hotreload.preserve("hud", function()
+                init_calls += 1
+                return { score = 10, nested = { hits = 1 } }
+            end)
+            assert(init_calls == 1 and hud.score == 10)
+            -- Calling preserve again returns the same table without re-invoking init_fn.
+            local hud_again = vise.hotreload.preserve("hud", function()
+                init_calls += 1
+                return { score = 999 }
+            end)
+            assert(init_calls == 1 and rawequal(hud, hud_again))
+            hud.score += 5
+            hud.nested.hits += 2
+
+            -- Falsy values must be preserved and must NOT re-trigger init_fn.
+            local flag = vise.hotreload.preserve("flag", function() return false end)
+            assert(flag == false)
+            local zero = vise.hotreload.preserve("zero", 0)
+            assert(zero == 0)
+            local auto_tbl = vise.hotreload.preserve("auto")
+            assert(type(auto_tbl) == "table")
+            auto_tbl.tag = "ok"
+
+            -- Direct vise.state assignment with shared table, cycle, and buffer.
+            local shared = { label = "s" }
+            local graph = { a = shared, b = shared, buf = buffer.fromstring("hi\0!") }
+            graph.self = graph
+            vise.state.graph = graph
+            vise.state.temp = "drop_me"
+
+            local keys = vise.hotreload.keys()
+            assert(#keys == 6)
+            for i = 2, #keys do assert(keys[i - 1] < keys[i]) end
+            assert(vise.hotreload.forget("temp") == true)
+            assert(vise.hotreload.forget("temp") == false)
+            assert(vise.state.temp == nil)
+
+            vise.log("v1_ok")
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.logs.last_info() == "v1_ok");
+
+        // Reload 1: verify every preserved value survived and nested tables stay mutable.
+        CHECK(host.queue(R"(
+            assert(vise.hotreload.is_reloading() == true)
+            assert(vise.hotreload.generation() == 1)
+
+            local hud = vise.hotreload.preserve("hud", function()
+                error("init_fn must not run when key survived")
+            end)
+            assert(hud.score == 15 and hud.nested.hits == 3)
+            hud.score += 1
+            hud.nested.hits += 1
+
+            local flag = vise.hotreload.preserve("flag", function()
+                error("falsy false must not re-run init_fn")
+            end)
+            assert(flag == false)
+            local zero = vise.hotreload.preserve("zero", function()
+                error("zero must not re-run init_fn")
+            end)
+            assert(zero == 0)
+            assert(vise.hotreload.preserve("auto").tag == "ok")
+            assert(vise.state.temp == nil)
+
+            local g = vise.state.graph
+            assert(type(g) == "table" and rawequal(g.a, g.b) and g.a.label == "s")
+            assert(rawequal(g.self, g))
+            assert(buffer.tostring(g.buf) == "hi\0!")
+
+            -- Verify generation stays 1 inside on_tick after init finishes.
+            local tick_checked = false
+            vise.on_tick(function()
+                if tick_checked then return end
+                tick_checked = true
+                assert(vise.hotreload.is_reloading() == true)
+                assert(vise.hotreload.generation() == 1)
+                vise.state.from_tick = 77
+                vise.log("v2_tick_ok")
+            end)
+            vise.log("v2_ok")
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "v2_ok"));
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "v2_tick_ok");
+
+        // Reload 2: verify failed candidate leaves live state intact, then next reload sees it
+        // and verify vise.hotreload.clear() empties vise.state in place.
+        CHECK(host.queue("local broken = (\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 1);
+
+        CHECK(host.queue(R"(
+            assert(vise.hotreload.generation() == 2)
+            assert(vise.state.hud.score == 16 and vise.state.hud.nested.hits == 4)
+            assert(vise.state.from_tick == 77)
+            local ref = vise.state
+            vise.hotreload.clear()
+            assert(#vise.hotreload.keys() == 0)
+            assert(ref.from_tick == nil and ref.hud == nil)
+            vise.log("v3_cleared")
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "v3_cleared");
+        CHECK(host.logs.reload_failures == 1 && host.logs.tick_failures == 0);
+        host.plugin.stop();
+    }
+
+    // Part 2: Non-serializable value in vise.state logs cleanly and does not crash or block reload;
+    // vise.hot.keep/take operates independently alongside vise.state.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            vise.state.ok = 1
+            vise.state.bad_cb = function() end
+            vise.hot.keep(function() return { manual = 42 } end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.queue(R"(
+            assert(vise.hotreload.is_reloading() == true)
+            assert(vise.state.ok == nil and vise.state.bad_cb == nil)
+            local manual = vise.hot.take()
+            assert(type(manual) == "table" and manual.manual == 42)
+            vise.log("independent_ok")
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "independent_ok");
+        CHECK(has_error(host.logs, "Luau preserved state not kept"));
+        CHECK(has_error(host.logs, "cannot keep a function (at state.bad_cb)"));
+        CHECK(host.logs.reload_failures == 0);
+        host.plugin.stop();
+    }
+
+    // Part 3: Watched directory hot-reload persistence + unload/removal cleanup + clean fresh start.
+    {
+        TempDir dir("hotreload-state-watch");
+        CHECK(!dir.path.empty());
+        const std::string script_body = R"(
+            local s = vise.hotreload.preserve("counter", function() return { n = 0 } end)
+            s.n += 1
+            vise.log("n=" .. tostring(s.n) .. ",gen=" .. tostring(vise.hotreload.generation()))
+        )";
+        CHECK(dir.write("counter.luau", script_body + "-- v1\n"));
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
+
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "n=1,gen=0");
+
+        CHECK(dir.write("counter.luau", script_body + "-- v2\n"));
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "n=2,gen=1");
+
+        CHECK(dir.write("counter.luau", script_body + "-- v3\n"));
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "n=3,gen=2");
+
+        // Removing the script cleans up all state without leaking or crashing.
+        CHECK(std::filesystem::remove(dir.path / "counter.luau"));
+        CHECK(poll() && poll());
+
+        // Re-adding the script starts completely fresh (generation 0, n = 1).
+        CHECK(dir.write("counter.luau", script_body + "-- fresh\n"));
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "n=1,gen=0");
+        CHECK(host.logs.reload_failures == 0 && host.logs.errors.empty());
+        host.plugin.stop();
+    }
+    return true;
+}
+
+// vise.services: versioned cross-mod service registry with proxy tables, on_ready, and cleanup.
+bool services_tests()
+{
+    const auto has_error = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.errors)
+            if (line.find(needle) != std::string::npos)
+                return true;
+        return false;
+    };
+    const auto has_info = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.infos)
+            if (line == needle)
+                return true;
+        return false;
+    };
+    const auto info_count = [](const Logs& logs, std::string_view needle) {
+        return std::count(logs.infos.begin(), logs.infos.end(), needle);
+    };
+
+    TempDir dir("services");
+    CHECK(!dir.path.empty());
+
+    // Early consumer (alphabetically BEFORE provider.luau): tests on_ready firing when provider loads later.
+    CHECK(dir.write("a_early.luau", R"(
+        local cached = nil
+        vise.services.on_ready("economy", function(api, info)
+            cached = api
+            vise.log("early_ready:" .. info.version .. ":" .. info.provider .. ":" .. api.CURRENCY)
+            assert(not pcall(function() api.add = nil end))
+            assert(not pcall(function() info.version = "0" end))
+        end)
+        local tick_step = 0
+        vise.on_tick(function()
+            tick_step += 1
+            if cached then
+                local ok, val = pcall(cached.get_version)
+                vise.log("early_proxy:" .. (ok and tostring(val) or "gone"))
+            end
+        end)
+    )"));
+
+    // Provider: preserves balances across hot-reloads using vise.hotreload.preserve!
+    const std::string provider_body = R"(
+        local state = vise.hotreload.preserve("balances", function()
+            return { p1 = 100 }
+        end)
+        vise.services.register("economy", VERSION, {
+            CURRENCY = "USD",
+            LIMITS = { max = 1000 },
+            get_version = function() return VERSION end,
+            get_balance = function(id) return state[id] or 0 end,
+            add = function(id, delta)
+                state[id] = (state[id] or 0) + delta
+                return state[id], "ok"
+            end,
+            echo = function(...) return ... end,
+            fail = function() error("insufficient funds") end,
+            waits = function() vise.wait(10) return 1 end,
+            spin = function() while true do end end,
+            ping_native = function() return vise.native.call("TEST::PING_NATIVE", "->i32") end,
+        })
+        -- Provider can access its own loading service during init (natives still disallowed).
+        local self_svc = vise.services.get("economy")
+        assert(self_svc ~= nil and self_svc.get_version() == VERSION)
+        assert(not pcall(self_svc.ping_native))
+    )";
+    CHECK(dir.write("provider.luau", "local VERSION = '1.4.0'\n" + provider_body));
+
+    // Late consumer (alphabetically AFTER provider.luau): tests immediate on_ready on activation,
+    // off_ready cancellation, semver min_version checks, info/list, error isolation, and dynamic services.
+    CHECK(dir.write("z_late.luau", R"(
+        assert(not pcall(function() vise.services = nil end))
+        assert(not pcall(function() vise.services.get = nil end))
+        assert(not pcall(vise.services.register, "", "1.0.0", {}))
+        assert(not pcall(vise.services.register, "bad", "", {}))
+        assert(not pcall(vise.services.register, "bad", "1.0.0", 42))
+        assert(not pcall(vise.services.register, "bad", "1.0.0", { [1] = function() end }))
+
+        local late_tok = 0
+        late_tok = vise.services.on_ready("economy", function(api, info)
+            vise.log("late_ready:" .. info.version)
+            -- Unsubscribe inside callback (one-shot): must NOT fire again on reload!
+            assert(vise.services.off_ready(late_tok) == true)
+            assert(vise.services.off_ready(late_tok) == false)
+        end)
+
+        local ran = false
+        vise.on_tick(function()
+            if ran then
+                vise.log("late_has:" .. tostring(vise.services.has("economy")))
+                return
+            end
+            ran = true
+            assert(vise.services.has("economy") == true)
+            assert(vise.services.has("economy", "1.0.0") == true)
+            assert(vise.services.has("economy", "1.4.0") == true)
+            assert(vise.services.has("economy", "1.5.0") == false)
+            assert(vise.services.has("economy", "2.0.0") == false)
+            assert(vise.services.get("economy", "1.5.0") == nil)
+            assert(vise.services.get("missing") == nil)
+
+            local econ = vise.services.get("economy", "1.2.0")
+            assert(econ ~= nil and econ.CURRENCY == "USD" and econ.LIMITS.max == 1000)
+            local bal, st = econ.add("p1", 50)
+            assert(bal == 150 and st == "ok")
+            assert(econ.get_balance("p1") == 150)
+
+            local a, b, c = econ.echo({ x = 1 }, nil, "hi")
+            assert(a.x == 1 and b == nil and c == "hi")
+
+            local ok, err = pcall(econ.fail)
+            assert(not ok and string.find(err, "insufficient funds", 1, true), err)
+            assert(string.find(err, "vise.services.economy.fail() failed", 1, true), err)
+
+            ok, err = pcall(econ.waits)
+            assert(not ok and string.find(err, "WAIT", 1, true), err)
+            ok, err = pcall(econ.spin)
+            assert(not ok and string.find(err, "budget", 1, true), err)
+
+            -- Natives allowed during tick calls.
+            assert(econ.ping_native() == 99)
+
+            local info = vise.services.info("economy")
+            assert(info ~= nil and info.name == "economy" and info.version == "1.4.0")
+            assert(info.provider == "provider.luau")
+            assert(table.find(info.methods, "add") ~= nil)
+            for i = 2, #info.methods do assert(info.methods[i - 1] < info.methods[i]) end
+
+            local all = vise.services.list()
+            assert(#all == 1 and all[1].name == "economy")
+
+            -- Dynamic runtime registration + immediate on_ready + unregister during tick.
+            local dyn_ready = 0
+            local dtok = vise.services.on_ready("dyn.svc", function(dapi, dinfo)
+                dyn_ready += 1
+                assert(dinfo.version == "0.1.0" and dapi.ping() == "pong")
+            end)
+            assert(dyn_ready == 0)
+            vise.services.register("dyn.svc", "0.1.0", { ping = function() return "pong" end })
+            assert(dyn_ready == 1)
+            -- Late listener on already-active service during tick fires immediately.
+            local late_dyn = 0
+            local dtok2 = vise.services.on_ready("dyn.svc", function() late_dyn += 1 end)
+            assert(late_dyn == 1)
+            assert(vise.services.unregister("dyn.svc") == true)
+            assert(vise.services.unregister("dyn.svc") == false)
+            assert(vise.services.has("dyn.svc") == false)
+            assert(vise.services.off_ready(dtok) == true)
+            assert(vise.services.off_ready(dtok2) == true)
+
+            vise.log("services_ok")
+        end)
+    )"));
+
+    int native_calls = 0;
+    const auto ping = [](void* user, vise::core::NativeCallContext& ctx) noexcept {
+        ++*static_cast<int*>(user);
+        ctx.return_count = 1u;
+        ctx.returns[0] = 99u;
+        return VISE_OK;
+    };
+    vise::core::NativeRegistry registry;
+    CHECK(registry.register_native(0x1122334455667788ULL, ping, &native_calls,
+                                   "TEST::PING_NATIVE") == VISE_OK);
+
+    Host host;
+    host.core.set_native_registry(&registry);
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
+
+    CHECK(poll() && poll());
+    CHECK(has_info(host.logs, "early_ready:1.4.0:provider.luau:USD"));
+    CHECK(has_info(host.logs, "late_ready:1.4.0"));
+    CHECK(info_count(host.logs, "late_ready:1.4.0") == 1);
+    CHECK(has_info(host.logs, "services_ok"));
+    CHECK(has_info(host.logs, "early_proxy:1.4.0"));
+    CHECK(native_calls == 1);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+
+    // Rival script cannot hijack an existing service name.
+    CHECK(dir.write("rival.luau",
+                    "vise.services.register('economy', '9.0.0', { add = function() return 0 end })\n"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.reload_failures == 1);
+    CHECK(has_error(host.logs, "'economy' is already registered by provider.luau"));
+    CHECK(std::filesystem::remove(dir.path / "rival.luau"));
+
+    // Hot-reload provider to v1.5.0: balances persist, early consumer's on_ready re-fires,
+    // early consumer's cached proxy transparently hits v1.5.0, cancelled late listener does NOT re-fire.
+    CHECK(dir.write("provider.luau", "local VERSION = '1.5.0'\n" + provider_body));
+    CHECK(poll() && poll());
+    CHECK(has_info(host.logs, "early_ready:1.5.0:provider.luau:USD"));
+    CHECK(has_info(host.logs, "early_proxy:1.5.0"));
+    CHECK(info_count(host.logs, "late_ready:1.5.0") == 0);
+    CHECK(info_count(host.logs, "early_proxy:gone") == 0);
+
+    // Verify balances survived provider hot-reload via a quick probe script.
+    CHECK(dir.write("probe.luau", R"(
+        local econ = vise.services.get("economy", "1.5.0")
+        assert(econ ~= nil and econ.get_balance("p1") == 150)
+        vise.log("balance_preserved:150")
+    )"));
+    CHECK(poll() && poll());
+    CHECK(has_info(host.logs, "balance_preserved:150"));
+    CHECK(std::filesystem::remove(dir.path / "probe.luau"));
+
+    // Failed candidate reload of provider must NOT replace v1.5.0 or trigger on_ready.
+    CHECK(dir.write("provider.luau",
+                    "local VERSION = '9.9.9'\n" + provider_body + "\nerror('boom')\n"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.reload_failures == 2);
+    CHECK(info_count(host.logs, "early_ready:9.9.9:provider.luau:USD") == 0);
+    CHECK(info_count(host.logs, "early_proxy:9.9.9") == 0);
+
+    // Removing the provider cleans up the service; stale proxy errors cleanly without crashing.
+    CHECK(std::filesystem::remove(dir.path / "provider.luau"));
+    CHECK(poll() && poll());
+    CHECK(has_info(host.logs, "late_has:false"));
+    CHECK(has_info(host.logs, "early_proxy:gone"));
+    CHECK(host.logs.tick_failures == 0);
+
+    host.plugin.stop();
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // scripts/lib/debug_draw.luau: world lines/boxes/spheres/labels + values panel.
 // ---------------------------------------------------------------------------
@@ -22727,8 +23161,12 @@ int main(int argc, char** argv)
         return script_basics_tests() ? 0 : 1;
     if (scenario == "hot_reload")
         return hot_reload_tests() ? 0 : 1;
+    if (scenario == "hotreload_state")
+        return hotreload_state_tests() ? 0 : 1;
     if (scenario == "exports")
         return exports_tests() ? 0 : 1;
+    if (scenario == "services")
+        return services_tests() ? 0 : 1;
     if (scenario == "debug_draw")
         return debug_draw_tests() ? 0 : 1;
     if (scenario == "v070")

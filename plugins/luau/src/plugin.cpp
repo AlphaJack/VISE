@@ -121,6 +121,14 @@ constexpr std::size_t max_export_args = 16;
 constexpr std::size_t max_export_results = 16;
 constexpr std::size_t max_export_call_depth = 8;
 constexpr std::size_t max_export_error_bytes = 512;
+constexpr std::size_t max_services_per_script = 32;
+constexpr std::size_t max_service_name_bytes = 128;
+constexpr std::size_t max_service_version_bytes = 64;
+constexpr std::size_t max_service_methods = 64;
+constexpr std::size_t max_service_data_fields = 64;
+constexpr std::size_t max_service_listeners_per_script = 64;
+constexpr std::size_t max_service_ready_depth = 8;
+constexpr std::size_t max_hotreload_key_bytes = 128;
 constexpr std::size_t max_event_emit_depth = 8;
 constexpr std::size_t max_init_queued_events = 32;
 constexpr std::size_t max_timers_per_script = 64;
@@ -1738,12 +1746,34 @@ public:
             if (ex.owner == owner)
                 ex.active = true;
         }
+
+        std::vector<std::string> my_services;
+        for (const auto& svc : services_) {
+            if (svc.owner == owner)
+                my_services.push_back(svc.name);
+        }
+        std::erase_if(services_, [&](const Service& other) {
+            return other.owner != owner &&
+                   std::find(my_services.begin(), my_services.end(), other.name) !=
+                       my_services.end();
+        });
+        for (auto& svc : services_) {
+            if (svc.owner == owner)
+                svc.active = true;
+        }
+        for (auto& lst : service_listeners_) {
+            if (lst.owner == owner)
+                lst.active = true;
+        }
     }
 
     void unsubscribe_owner(Script* owner) noexcept
     {
         std::erase_if(subs_, [owner](const Subscription& sub) { return sub.owner == owner; });
         std::erase_if(exports_, [owner](const Export& ex) { return ex.owner == owner; });
+        std::erase_if(services_, [owner](const Service& svc) { return svc.owner == owner; });
+        std::erase_if(service_listeners_,
+                      [owner](const ServiceReadyListener& lst) { return lst.owner == owner; });
     }
 
     // vise.exports: functions a script offers to the others, by name.
@@ -1824,15 +1854,163 @@ public:
 
     std::size_t& export_call_depth() noexcept { return export_call_depth_; }
 
+    // vise.services: versioned cross-mod service registry with proxy tables and on_ready hooks.
+    struct ServiceMethod {
+        std::string name;
+        int fn_ref = LUA_NOREF;
+    };
+
+    struct ServiceDataField {
+        std::string name;
+        vise::luau::DataValue value;
+    };
+
+    struct Service {
+        std::string name;
+        std::string version;
+        Script* owner = nullptr;
+        std::string owner_name;
+        uint64_t generation = 0;
+        std::vector<ServiceMethod> methods;
+        std::vector<ServiceDataField> data_fields;
+        bool active = false;
+    };
+
+    struct ServiceReadyListener {
+        uint64_t token = 0;
+        std::string service_name;
+        Script* owner = nullptr;
+        int fn_ref = LUA_NOREF;
+        bool active = false;
+        uint64_t last_notified_gen = 0;
+    };
+
+    ProvideResult register_service(Script* owner, std::string_view owner_name, std::string name,
+                                   std::string version, std::vector<ServiceMethod>& methods,
+                                   std::vector<ServiceDataField>& data_fields, bool active,
+                                   std::vector<int>& replaced_refs, std::string& taken_by)
+    {
+        replaced_refs.clear();
+        std::size_t owned = 0;
+        for (auto& svc : services_) {
+            if (svc.owner == owner) {
+                if (svc.name == name) {
+                    for (const auto& m : svc.methods) {
+                        if (m.fn_ref != LUA_NOREF)
+                            replaced_refs.push_back(m.fn_ref);
+                    }
+                    svc.version = std::move(version);
+                    svc.generation = ++next_service_gen_;
+                    svc.methods = std::move(methods);
+                    svc.data_fields = std::move(data_fields);
+                    svc.active = active;
+                    return ProvideResult::ok;
+                }
+                ++owned;
+            } else if (svc.name == name && svc.owner_name != owner_name) {
+                taken_by = svc.owner_name;
+                return ProvideResult::taken;
+            }
+        }
+        if (owned >= max_services_per_script)
+            return ProvideResult::limit;
+        services_.push_back({std::move(name), std::move(version), owner, std::string(owner_name),
+                             ++next_service_gen_, std::move(methods), std::move(data_fields),
+                             active});
+        return ProvideResult::ok;
+    }
+
+    bool unregister_service(Script* owner, std::string_view name,
+                            std::vector<int>& removed_refs) noexcept
+    {
+        removed_refs.clear();
+        for (auto it = services_.begin(); it != services_.end(); ++it) {
+            if (it->owner == owner && it->name == name) {
+                for (const auto& m : it->methods) {
+                    if (m.fn_ref != LUA_NOREF)
+                        removed_refs.push_back(m.fn_ref);
+                }
+                services_.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const Service* find_service(std::string_view name, const Script* caller) const noexcept
+    {
+        for (const auto& svc : services_) {
+            if (svc.name == name && svc.owner == caller && !svc.active)
+                return &svc;
+        }
+        for (const auto& svc : services_) {
+            if (svc.name == name && svc.active)
+                return &svc;
+        }
+        return nullptr;
+    }
+
+    std::vector<const Service*> active_services() const
+    {
+        std::vector<const Service*> out;
+        out.reserve(services_.size());
+        for (const auto& svc : services_) {
+            if (svc.active)
+                out.push_back(&svc);
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const Service* a, const Service* b) { return a->name < b->name; });
+        return out;
+    }
+
+    uint64_t subscribe_service_ready(Script* owner, std::string service_name, int fn_ref,
+                                     bool active)
+    {
+        std::size_t owned = 0;
+        for (const auto& lst : service_listeners_) {
+            if (lst.owner == owner)
+                ++owned;
+        }
+        if (owned >= max_service_listeners_per_script)
+            return 0u;
+        const uint64_t token = ++next_token_;
+        service_listeners_.push_back(
+            {token, std::move(service_name), owner, fn_ref, active, 0u});
+        return token;
+    }
+
+    bool unsubscribe_service_ready(Script* owner, uint64_t token, lua_State* vm) noexcept
+    {
+        for (auto it = service_listeners_.begin(); it != service_listeners_.end(); ++it) {
+            if (it->token == token && it->owner == owner) {
+                const int ref = it->fn_ref;
+                service_listeners_.erase(it);
+                if (vm && ref != LUA_NOREF)
+                    lua_unref(vm, ref);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::size_t service_ready_depth() const noexcept { return service_ready_depth_; }
+    void notify_service_ready(std::string_view service_name, Script* emitter, bool allow_natives);
+    void notify_listener_if_ready(uint64_t token, Script* emitter, bool allow_natives);
+    void notify_ready_for_owner(Script* owner, bool allow_natives);
+
     std::size_t emit(Script* emitter, std::string_view name, const vise::luau::DataValue& payload,
                      bool allow_natives, bool self_only, bool peers_only);
 
 private:
     uint64_t next_token_ = 0;
+    uint64_t next_service_gen_ = 0;
     std::size_t emit_depth_ = 0;
     std::vector<Subscription> subs_;
     std::vector<Export> exports_;
     std::size_t export_call_depth_ = 0;
+    std::vector<Service> services_;
+    std::vector<ServiceReadyListener> service_listeners_;
+    std::size_t service_ready_depth_ = 0;
 };
 
 // Fingerprint the bytes actually compiled. A same-size edit inside the file clock's
@@ -2612,6 +2790,16 @@ public:
     {
         hot_incoming_ = std::move(state);
     }
+    // On a reload: copies this version's mutable vise.state table for automatic preservation.
+    std::unique_ptr<vise::luau::HotState> capture_preserved_state();
+    void set_preserved_state(std::unique_ptr<vise::luau::HotState> state,
+                             uint32_t generation) noexcept
+    {
+        preserved_state_incoming_ = std::move(state);
+        reload_generation_ = generation;
+    }
+    void clear_preserved_state_incoming() noexcept { preserved_state_incoming_.reset(); }
+    uint32_t reload_generation() const noexcept { return reload_generation_; }
     void release_owned_canvases() noexcept;
     void release_gameui_entries() noexcept;
     void release_gameui_text_keys() noexcept;
@@ -2688,6 +2876,8 @@ public:
     bool invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>& args,
                        std::vector<vise::luau::DataValue>& results, std::string& error,
                        bool allow_natives, bool same_script);
+    void invoke_service_ready(int fn_ref, std::string_view service_name, bool allow_natives,
+                              bool same_script);
     void publish_init_logs() const noexcept;
     bool is_loading() const noexcept { return loading_; }
     const Runtime* owner_runtime() const noexcept { return runtime_; }
@@ -2807,6 +2997,14 @@ private:
     static int hot_keep(lua_State*);
     static int hot_take(lua_State*);
     static int call_hot_keep_trampoline(lua_State*);
+    static int call_capture_state_trampoline(lua_State*);
+    static int hotreload_preserve(lua_State*);
+    static int hotreload_forget(lua_State*);
+    static int hotreload_clear(lua_State*);
+    static int hotreload_keys(lua_State*);
+    static int hotreload_is_reloading(lua_State*);
+    static int hotreload_generation(lua_State*);
+    void push_state_table(lua_State* vm);
     static int wait(lua_State*);
     static int joaat(lua_State*);
     static int joaat_lit(lua_State*);
@@ -2970,6 +3168,18 @@ private:
     static int exports_call(lua_State*);
     static int exports_list(lua_State*);
     static int call_export_trampoline(lua_State*);
+    static int services_register(lua_State*);
+    static int services_unregister(lua_State*);
+    static int services_get(lua_State*);
+    static int services_has(lua_State*);
+    static int services_info(lua_State*);
+    static int services_list(lua_State*);
+    static int services_on_ready(lua_State*);
+    static int services_off_ready(lua_State*);
+    static int service_proxy_call(lua_State*);
+    static int call_service_ready_trampoline(lua_State*);
+    static void push_service_info(lua_State* vm, const EventBus::Service& svc);
+    static void push_service_proxy(lua_State* vm, const EventBus::Service& svc);
     void forward_event_to_host(std::string_view name,
                                const vise::luau::DataValue& payload) const noexcept;
     static int timer_after(lua_State*);
@@ -3198,6 +3408,9 @@ private:
     std::size_t unload_handler_count_ = 0;
     int hot_keep_fn_ = LUA_NOREF;
     std::unique_ptr<vise::luau::HotState> hot_incoming_;
+    int hot_state_table_ref_ = LUA_NOREF;
+    std::unique_ptr<vise::luau::HotState> preserved_state_incoming_;
+    uint32_t reload_generation_ = 0u;
     bool unloading_ = false;
     bool storage_frozen_ = false;
     Handler* current_ = nullptr;
@@ -3424,6 +3637,74 @@ std::size_t EventBus::emit(Script* emitter, std::string_view name,
         ++delivered;
     }
     return delivered;
+}
+
+void EventBus::notify_service_ready(std::string_view service_name, Script* emitter,
+                                    bool allow_natives)
+{
+    if (service_ready_depth_ >= max_service_ready_depth)
+        return;
+    struct DepthGuard {
+        std::size_t& depth;
+        explicit DepthGuard(std::size_t& d) noexcept : depth(d) { ++depth; }
+        ~DepthGuard() noexcept { --depth; }
+    } guard(service_ready_depth_);
+
+    std::vector<uint64_t> tokens;
+    tokens.reserve(service_listeners_.size());
+    for (const auto& lst : service_listeners_) {
+        if (lst.active && lst.service_name == service_name)
+            tokens.push_back(lst.token);
+    }
+    for (uint64_t token : tokens)
+        notify_listener_if_ready(token, emitter, allow_natives);
+}
+
+void EventBus::notify_listener_if_ready(uint64_t token, Script* emitter, bool allow_natives)
+{
+    if (service_ready_depth_ >= max_service_ready_depth)
+        return;
+    Script* target = nullptr;
+    int fn_ref = LUA_NOREF;
+    std::string service_name;
+    for (auto& lst : service_listeners_) {
+        if (lst.token != token || !lst.active)
+            continue;
+        const Service* svc = find_service(lst.service_name, nullptr);
+        if (!svc || !svc->active || lst.last_notified_gen == svc->generation)
+            return;
+        lst.last_notified_gen = svc->generation;
+        target = lst.owner;
+        fn_ref = lst.fn_ref;
+        service_name = svc->name;
+        break;
+    }
+    if (!target || fn_ref == LUA_NOREF)
+        return;
+    struct DepthGuard {
+        std::size_t& depth;
+        explicit DepthGuard(std::size_t& d) noexcept : depth(d) { ++depth; }
+        ~DepthGuard() noexcept { --depth; }
+    } guard(service_ready_depth_);
+    target->invoke_service_ready(fn_ref, service_name, allow_natives, target == emitter);
+}
+
+void EventBus::notify_ready_for_owner(Script* owner, bool allow_natives)
+{
+    std::vector<std::string> activated_services;
+    for (const auto& svc : services_) {
+        if (svc.owner == owner && svc.active)
+            activated_services.push_back(svc.name);
+    }
+    std::vector<uint64_t> activated_listeners;
+    for (const auto& lst : service_listeners_) {
+        if (lst.owner == owner && lst.active)
+            activated_listeners.push_back(lst.token);
+    }
+    for (const auto& name : activated_services)
+        notify_service_ready(name, owner, allow_natives);
+    for (uint64_t token : activated_listeners)
+        notify_listener_if_ready(token, owner, allow_natives);
 }
 
 void* Script::allocate(void* userdata, void* block, std::size_t old_size,
@@ -3744,6 +4025,7 @@ void Script::activate()
     if (!event_bus_)
         return;
     event_bus_->activate_owner(this);
+    event_bus_->notify_ready_for_owner(this, false);
     auto queued = std::move(init_events_);
     init_events_.clear();
     for (const auto& ev : queued) {
@@ -3871,6 +4153,22 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "take");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "hot");
+
+    lua_createtable(vm, 0, 6);
+    lua_pushcfunction(vm, hotreload_preserve, "vise.hotreload.preserve");
+    lua_setfield(vm, -2, "preserve");
+    lua_pushcfunction(vm, hotreload_forget, "vise.hotreload.forget");
+    lua_setfield(vm, -2, "forget");
+    lua_pushcfunction(vm, hotreload_clear, "vise.hotreload.clear");
+    lua_setfield(vm, -2, "clear");
+    lua_pushcfunction(vm, hotreload_keys, "vise.hotreload.keys");
+    lua_setfield(vm, -2, "keys");
+    lua_pushcfunction(vm, hotreload_is_reloading, "vise.hotreload.is_reloading");
+    lua_setfield(vm, -2, "is_reloading");
+    lua_pushcfunction(vm, hotreload_generation, "vise.hotreload.generation");
+    lua_setfield(vm, -2, "generation");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "hotreload");
 
     lua_createtable(vm, 0, 5);
     lua_pushcfunction(vm, native_available, "vise.native.available");
@@ -4237,6 +4535,26 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "list");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "exports");
+
+    lua_createtable(vm, 0, 8);
+    lua_pushcfunction(vm, services_register, "vise.services.register");
+    lua_setfield(vm, -2, "register");
+    lua_pushcfunction(vm, services_unregister, "vise.services.unregister");
+    lua_setfield(vm, -2, "unregister");
+    lua_pushcfunction(vm, services_get, "vise.services.get");
+    lua_setfield(vm, -2, "get");
+    lua_pushcfunction(vm, services_has, "vise.services.has");
+    lua_setfield(vm, -2, "has");
+    lua_pushcfunction(vm, services_info, "vise.services.info");
+    lua_setfield(vm, -2, "info");
+    lua_pushcfunction(vm, services_list, "vise.services.list");
+    lua_setfield(vm, -2, "list");
+    lua_pushcfunction(vm, services_on_ready, "vise.services.on_ready");
+    lua_setfield(vm, -2, "on_ready");
+    lua_pushcfunction(vm, services_off_ready, "vise.services.off_ready");
+    lua_setfield(vm, -2, "off_ready");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "services");
 
     lua_createtable(vm, 0, 4);
     lua_pushcfunction(vm, timer_after, "vise.timer.after");
@@ -4617,6 +4935,9 @@ int Script::install_api(lua_State* vm)
         lua_setreadonly(vm, -1, true);
         lua_setfield(vm, -2, "mod");
     }
+    // Mutable per-script state table automatically preserved across live hot-reloads.
+    script(vm).push_state_table(vm);
+    lua_setfield(vm, -2, "state");
     lua_setreadonly(vm, -1, true);
     lua_setglobal(vm, "vise");
     if (script(vm).enable_require_) {
@@ -4624,6 +4945,11 @@ int Script::install_api(lua_State* vm)
         lua_setglobal(vm, "require");
     }
     luaL_sandbox(vm);
+    if (script(vm).hot_state_table_ref_ != LUA_NOREF) {
+        lua_getref(vm, script(vm).hot_state_table_ref_);
+        lua_setreadonly(vm, -1, false);
+        lua_pop(vm, 1);
+    }
     return 0;
 }
 
@@ -7780,6 +8106,494 @@ bool Script::invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>&
     return status == LUA_OK && error.empty();
 }
 
+namespace {
+
+std::string_view check_service_name(lua_State* vm, int idx)
+{
+    if (lua_type(vm, idx) != LUA_TSTRING)
+        luaL_typeerror(vm, idx, "string");
+    std::size_t len = 0;
+    const char* ptr = lua_tolstring(vm, idx, &len);
+    const std::string_view name(ptr, len);
+    if (name.empty() || name.size() > max_service_name_bytes ||
+        name.find('\0') != std::string_view::npos) {
+        luaL_argerror(vm, idx, "service name must be 1..128 bytes without NUL");
+    }
+    return name;
+}
+
+std::string_view check_service_version(lua_State* vm, int idx)
+{
+    if (lua_type(vm, idx) != LUA_TSTRING)
+        luaL_typeerror(vm, idx, "string");
+    std::size_t len = 0;
+    const char* ptr = lua_tolstring(vm, idx, &len);
+    const std::string_view ver(ptr, len);
+    if (ver.empty() || ver.size() > max_service_version_bytes ||
+        ver.find('\0') != std::string_view::npos) {
+        luaL_argerror(vm, idx, "service version must be 1..64 bytes without NUL");
+    }
+    return ver;
+}
+
+bool parse_semver_triple(std::string_view text, uint64_t& major, uint64_t& minor,
+                         uint64_t& patch) noexcept
+{
+    major = 0u;
+    minor = 0u;
+    patch = 0u;
+    if (!text.empty() && (text.front() == 'v' || text.front() == 'V'))
+        text.remove_prefix(1u);
+    if (text.empty() || text.front() < '0' || text.front() > '9')
+        return false;
+    uint64_t parts[3] = {0u, 0u, 0u};
+    std::size_t part = 0u;
+    std::size_t i = 0u;
+    while (i < text.size() && part < 3u) {
+        if (text[i] < '0' || text[i] > '9')
+            break;
+        uint64_t val = 0u;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+            const uint64_t digit = static_cast<uint64_t>(text[i] - '0');
+            if (val > (UINT64_MAX - digit) / 10u)
+                val = UINT64_MAX;
+            else
+                val = val * 10u + digit;
+            ++i;
+        }
+        parts[part++] = val;
+        if (i < text.size() && text[i] == '.')
+            ++i;
+        else
+            break;
+    }
+    major = parts[0];
+    minor = parts[1];
+    patch = parts[2];
+    return part > 0u;
+}
+
+bool service_version_satisfies(std::string_view actual, std::string_view min_req) noexcept
+{
+    uint64_t a_maj = 0u, a_min = 0u, a_pat = 0u;
+    uint64_t r_maj = 0u, r_min = 0u, r_pat = 0u;
+    if (parse_semver_triple(actual, a_maj, a_min, a_pat) &&
+        parse_semver_triple(min_req, r_maj, r_min, r_pat)) {
+        if (a_maj != r_maj)
+            return a_maj > r_maj;
+        if (a_min != r_min)
+            return a_min > r_min;
+        return a_pat >= r_pat;
+    }
+    return actual == min_req;
+}
+
+struct ServiceReadyCallContext {
+    int fn_ref = LUA_NOREF;
+    const EventBus::Service* svc = nullptr;
+};
+
+} // namespace
+
+void Script::push_service_info(lua_State* vm, const EventBus::Service& svc)
+{
+    luaL_checkstack(vm, 6, "vise.services info");
+    lua_createtable(vm, 0, 4);
+
+    lua_pushlstring(vm, svc.name.data(), svc.name.size());
+    lua_setfield(vm, -2, "name");
+
+    lua_pushlstring(vm, svc.version.data(), svc.version.size());
+    lua_setfield(vm, -2, "version");
+
+    lua_pushlstring(vm, svc.owner_name.data(), svc.owner_name.size());
+    lua_setfield(vm, -2, "provider");
+
+    std::vector<std::string_view> method_names;
+    method_names.reserve(svc.methods.size());
+    for (const auto& m : svc.methods)
+        method_names.push_back(m.name);
+    std::sort(method_names.begin(), method_names.end());
+
+    lua_createtable(vm, static_cast<int>(method_names.size()), 0);
+    for (std::size_t i = 0; i < method_names.size(); ++i) {
+        lua_pushlstring(vm, method_names[i].data(), method_names[i].size());
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "methods");
+
+    lua_setreadonly(vm, -1, true);
+}
+
+void Script::push_service_proxy(lua_State* vm, const EventBus::Service& svc)
+{
+    luaL_checkstack(vm, 6, "vise.services proxy");
+    lua_createtable(vm, 0, static_cast<int>(svc.methods.size() + svc.data_fields.size()));
+
+    for (const auto& field : svc.data_fields) {
+        lua_pushlstring(vm, field.name.data(), field.name.size());
+        push_data_value(vm, field.value);
+        lua_rawset(vm, -3);
+    }
+
+    for (const auto& method : svc.methods) {
+        lua_pushlstring(vm, method.name.data(), method.name.size());
+        lua_pushlstring(vm, svc.name.data(), svc.name.size());
+        lua_pushlstring(vm, method.name.data(), method.name.size());
+        const std::string debug_name = "vise.services." + svc.name + "." + method.name;
+        lua_pushcclosure(vm, service_proxy_call, debug_name.c_str(), 2);
+        lua_rawset(vm, -3);
+    }
+
+    lua_setreadonly(vm, -1, true);
+}
+
+int Script::service_proxy_call(lua_State* vm)
+{
+    auto& self = script(vm);
+    std::size_t svc_len = 0;
+    const char* svc_ptr = lua_tolstring(vm, lua_upvalueindex(1), &svc_len);
+    std::size_t method_len = 0;
+    const char* method_ptr = lua_tolstring(vm, lua_upvalueindex(2), &method_len);
+    const std::string_view svc_name(svc_ptr ? svc_ptr : "", svc_len);
+    const std::string_view method_name(method_ptr ? method_ptr : "", method_len);
+
+    if (!self.event_bus_)
+        luaL_errorL(vm, "vise.services unavailable");
+
+    const auto* svc = self.event_bus_->find_service(svc_name, &self);
+    if (!svc) {
+        luaL_errorL(vm, "vise.services: service '%.*s' is no longer available",
+                    static_cast<int>(svc_name.size()), svc_name.data());
+    }
+
+    int fn_ref = LUA_NOREF;
+    for (const auto& m : svc->methods) {
+        if (m.name == method_name) {
+            fn_ref = m.fn_ref;
+            break;
+        }
+    }
+    if (fn_ref == LUA_NOREF) {
+        luaL_errorL(vm, "vise.services: service '%.*s' no longer provides method '%.*s'",
+                    static_cast<int>(svc_name.size()), svc_name.data(),
+                    static_cast<int>(method_name.size()), method_name.data());
+    }
+
+    if (self.event_bus_->export_call_depth() >= max_export_call_depth) {
+        luaL_errorL(vm, "vise.services.%.*s.%.*s: call depth limit of %d reached",
+                    static_cast<int>(svc_name.size()), svc_name.data(),
+                    static_cast<int>(method_name.size()), method_name.data(),
+                    static_cast<int>(max_export_call_depth));
+    }
+
+    Script* callee = svc->owner;
+    const int arg_count = lua_gettop(vm);
+    if (arg_count > static_cast<int>(max_export_args)) {
+        luaL_errorL(vm, "vise.services.%.*s.%.*s: at most %d arguments",
+                    static_cast<int>(svc_name.size()), svc_name.data(),
+                    static_cast<int>(method_name.size()), method_name.data(),
+                    static_cast<int>(max_export_args));
+    }
+
+    std::vector<vise::luau::DataValue> args(static_cast<std::size_t>(arg_count));
+    std::size_t nodes = 0;
+    for (int i = 0; i < arg_count; ++i) {
+        const char* err_msg = nullptr;
+        if (!lua_to_data_value(vm, i + 1, args[static_cast<std::size_t>(i)], 0u, nodes,
+                               vise::luau::max_storage_value_nodes,
+                               vise::luau::max_data_string_bytes, err_msg)) {
+            luaL_argerror(vm, i + 1, err_msg ? err_msg : "cannot pass this value");
+        }
+    }
+
+    std::vector<vise::luau::DataValue> results;
+    std::string error;
+    bool ok = false;
+    {
+        struct DepthGuard {
+            std::size_t& depth;
+            explicit DepthGuard(std::size_t& d) noexcept : depth(d) { ++depth; }
+            ~DepthGuard() noexcept { --depth; }
+        } guard(self.event_bus_->export_call_depth());
+        const bool allow_natives = (self.ui_bridge_active_ == nullptr) &&
+                                   (self.current_ != nullptr || self.in_tick_event_);
+        ok = callee->invoke_export(fn_ref, args, results, error, allow_natives, callee == &self);
+    }
+    if (!ok) {
+        const std::size_t shown = std::min(error.size(), max_export_error_bytes);
+        if (error.find("vise.services.") != std::string::npos ||
+            error.find("vise.exports.call(") != std::string::npos) {
+            luaL_errorL(vm, "%.*s", static_cast<int>(shown), error.data());
+        }
+        luaL_errorL(vm, "vise.services.%.*s.%.*s() failed: %.*s",
+                    static_cast<int>(svc_name.size()), svc_name.data(),
+                    static_cast<int>(method_name.size()), method_name.data(),
+                    static_cast<int>(shown), error.data());
+    }
+
+    luaL_checkstack(vm, static_cast<int>(results.size()) + 4, "vise.services results");
+    for (const auto& value : results)
+        push_data_value(vm, value);
+    return static_cast<int>(results.size());
+}
+
+int Script::call_service_ready_trampoline(lua_State* vm)
+{
+    const auto& ctx = *static_cast<const ServiceReadyCallContext*>(lua_touserdata(vm, 1));
+    lua_getref(vm, ctx.fn_ref);
+    push_service_proxy(vm, *ctx.svc);
+    push_service_info(vm, *ctx.svc);
+    lua_call(vm, 2, 0);
+    return 0;
+}
+
+void Script::invoke_service_ready(int fn_ref, std::string_view service_name, bool allow_natives,
+                                  bool same_script)
+{
+    if (!vm_ || !event_bus_ || fn_ref == LUA_NOREF)
+        return;
+    const auto* svc = event_bus_->find_service(service_name, nullptr);
+    if (!svc || !svc->active)
+        return;
+
+    auto* vm = vm_.get();
+    const int saved_top = lua_gettop(vm);
+    const bool prev_in_tick_event = in_tick_event_;
+    const unsigned prev_interrupts = interrupts_;
+    const bool prev_alloc_denied = allocation_denied_;
+
+    if (!same_script)
+        reset_execution();
+    in_tick_event_ = allow_natives;
+
+    ServiceReadyCallContext ctx{fn_ref, svc};
+    const int status = lua_cpcall(vm, call_service_ready_trampoline, &ctx);
+
+    in_tick_event_ = prev_in_tick_event;
+    if (status != LUA_OK)
+        report(vm, "Luau service on_ready handler failed");
+    lua_settop(vm, saved_top);
+    allocation_denied_ = prev_alloc_denied;
+    if (!same_script)
+        interrupts_ = prev_interrupts;
+}
+
+int Script::services_register(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_service_name(vm, 1);
+    const std::string_view version = check_service_version(vm, 2);
+    luaL_checktype(vm, 3, LUA_TTABLE);
+    if (!self.event_bus_)
+        luaL_errorL(vm, "vise.services unavailable");
+
+    struct MethodRefsGuard {
+        lua_State* state = nullptr;
+        std::vector<EventBus::ServiceMethod> methods;
+        bool committed = false;
+        ~MethodRefsGuard() noexcept
+        {
+            if (committed || !state)
+                return;
+            for (const auto& m : methods) {
+                if (m.fn_ref != LUA_NOREF)
+                    lua_unref(state, m.fn_ref);
+            }
+        }
+    } guard{vm, {}, false};
+
+    std::vector<EventBus::ServiceDataField> data_fields;
+    std::size_t data_nodes = 0;
+
+    luaL_checkstack(vm, 4, "vise.services.register");
+    lua_pushnil(vm);
+    while (lua_next(vm, 3) != 0) {
+        if (lua_type(vm, -2) != LUA_TSTRING) {
+            lua_pop(vm, 2);
+            luaL_argerror(vm, 3, "service api keys must be strings");
+        }
+        std::size_t klen = 0;
+        const char* kptr = lua_tolstring(vm, -2, &klen);
+        const std::string_view key(kptr, klen);
+        if (key.empty() || key.size() > max_service_name_bytes ||
+            key.find('\0') != std::string_view::npos) {
+            lua_pop(vm, 2);
+            luaL_argerror(vm, 3, "service api field name must be 1..128 bytes without NUL");
+        }
+
+        if (lua_type(vm, -1) == LUA_TFUNCTION) {
+            if (guard.methods.size() >= max_service_methods) {
+                lua_pop(vm, 2);
+                luaL_errorL(vm, "vise.services.register: limit of %d methods per service reached",
+                            static_cast<int>(max_service_methods));
+            }
+            const int fn_ref = lua_ref(vm, -1);
+            guard.methods.push_back({std::string(key), fn_ref});
+        } else {
+            if (data_fields.size() >= max_service_data_fields) {
+                lua_pop(vm, 2);
+                luaL_errorL(vm,
+                            "vise.services.register: limit of %d data fields per service reached",
+                            static_cast<int>(max_service_data_fields));
+            }
+            vise::luau::DataValue val(nullptr);
+            const char* err_msg = nullptr;
+            if (!lua_to_data_value(vm, -1, val, 0u, data_nodes,
+                                   vise::luau::max_storage_value_nodes,
+                                   vise::luau::max_data_string_bytes, err_msg)) {
+                lua_pop(vm, 2);
+                luaL_errorL(vm, "vise.services.register: field '%.*s' is not valid (%s)",
+                            static_cast<int>(key.size()), key.data(),
+                            err_msg ? err_msg : "cannot expose this value");
+            }
+            data_fields.push_back({std::string(key), std::move(val)});
+        }
+        lua_pop(vm, 1);
+    }
+
+    std::vector<int> replaced_refs;
+    std::string taken_by;
+    const bool active_now = !self.loading_;
+    const std::string name_copy(name);
+    const auto result = self.event_bus_->register_service(
+        &self, self.display_name(), name_copy, std::string(version), guard.methods,
+        data_fields, active_now, replaced_refs, taken_by);
+    if (result != EventBus::ProvideResult::ok) {
+        if (result == EventBus::ProvideResult::limit) {
+            luaL_errorL(vm, "vise.services.register: limit of %d services per script reached",
+                        static_cast<int>(max_services_per_script));
+        }
+        luaL_errorL(vm, "vise.services.register: '%.*s' is already registered by %s",
+                    static_cast<int>(name.size()), name.data(), taken_by.c_str());
+    }
+    guard.committed = true;
+    for (int ref : replaced_refs)
+        lua_unref(vm, ref);
+
+    if (active_now) {
+        const bool allow_natives = (self.ui_bridge_active_ == nullptr) &&
+                                   (self.current_ != nullptr || self.in_tick_event_);
+        self.event_bus_->notify_service_ready(name_copy, &self, allow_natives);
+    }
+    return 0;
+}
+
+int Script::services_unregister(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_service_name(vm, 1);
+    std::vector<int> removed_refs;
+    const bool removed =
+        self.event_bus_ && self.event_bus_->unregister_service(&self, name, removed_refs);
+    for (int ref : removed_refs)
+        lua_unref(vm, ref);
+    lua_pushboolean(vm, removed ? 1 : 0);
+    return 1;
+}
+
+int Script::services_get(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_service_name(vm, 1);
+    std::optional<std::string_view> min_version;
+    if (!lua_isnoneornil(vm, 2))
+        min_version = check_service_version(vm, 2);
+
+    const auto* svc = self.event_bus_ ? self.event_bus_->find_service(name, &self) : nullptr;
+    if (!svc || (min_version && !service_version_satisfies(svc->version, *min_version))) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    push_service_proxy(vm, *svc);
+    return 1;
+}
+
+int Script::services_has(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_service_name(vm, 1);
+    std::optional<std::string_view> min_version;
+    if (!lua_isnoneornil(vm, 2))
+        min_version = check_service_version(vm, 2);
+
+    const auto* svc = self.event_bus_ ? self.event_bus_->find_service(name, &self) : nullptr;
+    const bool found =
+        svc != nullptr && (!min_version || service_version_satisfies(svc->version, *min_version));
+    lua_pushboolean(vm, found ? 1 : 0);
+    return 1;
+}
+
+int Script::services_info(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_service_name(vm, 1);
+    const auto* svc = self.event_bus_ ? self.event_bus_->find_service(name, &self) : nullptr;
+    if (!svc) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    push_service_info(vm, *svc);
+    return 1;
+}
+
+int Script::services_list(lua_State* vm)
+{
+    auto& self = script(vm);
+    const auto services =
+        self.event_bus_ ? self.event_bus_->active_services() : std::vector<const EventBus::Service*>{};
+    lua_createtable(vm, static_cast<int>(services.size()), 0);
+    for (std::size_t i = 0; i < services.size(); ++i) {
+        push_service_info(vm, *services[i]);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::services_on_ready(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_service_name(vm, 1);
+    luaL_checktype(vm, 2, LUA_TFUNCTION);
+    if (!self.event_bus_)
+        luaL_errorL(vm, "vise.services unavailable");
+
+    const int fn_ref = lua_ref(vm, 2);
+    const bool active_now = !self.loading_;
+    const uint64_t token =
+        self.event_bus_->subscribe_service_ready(&self, std::string(name), fn_ref, active_now);
+    if (token == 0u) {
+        lua_unref(vm, fn_ref);
+        luaL_errorL(vm, "vise.services.on_ready: limit of %d listeners per script reached",
+                    static_cast<int>(max_service_listeners_per_script));
+    }
+
+    if (active_now) {
+        const bool allow_natives = (self.ui_bridge_active_ == nullptr) &&
+                                   (self.current_ != nullptr || self.in_tick_event_);
+        self.event_bus_->notify_listener_if_ready(token, &self, allow_natives);
+    }
+
+    lua_pushnumber(vm, static_cast<double>(token));
+    return 1;
+}
+
+int Script::services_off_ready(lua_State* vm)
+{
+    auto& self = script(vm);
+    const double raw = luaL_checknumber(vm, 1);
+    if (!std::isfinite(raw) || raw < 1.0 || std::trunc(raw) != raw ||
+        raw > 9007199254740992.0 || !self.event_bus_) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    const bool removed =
+        self.event_bus_->unsubscribe_service_ready(&self, static_cast<uint64_t>(raw), self.vm_.get());
+    lua_pushboolean(vm, removed ? 1 : 0);
+    return 1;
+}
+
 int Script::events_on(lua_State* vm)
 {
     auto& self = script(vm);
@@ -8802,6 +9616,220 @@ std::unique_ptr<vise::luau::HotState> Script::capture_hot_state()
     return state;
 }
 
+namespace {
+
+std::string_view check_hotreload_key(lua_State* vm, int idx)
+{
+    if (lua_type(vm, idx) != LUA_TSTRING)
+        luaL_typeerror(vm, idx, "string");
+    std::size_t len = 0;
+    const char* ptr = lua_tolstring(vm, idx, &len);
+    const std::string_view key(ptr, len);
+    if (key.empty() || key.size() > max_hotreload_key_bytes ||
+        key.find('\0') != std::string_view::npos) {
+        luaL_argerror(vm, idx, "state key must be 1..128 bytes without NUL");
+    }
+    return key;
+}
+
+struct CaptureStateContext {
+    int table_ref = LUA_NOREF;
+    vise::luau::HotState* state = nullptr;
+    bool empty = true;
+    std::string error;
+};
+
+} // namespace
+
+void Script::push_state_table(lua_State* vm)
+{
+    if (preserved_state_incoming_) {
+        const auto incoming = std::move(preserved_state_incoming_);
+        incoming->push(vm);
+        if (!lua_istable(vm, -1)) {
+            lua_pop(vm, 1);
+            lua_createtable(vm, 0, 0);
+        }
+    } else {
+        lua_createtable(vm, 0, 0);
+    }
+    lua_setreadonly(vm, -1, false);
+    if (hot_state_table_ref_ != LUA_NOREF)
+        lua_unref(vm, hot_state_table_ref_);
+    hot_state_table_ref_ = lua_ref(vm, -1);
+}
+
+int Script::call_capture_state_trampoline(lua_State* vm)
+{
+    auto& ctx = *static_cast<CaptureStateContext*>(lua_touserdata(vm, 1));
+    lua_getref(vm, ctx.table_ref);
+    if (!lua_istable(vm, -1))
+        return 0;
+    lua_pushnil(vm);
+    if (lua_next(vm, -2) == 0) {
+        ctx.empty = true;
+        return 0;
+    }
+    lua_pop(vm, 2);
+    ctx.empty = false;
+    ctx.state->capture(vm, -1, ctx.error);
+    return 0;
+}
+
+std::unique_ptr<vise::luau::HotState> Script::capture_preserved_state()
+{
+    if (!vm_ || loading_ || unloading_ || hot_state_table_ref_ == LUA_NOREF)
+        return nullptr;
+    auto* vm = vm_.get();
+    const int saved_top = lua_gettop(vm);
+    const bool prev_in_tick_event = in_tick_event_;
+    const unsigned prev_interrupts = interrupts_;
+    const bool prev_alloc_denied = allocation_denied_;
+    reset_execution();
+    in_tick_event_ = false;
+
+    auto state = std::make_unique<vise::luau::HotState>();
+    CaptureStateContext ctx{hot_state_table_ref_, state.get(), true, {}};
+    const int status = lua_cpcall(vm, call_capture_state_trampoline, &ctx);
+    if (status != LUA_OK) {
+        report(vm, "Luau preserved state not kept");
+        state.reset();
+    } else if (!ctx.error.empty()) {
+        host_.log(VISE_LOG_ERROR, "Luau preserved state not kept");
+        host_.log(VISE_LOG_ERROR, ctx.error);
+        state.reset();
+    } else if (ctx.empty) {
+        state.reset();
+    }
+    in_tick_event_ = prev_in_tick_event;
+    lua_settop(vm, saved_top);
+    interrupts_ = prev_interrupts;
+    allocation_denied_ = prev_alloc_denied;
+    return state;
+}
+
+int Script::hotreload_preserve(lua_State* vm)
+{
+    auto& self = script(vm);
+    const int nargs = lua_gettop(vm);
+    const std::string_view key = check_hotreload_key(vm, 1);
+    if (self.hot_state_table_ref_ == LUA_NOREF)
+        luaL_errorL(vm, "vise.hotreload unavailable");
+
+    const bool has_init = nargs >= 2 && !lua_isnil(vm, 2);
+    const bool init_is_fn = has_init && lua_isfunction(vm, 2);
+
+    luaL_checkstack(vm, 5, "vise.hotreload.preserve");
+    lua_getref(vm, self.hot_state_table_ref_);
+    const int state_idx = lua_gettop(vm);
+    lua_pushlstring(vm, key.data(), key.size());
+    lua_rawget(vm, state_idx);
+    if (!lua_isnil(vm, -1))
+        return 1;
+    lua_pop(vm, 1);
+
+    if (!has_init) {
+        lua_createtable(vm, 0, 0);
+    } else if (init_is_fn) {
+        lua_pushvalue(vm, 2);
+        lua_call(vm, 0, 1);
+    } else {
+        lua_pushvalue(vm, 2);
+    }
+
+    if (!lua_isnil(vm, -1)) {
+        lua_pushlstring(vm, key.data(), key.size());
+        lua_pushvalue(vm, -2);
+        lua_rawset(vm, state_idx);
+    }
+    return 1;
+}
+
+int Script::hotreload_forget(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view key = check_hotreload_key(vm, 1);
+    if (self.hot_state_table_ref_ == LUA_NOREF) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+
+    luaL_checkstack(vm, 4, "vise.hotreload.forget");
+    lua_getref(vm, self.hot_state_table_ref_);
+    const int state_idx = lua_gettop(vm);
+    lua_pushlstring(vm, key.data(), key.size());
+    lua_rawget(vm, state_idx);
+    const bool existed = !lua_isnil(vm, -1);
+    lua_pop(vm, 1);
+    if (existed) {
+        lua_pushlstring(vm, key.data(), key.size());
+        lua_pushnil(vm);
+        lua_rawset(vm, state_idx);
+    }
+    lua_pushboolean(vm, existed ? 1 : 0);
+    return 1;
+}
+
+int Script::hotreload_clear(lua_State* vm)
+{
+    auto& self = script(vm);
+    if (self.hot_state_table_ref_ == LUA_NOREF)
+        return 0;
+
+    luaL_checkstack(vm, 5, "vise.hotreload.clear");
+    lua_getref(vm, self.hot_state_table_ref_);
+    const int state_idx = lua_gettop(vm);
+    lua_pushnil(vm);
+    while (lua_next(vm, state_idx) != 0) {
+        lua_pop(vm, 1);
+        lua_pushvalue(vm, -1);
+        lua_pushnil(vm);
+        lua_rawset(vm, state_idx);
+    }
+    lua_pop(vm, 1);
+    return 0;
+}
+
+int Script::hotreload_keys(lua_State* vm)
+{
+    auto& self = script(vm);
+    std::vector<std::string> keys;
+    if (self.hot_state_table_ref_ != LUA_NOREF) {
+        luaL_checkstack(vm, 4, "vise.hotreload.keys");
+        lua_getref(vm, self.hot_state_table_ref_);
+        const int state_idx = lua_gettop(vm);
+        lua_pushnil(vm);
+        while (lua_next(vm, state_idx) != 0) {
+            if (lua_type(vm, -2) == LUA_TSTRING) {
+                std::size_t len = 0;
+                const char* ptr = lua_tolstring(vm, -2, &len);
+                keys.emplace_back(ptr, len);
+            }
+            lua_pop(vm, 1);
+        }
+        lua_pop(vm, 1);
+    }
+    std::sort(keys.begin(), keys.end());
+    lua_createtable(vm, static_cast<int>(keys.size()), 0);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        lua_pushlstring(vm, keys[i].data(), keys[i].size());
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::hotreload_is_reloading(lua_State* vm)
+{
+    lua_pushboolean(vm, script(vm).reload_generation_ > 0u ? 1 : 0);
+    return 1;
+}
+
+int Script::hotreload_generation(lua_State* vm)
+{
+    lua_pushnumber(vm, static_cast<double>(script(vm).reload_generation_));
+    return 1;
+}
+
 int Script::call_unload_trampoline(lua_State* vm)
 {
     const auto& ctx = *static_cast<const UnloadCallContext*>(lua_touserdata(vm, 1));
@@ -9470,8 +10498,11 @@ struct Runtime {
             storage_path_rejected, limits.max_storage_bytes, directory.has_value(),
             limits.max_memory_bytes, std::move(package));
         // Ask the running version for its state first: the candidate's top level may take it.
-        if (script)
+        if (script) {
             candidate->set_hot_state(script->capture_hot_state());
+            candidate->set_preserved_state(script->capture_preserved_state(),
+                                           script->reload_generation() + 1u);
+        }
         struct CandidateRollbackGuard {
             Script* candidate_ptr = nullptr;
             Script* running_ptr = nullptr;
@@ -9482,6 +10513,7 @@ struct Runtime {
                 candidate_ptr->set_replacing_script(nullptr);
                 candidate_ptr->rollback_core_overrides(running_ptr);
                 candidate_ptr->set_hot_state(nullptr);
+                candidate_ptr->clear_preserved_state_incoming();
                 candidate_ptr->release_gameui_map_rows(running_ptr);
                 if (running_ptr)
                     running_ptr->inherit_gameui_map_rows(*candidate_ptr);
@@ -9501,6 +10533,7 @@ struct Runtime {
         const bool loaded = candidate->load(source, chunk);
         candidate->set_replacing_script(nullptr);
         candidate->set_hot_state(nullptr);
+        candidate->clear_preserved_state_incoming();
         if (!loaded) {
             // CandidateRollbackGuard restores the running VM's rows, styles and
             // sprites on return and during stack unwinding if the copy below throws.
