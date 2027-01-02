@@ -262,7 +262,7 @@ struct BuiltinSpec {
     uint64_t hash;
 };
 
-constexpr std::array<BuiltinSpec, 174> kAllBuiltins{{
+constexpr std::array<BuiltinSpec, 177> kAllBuiltins{{
     // vise::subtitle (2)
     {"VISE::_SHOW_SUBTITLE", vise::subtitle::show_native_hash},
     {"VISE::_CLEAR_SUBTITLE", vise::subtitle::clear_native_hash},
@@ -319,6 +319,9 @@ constexpr std::array<BuiltinSpec, 174> kAllBuiltins{{
     {"VISE::_GET_VEHICLE_LIGHT_GROUP_COUNT", vise::vehicle::get_light_group_count_hash},
     {"VISE::_GET_VEHICLE_LIGHT_GROUP_AT", vise::vehicle::get_light_group_at_hash},
     {"VISE::_VEHICLE_KIT_ADD", vise::vehicle::add_kit_hash},
+    {"VISE::_SET_VEHICLE_BOOT_STORAGE", vise::vehicle::set_boot_storage_hash},
+    {"VISE::_SET_VEHICLE_STOCK_ENGINE_MUTED", vise::vehicle::set_stock_engine_muted_hash},
+    {"VISE::_SET_VEHICLE_ENGINE_SOUND_ALIAS", vise::vehicle::set_engine_sound_alias_hash},
     // vise::ui (5)
     {"VISE::_SHOW_HINT", vise::ui::show_hint_hash},
     {"VISE::_SET_INTERACTION_PROMPT_TEXT", vise::ui::set_interaction_prompt_text_hash},
@@ -1009,6 +1012,18 @@ vise_status_t mock_dispatch(void* user, vise::core::NativeCallContext& ctx) noex
         CHECK(ctx.arg_ptr(5) == nullptr);
         CHECK(static_cast<const uint32_t*>(ctx.arg_ptr(6))[0] == 0xAA01u && ctx.arg_u64(7) == 1u);
         ctx.set_return_i32(1);
+    } else if constexpr (Hash == vise::vehicle::set_boot_storage_hash) {
+        CHECK(ctx.arg_count == 4u && ctx.arg_u64(0) == 0x33u && ctx.arg_u64(1) == 0x44u &&
+              ctx.arg_u64(2) == 1u && ctx.arg_u64(3) == 0x92FF53C0u);
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::vehicle::set_stock_engine_muted_hash) {
+        CHECK(ctx.arg_count == 3u && ctx.arg_u64(0) == 0x33u && ctx.arg_u64(1) == 0x44u &&
+              ctx.arg_u64(2) == 1u);
+        ctx.set_return_u64(1u);
+    } else if constexpr (Hash == vise::vehicle::set_engine_sound_alias_hash) {
+        CHECK(ctx.arg_count == 2u && ctx.arg_u64(0) == 0xCAFEBABE12345678ull &&
+              ctx.arg_u64(1) == 0x11223344u);
+        ctx.set_return_u64(1u);
     } else if constexpr (Hash == vise::pools::get_capacity_hash) {
         CHECK(ctx.arg_count == 1u && ctx.arg_i32(0) == 0);
         ctx.set_return_i32(512);
@@ -1269,6 +1284,9 @@ void run_wrapper_checks(vise::Host host)
     CHECK(vise::vehicle::add_kit(host, 0x1234u, nullptr, shop_types, 2u, "Red Emerus", nullptr, &kit_part, 1u) ==
           std::nullopt);
     CHECK(vise::vehicle::add_kit(host, 0x1234u, "emerus", shop_types, 2u, "Red Emerus", nullptr, &kit_part, 1u) == 1);
+    CHECK(vise::vehicle::set_boot_storage(host, veh, true, 0x92FF53C0u) == true);
+    CHECK(vise::vehicle::set_stock_engine_muted(host, veh, true) == true);
+    CHECK(vise::vehicle::set_engine_sound_alias(host, 0xCAFEBABE12345678ull, 0x11223344u) == true);
 
     // 5. vise::ui (5)
     CHECK(vise::ui::show_hint(host, nullptr, nullptr) == std::nullopt);

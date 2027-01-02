@@ -8098,10 +8098,29 @@ type ViseGameUiSettingsApi = {
     row_remove: (id: number) -> (boolean, string?),
 }
 
+type ViseGameUiRadioDisplayBindOpts = {
+    station_hash: number?,
+    station_name: string?,
+    station_id: number?,
+    fallback_picture: ViseGameUiKey?,
+}
+
+type ViseGameUiRadioDisplayArtworkOpts = {
+    picture: ViseGameUiKey?,
+    ready: boolean?,
+    fallback_picture: ViseGameUiKey?,
+}
+
 type ViseGameUiRadioApi = {
     station_add: (name: string, picture_key: ViseGameUiKey?) -> (number | boolean, string?),
     station_remove: (id: number) -> (boolean, string?),
     tile_set: (station_id: number, picture_key: ViseGameUiKey) -> (boolean, string?),
+    display_bind: (opts: ViseGameUiRadioDisplayBindOpts) -> (number | boolean, number | string?),
+    display_unbind: (binding_key: number) -> (boolean, string?),
+    display_set_track: (binding_key: number, view_key: number, revision: number, title: string?, artist: string?) -> (boolean, string?),
+    display_set_artwork: (binding_key: number, view_key: number, revision: number, opts: ViseGameUiRadioDisplayArtworkOpts) -> (boolean, string?),
+    display_advance_view: (binding_key: number?) -> (number | boolean, string?),
+    display_snapshot: (station_hash_or_name: number | string) -> ({ [string]: any }?, string?),
 }
 
 -- vise.gameui.map.style_add options; the colours are 0xRRGGBB, size is 0.5..2.0.
@@ -9256,6 +9275,7 @@ type ViseApi = {
     item: ViseItemApi,
     weapon: ViseWeaponApi,
     spawn: ViseSpawnApi,
+    physics: VisePhysicsApi,
 }
 
 -- Yields the current tick handler for 0..60000 ms of positive host tick time.
@@ -9266,6 +9286,50 @@ declare function WAIT(ms: number): ()
 -- inside a package, require("@/name") resolves <package>/scripts/lib/<name>.luau.
 -- Caches loaded modules per VM, rejects path traversal, and guards circular requires.
 declare function require(module_name: string): any
+
+type VisePhysicsVec3 = {
+    x: number,
+    y: number,
+    z: number,
+}
+
+type VisePhysicsSnapshot = {
+    status: "ok" | "absent" | "no_physics_body" | "unreadable",
+    exists: boolean,
+    has_physics: boolean,
+    is_static: boolean?,
+    is_in_air: boolean?,
+    is_upright: boolean?,
+    mass: number?,
+    speed: number?,
+    pos: VisePhysicsVec3?,
+    rot: VisePhysicsVec3?,
+    velocity: VisePhysicsVec3?,
+    angular_velocity: VisePhysicsVec3?,
+}
+
+type VisePhysicsLeaseReleaseReport = {
+    released: boolean,
+    pending_work_cleared: boolean,
+    state_restored: boolean,
+    prop_removed: boolean,
+    verified_absent: boolean,
+}
+
+type VisePhysicsApi = {
+    snapshot: (entity: string) -> VisePhysicsSnapshot,
+    activate: (entity: string) -> boolean,
+    reset: (entity: string) -> boolean,
+    set_dynamic: (entity: string, dynamic: boolean) -> boolean,
+    set_velocity: (entity: string, x: number, y: number, z: number) -> boolean,
+    set_angular_velocity: (entity: string, x: number, y: number, z: number) -> boolean,
+    apply_force: (entity: string, dx: number, dy: number, dz: number, force: number, force_type: number?, ox: number?, oy: number?, oz: number?, is_dir_rel: boolean?, ignore_up_vec: boolean?, is_force_rel: boolean?) -> boolean,
+    apply_force_com: (entity: string, dx: number, dy: number, dz: number, force: number, force_type: number?, is_dir_rel: boolean?, is_force_rel: boolean?, high_force: boolean?) -> boolean,
+    lease_acquire: (entity: string, ttl_ms: number?, delete_on_release: boolean?) -> (number?, string?),
+    lease_renew: (lease_id: number, ttl_ms: number?) -> (boolean, string?),
+    lease_release: (lease_id: number, delete_prop: boolean?) -> VisePhysicsLeaseReleaseReport,
+    lease_status: (lease_id: number) -> ({ [string]: any }?, string?),
+}
 
 -- Read-only global VISE runtime API table.
 declare vise: ViseApi
