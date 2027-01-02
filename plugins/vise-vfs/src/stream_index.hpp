@@ -315,6 +315,7 @@ struct StreamEntry {
     std::string ext;
     std::uintmax_t file_size = 0u;
     std::filesystem::file_time_type write_time{};
+    bool has_write_time = false;
 
     // Runtime-bound RAGE9 RawStreamer / strPackfileManager metadata:
     uint32_t file_type_id = kInvalidFileTypeId;
@@ -338,8 +339,15 @@ class UnchangedStreamFiles {
 public:
     [[nodiscard]] bool contains(const StreamEntry& entry) noexcept {
         try {
+            if (!entry.has_write_time) {
+                return false;
+            }
+            const std::size_t sep = entry.local_utf8_path.find_last_of("/\\");
+            if (sep == std::string::npos) {
+                return false;
+            }
             // With its separator: "D:" alone is that drive's current folder, not its root.
-            const std::string folder = entry.local_utf8_path.substr(0u, entry.local_utf8_path.find_last_of("/\\") + 1u);
+            const std::string folder = entry.local_utf8_path.substr(0u, sep + 1u);
             if (folders_.insert(folder).second) {
                 list(std::u8string(reinterpret_cast<const char8_t*>(folder.data()), folder.size()));
             }
@@ -357,10 +365,21 @@ private:
         std::error_code ec;
         std::filesystem::directory_iterator it(folder, ec);
         for (const std::filesystem::directory_iterator end{}; !ec && it != end; it.increment(ec)) {
-            const auto path = it->path().u8string();
             std::error_code file_ec;
-            const Stamp stamp{it->file_size(file_ec), it->last_write_time(file_ec)};
-            files_.emplace(std::string(reinterpret_cast<const char*>(path.data()), path.size()), stamp);
+            if (it->is_symlink(file_ec) || file_ec || !it->is_regular_file(file_ec) || file_ec) {
+                continue;
+            }
+            const std::uintmax_t sz = it->file_size(file_ec);
+            if (file_ec) {
+                continue;
+            }
+            const auto mtime = it->last_write_time(file_ec);
+            if (file_ec) {
+                continue;
+            }
+            const auto path = it->path().u8string();
+            files_.emplace(std::string(reinterpret_cast<const char*>(path.data()), path.size()),
+                           Stamp{sz, mtime});
         }
     }
 
@@ -977,13 +996,16 @@ public:
                     std::error_code size_ec;
                     const std::uintmax_t fsize = dir_entry.file_size(size_ec);
                     const std::uintmax_t valid_size = size_ec ? 0u : fsize;
+                    std::error_code time_ec;
+                    const auto mtime = dir_entry.last_write_time(time_ec);
 
                     StreamEntry item{};
                     item.local_utf8_path = std::move(utf8_local);
                     item.stem = std::move(stem);
                     item.ext = std::move(ext);
                     item.file_size = valid_size;
-                    item.write_time = dir_entry.last_write_time(entry_ec);
+                    item.write_time = time_ec ? std::filesystem::file_time_type{} : mtime;
+                    item.has_write_time = !size_ec && !time_ec;
                     item.state = StreamEntryState::Pending;
                     scanned.push_back(ScannedStream{std::move(item), root_order});
                 }
@@ -1004,6 +1026,7 @@ public:
         if (!stats.root_exists) {
             std::unique_lock lock(mutex_);
             entries_.clear();
+            entries_sorted_ = true;
             hash32_map_.clear();
             hash64_map_.clear();
             bound_count_.store(0u, std::memory_order_release);
@@ -1093,6 +1116,7 @@ public:
         {
             std::unique_lock lock(mutex_);
             entries_.swap(next_entries);
+            entries_sorted_ = true;
             hash32_map_.clear();
             hash64_map_.clear();
             bound_count_.store(0u, std::memory_order_release);
@@ -1190,6 +1214,9 @@ public:
 
         std::unique_lock lock(mutex_);
         const std::size_t idx = entries_.size();
+        if (entries_sorted_ && !entries_.empty() && item.local_utf8_path < entries_.back().local_utf8_path) {
+            entries_sorted_ = false;
+        }
         entries_.push_back(std::move(item));
         last_stats_.file_count = entries_.size();
         stream_detail::add_bytes_saturating(last_stats_.total_bytes, file_size);
@@ -1452,18 +1479,28 @@ public:
         return entries_;
     }
 
-    // One scanned entry by its path. scan() keeps the entries sorted by path.
+    // One entry by its path. scan() keeps the entries sorted by path for O(log n) lookup;
+    // falls back to linear search if add_entry() inserted out of order.
     [[nodiscard]] bool get_entry_by_path(std::string_view path, StreamEntry& out) const {
         std::shared_lock lock(mutex_);
-        const auto it = std::lower_bound(entries_.begin(), entries_.end(), path,
-                                         [](const StreamEntry& entry, std::string_view wanted) {
-                                             return entry.local_utf8_path < wanted;
-                                         });
-        if (it == entries_.end() || it->local_utf8_path != path) {
-            return false;
+        if (entries_sorted_) {
+            const auto it = std::lower_bound(entries_.begin(), entries_.end(), path,
+                                             [](const StreamEntry& entry, std::string_view wanted) {
+                                                 return entry.local_utf8_path < wanted;
+                                             });
+            if (it == entries_.end() || it->local_utf8_path != path) {
+                return false;
+            }
+            out = *it;
+            return true;
         }
-        out = *it;
-        return true;
+        for (const auto& entry : entries_) {
+            if (entry.local_utf8_path == path) {
+                out = entry;
+                return true;
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] bool get_entry(std::size_t entry_idx, StreamEntry& out_entry,
@@ -1617,6 +1654,7 @@ private:
     std::atomic_flag syncing_{};
     mutable std::shared_mutex mutex_{};
     std::vector<StreamEntry> entries_{};
+    bool entries_sorted_ = true;
     std::unordered_map<StreamHash32Key, std::size_t, StreamHash32KeyHash> hash32_map_{};
     std::unordered_map<StreamHash64Key, std::size_t, StreamHash64KeyHash> hash64_map_{};
     std::unordered_map<std::string, TextureDonor> donors_{};

@@ -36,6 +36,9 @@ public:
     // the work.
     void start(uint64_t generation, std::vector<File> files, unsigned helpers, Check check) {
         stop();
+        if (check == nullptr) {
+            return;
+        }
         std::vector<State> states(files.size(), State::Unchecked);
         {
             std::lock_guard lock(mutex_);
@@ -45,6 +48,7 @@ public:
             accepted_ = 0u;
             stopping_ = false;
         }
+        changed_.notify_all();
         files_ = std::move(files);
         check_ = check;
         const auto count = std::min<std::size_t>(helpers, files_.size());

@@ -142,6 +142,15 @@ struct FilePrefix {
             out.bytes.clear();
             return out;
         }
+    } else {
+        // On POSIX, opening a directory succeeds; probe a 1-byte read so EISDIR sets badbit
+        // while a genuine empty regular file reaches EOF cleanly.
+        char probe = 0;
+        in.read(&probe, 1);
+        if (in.bad()) {
+            return out;
+        }
+        in.clear();
     }
     out.ok = true;
     out.reason = nullptr;

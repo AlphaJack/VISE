@@ -575,7 +575,9 @@ public:
         for (std::size_t i = 0; i < info.feature_count; ++i) {
             const vise_str_view_t item = info.features[i];
             if (item.len == name.size() &&
-                (item.len == 0u || std::memcmp(item.data, name.data(), item.len) == 0))
+                (item.len == 0u ||
+                 (item.data != nullptr && name.data() != nullptr &&
+                  std::memcmp(item.data, name.data(), item.len) == 0)))
                 return true;
         }
         return false;

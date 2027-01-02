@@ -3646,16 +3646,21 @@ void set_import(void*& slot, void* function) {
 // How often `work` opens a file or asks for its attributes. Each time goes through every file system filter.
 template <typename Work>
 int count_file_lookups(Work&& work) {
-    g_create_file = &CreateFileW;
-    g_file_attributes = &GetFileAttributesExW;
+    struct ImportRestore {
+        void* orig_create = nullptr;
+        void* orig_attrs = nullptr;
+        ~ImportRestore() {
+            set_import(__imp_CreateFileW, orig_create);
+            set_import(__imp_GetFileAttributesExW, orig_attrs);
+        }
+    } restore{__imp_CreateFileW, __imp_GetFileAttributesExW};
+    g_create_file = reinterpret_cast<decltype(&CreateFileW)>(restore.orig_create);
+    g_file_attributes = reinterpret_cast<decltype(&GetFileAttributesExW)>(restore.orig_attrs);
     set_import(__imp_CreateFileW, reinterpret_cast<void*>(&counted_create_file));
     set_import(__imp_GetFileAttributesExW, reinterpret_cast<void*>(&counted_file_attributes));
     g_file_lookups = 0;
     work();
-    const int lookups = g_file_lookups;
-    set_import(__imp_CreateFileW, reinterpret_cast<void*>(g_create_file));
-    set_import(__imp_GetFileAttributesExW, reinterpret_cast<void*>(g_file_attributes));
-    return lookups;
+    return g_file_lookups.load();
 }
 
 void test_stream_checks_open_a_file_once() {
