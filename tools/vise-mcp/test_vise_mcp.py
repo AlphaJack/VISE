@@ -36,6 +36,7 @@ if str(TOOL_DIR) not in sys.path:
 
 import vise_debug  # noqa: E402
 import vise_mcp  # noqa: E402
+import vise_package  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +531,7 @@ class TestViseMcpServer(unittest.TestCase):
         assert init is not None
         self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(init["result"]["serverInfo"]["name"], "vise-mcp")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.0")
 
         # notifications/initialized must return None (no response).
         notif = self.server.handle_message(
@@ -557,6 +559,10 @@ class TestViseMcpServer(unittest.TestCase):
             "vise_inspect_anim",
             "vise_crash_report",
             "vise_search_assets",
+            "vise_validate_package",
+            "vise_check_conflicts",
+            "vise_parse_log",
+            "vise_scaffold_package",
         }
         self.assertEqual(names, expected)
 
@@ -1091,6 +1097,442 @@ class TestViseDebugCli(unittest.TestCase):
                     os.environ["LOCALAPPDATA"] = old_local
                 if old_gdir is not None:
                     os.environ["VISE_GAME_DIR"] = old_gdir
+
+
+# ---------------------------------------------------------------------------
+# VISE 1.4.0 Package Validation, Conflicts, Structured Log & Scaffold Tests
+# ---------------------------------------------------------------------------
+
+
+class TestVise140PackageTools(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = vise_mcp.DevBridgeClient(base_url="http://127.0.0.1:1", timeout=0.5)
+        self.server = vise_mcp.ViseMcpServer(self.client)
+
+    def _call_tool(self, name: str, arguments: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        resp = self.server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments or {}},
+            }
+        )
+        assert resp is not None
+        self.assertNotIn("error", resp)
+        return resp["result"]
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = vise_debug.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_joaat32_known_values(self) -> None:
+        # Lowercased JOAAT32 must be case-insensitive and deterministic.
+        self.assertEqual(
+            vise_package.joaat32_lower("MyCar_Name"),
+            vise_package.joaat32_lower("mycar_name"),
+        )
+        self.assertNotEqual(vise_package.joaat32_lower("american"), 0)
+
+    def test_scaffold_all_three_140_templates_and_validate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            # 1) luau-package with bundled vise.d.luau types via MCP
+            luau_dir = root / "neon_drift"
+            res = self._call_tool(
+                "vise_scaffold_package",
+                {
+                    "name": "neon_drift",
+                    "template": "luau-package",
+                    "out_dir": str(luau_dir),
+                    "author": "Leticia",
+                    "with_types": True,
+                },
+            )
+            self.assertFalse(res["isError"], res["content"][0]["text"])
+            self.assertTrue((luau_dir / "vise.mod.json").is_file())
+            self.assertTrue((luau_dir / "scripts" / "main.luau").is_file())
+            self.assertTrue((luau_dir / "types" / "vise.d.luau").is_file())
+            settings = json.loads((luau_dir / ".vscode" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(settings["luau-lsp.types.definitionFiles"], ["types/vise.d.luau"])
+
+            val_luau = self._call_tool(
+                "vise_validate_package", {"path": str(luau_dir), "strict": True}
+            )
+            self.assertFalse(val_luau["isError"], val_luau["content"][0]["text"])
+
+            # Verify generated Luau script passes validate-luau-scripts.py --strict
+            validator_script = vise_mcp._REPO_ROOT / "scripts" / "validate-luau-scripts.py"
+            proc = subprocess.run(
+                [sys.executable, str(validator_script), str(luau_dir / "scripts" / "main.luau"), "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+            # 2) vfs-labels template via CLI
+            vfs_dir = root / "vice_locale"
+            rc, out, err = self._run_cli(
+                [
+                    "scaffold",
+                    "vice_locale",
+                    "--template",
+                    "vfs-labels",
+                    "--out",
+                    str(vfs_dir),
+                    "--author",
+                    "Leticia",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 0, err)
+            scaf_vfs = json.loads(out)
+            self.assertTrue(scaf_vfs["ok"])
+            self.assertTrue((vfs_dir / "labels" / "american.json").is_file())
+            self.assertTrue((vfs_dir / "labels" / "french.json").is_file())
+            self.assertTrue((vfs_dir / "overrides" / "README.txt").is_file())
+
+            rc, out, err = self._run_cli(["validate-package", str(vfs_dir), "--strict", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(json.loads(out)["ok"])
+
+            # 3) modshop-vehicle template via MCP
+            car_dir = root / "sabre_gt"
+            res_car = self._call_tool(
+                "vise_scaffold_package",
+                {
+                    "name": "sabre_gt",
+                    "template": "modshop-vehicle",
+                    "out_dir": str(car_dir),
+                    "author": "Leticia",
+                    "title": "Sabre GT",
+                },
+            )
+            self.assertFalse(res_car["isError"], res_car["content"][0]["text"])
+            self.assertTrue((car_dir / "modshop" / "sabre_gt.modshop.json").is_file())
+            self.assertTrue((car_dir / "labels" / "american.json").is_file())
+
+            val_car = self._call_tool(
+                "vise_validate_package", {"path": str(car_dir), "strict": True}
+            )
+            self.assertFalse(val_car["isError"], val_car["content"][0]["text"])
+
+    def test_modshop_schema_validation_rules(self) -> None:
+        # Valid items-only vise.modshop.v1
+        valid_items = json.dumps(
+            {
+                "schema": "vise.modshop.v1",
+                "id": "mycar",
+                "items": [
+                    {"item": "mycar_item", "copy": "0x6f41c811", "price": 50000},
+                ],
+            }
+        ).encode("utf-8")
+        r_ok = vise_package.validate_modshop_json(valid_items, source_name="mycar.modshop.json")
+        self.assertTrue(r_ok["ok"], r_ok["errors"])
+        self.assertEqual(r_ok["items_count"], 1)
+
+        # Reject BOM
+        r_bom = vise_package.validate_modshop_json(b"\xef\xbb\xbf" + valid_items)
+        self.assertFalse(r_bom["ok"])
+        self.assertTrue(any("BOM" in e for e in r_bom["errors"]))
+
+        # Reject duplicate JSON keys & __proto__
+        r_dup = vise_package.validate_modshop_json(
+            b'{"schema":"vise.modshop.v1","id":"a","id":"b","items":[{"item":"x","copy":"0x12345678"}]}'
+        )
+        self.assertFalse(r_dup["ok"])
+        self.assertTrue(any("duplicate object key" in e for e in r_dup["errors"]))
+
+        r_proto = vise_package.validate_modshop_json(
+            b'{"schema":"vise.modshop.v1","id":"a","__proto__":{},"items":[{"item":"x","copy":"0x12345678"}]}'
+        )
+        self.assertFalse(r_proto["ok"])
+        self.assertTrue(any("__proto__" in e for e in r_proto["errors"]))
+
+        # Reject self-copy, bad tab ref, out-of-range price/strength, and duplicate hashes
+        bad_modshop = json.dumps(
+            {
+                "schema": "vise.modshop.v1",
+                "id": "bad_car",
+                "tabs": [{"id": "armor"}],
+                "items": [
+                    {"item": "same_key", "copy": "same_key", "price": 200_000_000},
+                ],
+                "parts": [
+                    {"id": "same_key", "tab": "unknown_tab", "strength": 25.0, "share": 2.0},
+                ],
+            }
+        ).encode("utf-8")
+        r_bad = vise_package.validate_modshop_json(bad_modshop)
+        self.assertFalse(r_bad["ok"])
+        joined = "\n".join(r_bad["errors"])
+        self.assertIn("differ from its copy template", joined)
+        self.assertIn("0..100000000", joined)
+        self.assertIn("does not match any declared tab", joined)
+        self.assertIn("duplicate part item hash", joined)
+        self.assertIn("(0, 10]", joined)
+        self.assertIn("(0, 1]", joined)
+
+    def test_labels_validation_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ldir = pathlib.Path(tmp) / "labels"
+            ldir.mkdir()
+            (ldir / "french.json").write_text(
+                json.dumps(
+                    {
+                        "0x00000000": "zero hash",
+                        "has space": "bad key",
+                        "num_val": 123,
+                        "ctrl_val": "bad\x07bell",
+                        "long_ok": "A" * 300,
+                        "MyCar_Name": "First",
+                        "mycar_name": "Collision",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = vise_package.validate_labels_dir(ldir)
+            self.assertFalse(res["ok"])
+            err_blob = "\n".join(res["errors"])
+            self.assertIn("0x00000000 is reserved", err_blob)
+            self.assertIn("without spaces", err_blob)
+            self.assertIn("must be a string", err_blob)
+            self.assertIn("control characters", err_blob)
+            self.assertIn("collides with earlier key", err_blob)
+            warn_blob = "\n".join(res["warnings"])
+            self.assertIn("american.json", warn_blob)
+            self.assertIn("255-byte", warn_blob)
+
+    def test_package_caps_512_scripts_and_bridge_plugin_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = pathlib.Path(tmp) / "big_pack"
+            (pkg / "scripts").mkdir(parents=True)
+            (pkg / "scripts" / "main.luau").write_text("vise.log('ok')\n", encoding="utf-8")
+            # Create 513 total .luau files -> exceeds 1.4.0 512 cap!
+            for idx in range(512):
+                (pkg / "scripts" / f"s_{idx:03d}.luau").write_text("-- s\n", encoding="utf-8")
+            (pkg / "vise.mod.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "vise.mod.v1",
+                        "id": "big_pack",
+                        "entry": "scripts/main.luau",
+                        "plugins": ["plugins/vise-luau.asi"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep = vise_package.validate_package_target(pkg)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["caps"]["core_max_bytes"], 512 * 1024 * 1024)
+            self.assertEqual(rep["caps"]["luau_max_scripts_cap"], 512)
+            err_blob = "\n".join(rep["errors"])
+            self.assertIn("513 .luau files", err_blob)
+            self.assertIn("reserved bridge name", err_blob)
+
+    def test_cross_package_conflicts_overrides_labels_modshop_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = pathlib.Path(tmp)
+            # Loose mods/ override (must win over all packages!)
+            loose_ov = runner / "mods" / "common" / "data" / "handling.meta"
+            loose_ov.parent.mkdir(parents=True)
+            loose_ov.write_text("<loose/>", encoding="utf-8")
+
+            # Package alpha (load_order 10)
+            pkg_a = runner / "packages" / "alpha"
+            (pkg_a / "overrides" / "common" / "data").mkdir(parents=True)
+            (pkg_a / "overrides" / "common" / "data" / "handling.meta").write_text("<a/>", encoding="utf-8")
+            (pkg_a / "overrides" / "platform" / "data").mkdir(parents=True)
+            (pkg_a / "overrides" / "platform" / "data" / "events.ymt").write_text("<a/>", encoding="utf-8")
+            (pkg_a / "labels").mkdir(parents=True)
+            (pkg_a / "labels" / "american.json").write_text(
+                json.dumps({"car_title": "Alpha Car"}), encoding="utf-8"
+            )
+            (pkg_a / "modshop").mkdir(parents=True)
+            (pkg_a / "modshop" / "kit.modshop.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "vise.modshop.v1",
+                        "id": "shared_kit",
+                        "items": [{"item": "shared_item", "copy": "0x6f41c811"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pkg_a / "plugins").mkdir(parents=True)
+            (pkg_a / "plugins" / "custom.asi").write_bytes(b"MZ")
+            (pkg_a / "vise.mod.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "vise.mod.v1",
+                        "id": "alpha",
+                        "load_order": 10,
+                        "plugins": ["plugins/custom.asi"],
+                        "modshop": ["modshop/kit.modshop.json"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Package beta (load_order 20)
+            pkg_b = runner / "packages" / "beta"
+            (pkg_b / "overrides" / "platform" / "data").mkdir(parents=True)
+            (pkg_b / "overrides" / "platform" / "data" / "events.ymt").write_text("<b/>", encoding="utf-8")
+            (pkg_b / "labels").mkdir(parents=True)
+            (pkg_b / "labels" / "american.json").write_text(
+                json.dumps({"CAR_TITLE": "Beta Car"}), encoding="utf-8"
+            )
+            (pkg_b / "modshop").mkdir(parents=True)
+            (pkg_b / "modshop" / "kit.modshop.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "vise.modshop.v1",
+                        "id": "shared_kit",
+                        "items": [{"item": "shared_item", "copy": "0x6f41c811"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pkg_b / "plugins").mkdir(parents=True)
+            (pkg_b / "plugins" / "custom.asi").write_bytes(b"MZ")
+            (pkg_b / "vise.mod.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "vise.mod.v1",
+                        "id": "beta",
+                        "load_order": 20,
+                        "plugins": ["plugins/custom.asi"],
+                        "modshop": ["modshop/kit.modshop.json"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Check via MCP tool
+            mcp_res = self._call_tool("vise_check_conflicts", {"game_dir": str(runner)})
+            self.assertFalse(mcp_res["isError"])
+            self.assertIn("common:/data/handling.meta -> winner: mods/ (loose)", mcp_res["content"][0]["text"])
+            self.assertIn("platform:/data/events.ymt -> winner: alpha", mcp_res["content"][0]["text"])
+
+            # Check exact JSON via CLI
+            rc, out, err = self._run_cli(["conflicts", "--game-dir", str(runner), "--json"])
+            self.assertEqual(rc, 1)  # conflicts present -> exit 1
+            rep = json.loads(out)
+            ov_by_path = {c["vfs_path"]: c for c in rep["override_conflicts"]}
+            self.assertEqual(ov_by_path["common:/data/handling.meta"]["winner"], "mods/ (loose)")
+            self.assertEqual(ov_by_path["platform:/data/events.ymt"]["winner"], "alpha")
+            # Labels: later package (beta) wins!
+            self.assertEqual(len(rep["label_conflicts"]), 1)
+            self.assertEqual(rep["label_conflicts"][0]["winner"], "beta")
+            # Modshop: duplicate id + duplicate item hash
+            ms_types = {c["type"] for c in rep["modshop_conflicts"]}
+            self.assertEqual(ms_types, {"duplicate_modshop_id", "duplicate_item_hash"})
+            # Plugin conflict
+            self.assertEqual(len(rep["plugin_conflicts"]), 1)
+            self.assertEqual(rep["plugin_conflicts"][0]["plugin"], "custom.asi")
+
+    def test_structured_vise_log_diagnostics_mcp_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            log_path = root / "vise.log"
+            log_path.write_text(
+                "\n".join(
+                    [
+                        "[INFO] vise_core bootstrap started; root=D:\\Runner",
+                        "[INFO] matched 1.0.2.1 image game_scarlett_master.exe base=0x140000000 size=134217728 timestamp=0x65A00001",
+                        "[INFO] verified 6829 natives, skipped 0",
+                        "[INFO] loaded plugin 'vise-vfs.asi'",
+                        "[INFO] loaded plugin 'vise-luau.asi'",
+                        "[INFO] plugins: 2 loaded, 0 failed",
+                        "[INFO] [vise-vfs] labels (initial scan): 12 loaded",
+                        "[WARN] [vise-vfs] package labels/french.json skipped: invalid UTF-8",
+                        "[WARN] [modshop] mycar.modshop.json skipped duplicate item",
+                        "[ERROR] [vise-luau] runtime error in drift.luau:42: nil index",
+                        "[WARN] Luau scripts folder has 65 .luau scripts, over max_scripts = 64",
+                        "[ERROR] [fault-guard] caught 0xC0000005 in module=game_scarlett_master.exe rva=0x021365CF",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            # MCP tool with subsystem filter
+            mcp_res = self._call_tool(
+                "vise_parse_log",
+                {"log_path": str(log_path), "level": "warn", "subsystem": "vise-luau"},
+            )
+            self.assertFalse(mcp_res["isError"])
+            txt = mcp_res["content"][0]["text"]
+            self.assertIn("drift.luau:42", txt)
+            self.assertIn("6829", txt)
+
+            # CLI --json full diagnostics
+            rc, out, err = self._run_cli(["parse-log", "--log", str(log_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            diag = json.loads(out)
+            self.assertTrue(diag["ok"])
+            self.assertEqual(diag["level_counts"]["error"], 2)
+            self.assertEqual(diag["level_counts"]["warn"], 3)
+            self.assertEqual(diag["startup"]["verified_natives"], 6829)
+            self.assertEqual(diag["startup"]["loaded_plugins"], ["vise-vfs.asi", "vise-luau.asi"])
+            self.assertEqual(len(diag["subsystems"]["luau"]["script_errors"]), 1)
+            self.assertEqual(diag["subsystems"]["luau"]["script_errors"][0]["script"], "drift.luau")
+            self.assertEqual(len(diag["subsystems"]["faults"]), 1)
+            self.assertEqual(diag["subsystems"]["faults"][0]["exception_code"], "0xC0000005")
+            self.assertTrue(any("512" in r for r in diag["recommendations"]))
+
+    def test_package_512mib_cap_and_crash_report_structured_diagnostics(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            pkg = root / "huge_pkg"
+            (pkg / "scripts").mkdir(parents=True)
+            (pkg / "scripts" / "main.luau").write_text("vise.log('hi')\n", encoding="utf-8")
+            (pkg / "payload.bin").write_bytes(b"x")
+            (pkg / "vise.mod.json").write_text(
+                json.dumps({"schema": "vise.mod.v1", "id": "huge_pkg", "entry": "scripts/main.luau"}),
+                encoding="utf-8",
+            )
+            orig_stat = pathlib.Path.stat
+
+            def fake_stat(self_path: pathlib.Path, *a: Any, **kw: Any) -> Any:
+                st = orig_stat(self_path, *a, **kw)
+                if self_path.name == "payload.bin":
+                    return os.stat_result(
+                        (
+                            st.st_mode,
+                            st.st_ino,
+                            st.st_dev,
+                            st.st_nlink,
+                            st.st_uid,
+                            st.st_gid,
+                            512 * 1024 * 1024 + 1,
+                            st.st_atime,
+                            st.st_mtime,
+                            st.st_ctime,
+                        )
+                    )
+                return st
+
+            with mock.patch.object(pathlib.Path, "stat", new=fake_stat):
+                rep = vise_package.validate_package_target(pkg)
+            self.assertFalse(rep["ok"])
+            self.assertTrue(any("512 MiB" in e for e in rep["errors"]))
+
+            # Verify crash_report enriches vise_log with structured diagnostics
+            crash_dir = root / "crash_run"
+            crash_dir.mkdir()
+            _write_synthetic_crash_dir(crash_dir)
+            crep = vise_mcp.collect_crash_report(str(crash_dir))
+            self.assertTrue(crep["ok"])
+            self.assertIn("diagnostics", crep["vise_log"])
+            self.assertEqual(crep["vise_log"]["diagnostics"]["level_counts"]["error"], 1)
 
 
 if __name__ == "__main__":

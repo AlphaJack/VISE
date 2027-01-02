@@ -32,6 +32,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import vise_mcp  # noqa: E402
+import vise_package  # noqa: E402
 
 
 def _print_json(data: Any) -> None:
@@ -199,6 +200,90 @@ def _cmd_crash(args: argparse.Namespace) -> int:
         _print_json(report)
     else:
         print(vise_mcp.format_crash_report(report))
+    return 0 if report.get("ok", False) else 1
+
+
+def _cmd_validate_package(args: argparse.Namespace) -> int:
+    report = vise_package.validate_package_target(args.path, strict=args.strict)
+    if _as_json(args):
+        _print_json(report)
+    else:
+        print(vise_package.format_package_validation(report))
+    return 0 if report.get("ok", False) else 1
+
+
+def _cmd_conflicts(args: argparse.Namespace) -> int:
+    game_dir = args.game_dir
+    if not args.packages_dir and not game_dir:
+        dirs = vise_mcp.discover_game_dirs(None)
+        if dirs:
+            game_dir = str(dirs[0])
+    if not args.packages_dir and not game_dir:
+        raise ValueError(
+            "Provide --packages-dir or --game-dir (or set VISE_GAME_DIR) to scan for conflicts."
+        )
+    report = vise_package.check_package_conflicts(
+        game_dir=game_dir,
+        packages_dir=args.packages_dir,
+        mods_dir=args.mods_dir,
+    )
+    if _as_json(args):
+        _print_json(report)
+    else:
+        print(vise_package.format_conflict_report(report))
+    return 0 if report.get("ok", False) else 1
+
+
+def _cmd_parse_log(args: argparse.Namespace) -> int:
+    target_log: Optional[pathlib.Path] = None
+    if args.log:
+        target_log = pathlib.Path(args.log).expanduser()
+    else:
+        dirs = vise_mcp.discover_game_dirs(args.game_dir)
+        target_log = vise_mcp._find_newest_file(dirs, ("vise.log",)) if dirs else None
+    if target_log is None or not target_log.is_file():
+        msg = (
+            f"vise.log not found at '{target_log}'."
+            if target_log is not None
+            else "No vise.log found. Pass --log or --game-dir (or set VISE_GAME_DIR)."
+        )
+        if _as_json(args):
+            _print_json({"ok": False, "error": msg})
+        else:
+            print(f"Error: {msg}", file=sys.stderr)
+        return 1
+    report = vise_package.parse_vise_log_file(
+        target_log,
+        min_level=args.level,
+        subsystem=args.subsystem,
+        grep=args.grep,
+        max_entries=args.limit,
+    )
+    if _as_json(args):
+        _print_json(report)
+    else:
+        print(vise_package.format_log_diagnostics(report))
+    return 0 if report.get("ok", False) else 1
+
+
+def _cmd_scaffold(args: argparse.Namespace) -> int:
+    report = vise_package.scaffold_package(
+        name=args.name,
+        template=args.template,
+        out_dir=args.out,
+        author=args.author,
+        title=args.title,
+        with_types=args.with_types,
+        force=args.force,
+    )
+    if _as_json(args):
+        _print_json(report)
+    else:
+        print(
+            f"Scaffolded VISE 1.4.0 '{report['template']}' package '{report['id']}' in {report['out_dir']}:"
+        )
+        for rel in report["files"]:
+            print(f"  {rel}")
     return 0 if report.get("ok", False) else 1
 
 
@@ -440,6 +525,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_doctor.add_argument("--game-dir", default=None, help="Optional runner/game directory to inspect vise.ini")
     p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_val = sub.add_parser(
+        "validate-package",
+        parents=[_build_global_parent()],
+        help="Validate a 1.4.0 mod package, packages/ dir, .modshop.json, or labels/ folder (offline)",
+    )
+    p_val.add_argument("path", help="Target package dir, packages/ root, *.modshop.json, or labels/ path")
+    p_val.add_argument("--strict", action="store_true", help="Treat warnings as failures")
+    p_val.set_defaults(func=_cmd_validate_package)
+
+    p_conf = sub.add_parser(
+        "conflicts",
+        parents=[_build_global_parent()],
+        help="Detect cross-package overrides/, labels/, .modshop.json, and plugin conflicts (offline)",
+    )
+    p_conf.add_argument("--game-dir", default=None, help="Runner/game directory containing packages/ and mods/")
+    p_conf.add_argument("--packages-dir", default=None, help="Explicit packages/ directory")
+    p_conf.add_argument("--mods-dir", default=None, help="Explicit loose mods/ directory")
+    p_conf.set_defaults(func=_cmd_conflicts)
+
+    p_plog = sub.add_parser(
+        "parse-log",
+        parents=[_build_global_parent()],
+        help="Parse vise.log into structured 1.4.0 diagnostics (offline)",
+    )
+    p_plog.add_argument("--log", default=None, help="Explicit vise.log path")
+    p_plog.add_argument("--game-dir", default=None, help="Runner/game directory override")
+    p_plog.add_argument("--level", choices=vise_package.VALID_LOG_LEVELS, default="trace", help="Minimum level")
+    p_plog.add_argument("--subsystem", default=None, help="Subsystem substring filter (e.g. vise-vfs, modshop)")
+    p_plog.add_argument("--grep", default=None, help="Case-insensitive regex filter")
+    p_plog.add_argument("--limit", type=int, default=200, help="Max matched entries (default 200)")
+    p_plog.set_defaults(func=_cmd_parse_log)
+
+    p_scaf = sub.add_parser(
+        "scaffold",
+        parents=[_build_global_parent()],
+        help="Scaffold a 1.4.0 VISE package (luau-package, vfs-labels, or modshop-vehicle)",
+    )
+    p_scaf.add_argument("name", help="Lowercase package ID slug")
+    p_scaf.add_argument(
+        "--template",
+        choices=vise_package.SCAFFOLD_TEMPLATES,
+        default="luau-package",
+        help="Package template (default: luau-package)",
+    )
+    p_scaf.add_argument("--out", default=None, help="Destination directory (default: ./<name>)")
+    p_scaf.add_argument("--author", default="Author", help="Author name")
+    p_scaf.add_argument("--title", default=None, help="Display title")
+    p_scaf.add_argument("--with-types", action="store_true", help="Bundle sdk/luau/vise.d.luau into types/")
+    p_scaf.add_argument("--force", action="store_true", help="Allow writing into a non-empty directory")
+    p_scaf.set_defaults(func=_cmd_scaffold)
 
     return parser
 

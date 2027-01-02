@@ -6,7 +6,8 @@ directly to a running GTA VI + VISE session via the loopback-only VISE DevBridge
 HTTP API.
 
 - [`vise_mcp.py`](vise_mcp.py) — stdio JSON-RPC 2.0 MCP server (newline-delimited and `Content-Length` framing)
-- [`vise_debug.py`](vise_debug.py) — standalone CLI sharing the same HTTP client and crash parser
+- [`vise_package.py`](vise_package.py) — offline 1.4.0 package validation, `.modshop.json` / `labels/` schema checks, conflict detection, structured `vise.log` diagnostics, and package scaffolding
+- [`vise_debug.py`](vise_debug.py) — standalone CLI sharing the same HTTP client, crash parser, and 1.4.0 package tools
 - [`test_vise_mcp.py`](test_vise_mcp.py) — self-contained `unittest` suite with an in-process mock DevBridge server
 
 For full setup instructions, security notes, and debugging workflows, see
@@ -109,6 +110,11 @@ VISE_DEV_BRIDGE_URL = "http://127.0.0.1:19660"
 | `vise_inspect_player` | `POST /v1/eval` | Reads player ped coords, heading, model hash, health, wanted level, and vehicle |
 | `vise_inspect_anim` | `POST /v1/eval` | Inspects anim dict existence, load state, playback state, pose API, and custom `.zcd` packs |
 | `vise_crash_report` | Local disk (`vise.log`, crash logs) | Works offline: extracts exception code, faulting module+RVA, stack frames, and log tail |
+| `vise_search_assets` | Local repo catalogs | Works offline: searches checked-in wardrobe, vehicle, ped, weapon, prop, anim, and 1.0.2.1 native catalogs |
+| `vise_validate_package` | Local disk (`vise.mod.json`, `.modshop.json`, `labels/`) | Works offline: validates 1.4.0 package schema, 512 MiB / 512 scripts caps, `.modshop.json`, and `labels/*.json` |
+| `vise_check_conflicts` | Local disk (`packages/`, `mods/`) | Works offline: detects `overrides/`, `labels/`, `.modshop.json`, and plugin collisions with load-order winners |
+| `vise_parse_log` | Local disk (`vise.log`) | Works offline: structured `vise.log` diagnostics (startup metadata, per-subsystem breakdown, faults, fix hints) |
+| `vise_scaffold_package` | Local disk | Works offline: scaffolds 1.4.0 `luau-package`, `vfs-labels`, or `modshop-vehicle` templates |
 
 ## 4. Standalone CLI (`vise_debug.py`)
 
@@ -122,6 +128,10 @@ python tools/vise-mcp/vise_debug.py perf --top 10 --sort max_us
 python tools/vise-mcp/vise_debug.py scripts
 python tools/vise-mcp/vise_debug.py reload
 python tools/vise-mcp/vise_debug.py crash --game-dir "C:\path\to\runner"
+python tools/vise-mcp/vise_debug.py validate-package path/to/packages/my_mod
+python tools/vise-mcp/vise_debug.py conflicts --game-dir "C:\path\to\runner"
+python tools/vise-mcp/vise_debug.py parse-log --game-dir "C:\path\to\runner" --level warn
+python tools/vise-mcp/vise_debug.py scaffold my_car --template modshop-vehicle --out ./my_car
 ```
 
 Pass `--url`, `--token`, `--timeout`, or `--json` on any subcommand.

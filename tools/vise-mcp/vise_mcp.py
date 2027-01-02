@@ -30,8 +30,14 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any, BinaryIO, Callable, Optional
 
+_THIS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import vise_package  # noqa: E402
+
 SERVER_NAME = "vise-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.4.0"
 DEFAULT_PORT = 19660
 DEFAULT_URL = f"http://127.0.0.1:{DEFAULT_PORT}"
 DEFAULT_TIMEOUT_S = 5.0
@@ -814,7 +820,13 @@ def collect_crash_report(
     vise_section: Optional[dict[str, Any]] = None
     if vise_log_file is not None:
         text = vise_log_file.read_text(encoding="utf-8", errors="replace")
-        vise_section = {**_file_meta(vise_log_file), **parse_crash_text(text, tail_lines=tail_lines)}
+        vise_section = {
+            **_file_meta(vise_log_file),
+            **parse_crash_text(text, tail_lines=tail_lines),
+            "diagnostics": vise_package.parse_vise_log_text(
+                text, source_path=str(vise_log_file), max_entries=50
+            ),
+        }
 
     # Build top-level summary preferring dedicated crash log, falling back to vise.log.
     primary = crash_section or vise_section or {}
@@ -1812,6 +1824,147 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "vise_validate_package",
+        "description": (
+            "Validate a VISE 1.4.0 mod package, a packages/ directory, a .modshop.json "
+            "manifest, or a labels/ JSON folder offline. Checks vise.mod.v1 schema, "
+            "512 MiB core / 2 GiB asset / 512 Luau script caps, .modshop.json schema, "
+            "and per-language labels/<lang>.json keys and UTF-8 values."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to a package folder, packages/ root, vise.mod.json, *.modshop.json, or labels/ path.",
+                },
+                "strict": {
+                    "type": "boolean",
+                    "description": "Treat warnings as validation failures (default false).",
+                    "default": False,
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vise_check_conflicts",
+        "description": (
+            "Scan installed VISE packages and loose mods/ offline for Layer 1 overrides/ "
+            "virtual path collisions, labels/ JOAAT32 hash overlaps, .modshop.json duplicate "
+            "IDs/item hashes, and duplicate package plugins, reporting exact load-order winners."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "game_dir": {
+                    "type": "string",
+                    "description": "Optional runner/game directory containing packages/ and mods/.",
+                },
+                "packages_dir": {
+                    "type": "string",
+                    "description": "Optional explicit packages/ directory override.",
+                },
+                "mods_dir": {
+                    "type": "string",
+                    "description": "Optional explicit loose mods/ directory override.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vise_parse_log",
+        "description": (
+            "Parse a local vise.log file offline into structured 1.4.0 diagnostics: "
+            "startup/image/native metadata, per-level and per-subsystem counts, VFS/ModShop/Luau "
+            "summaries, fault records, filtered entries, and actionable fix recommendations."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "log_path": {
+                    "type": "string",
+                    "description": "Explicit path to a vise.log file (optional; else auto-discovered from game_dir).",
+                },
+                "game_dir": {
+                    "type": "string",
+                    "description": "Optional runner/game directory override (else VISE_GAME_DIR or auto-discovered).",
+                },
+                "level": {
+                    "type": "string",
+                    "enum": list(VALID_LOG_LEVELS),
+                    "description": "Minimum log level for returned entries (default 'trace').",
+                    "default": "trace",
+                },
+                "subsystem": {
+                    "type": "string",
+                    "description": "Optional subsystem substring filter (e.g. 'vise-vfs', 'vise-luau', 'modshop', 'fault-guard').",
+                },
+                "grep": {
+                    "type": "string",
+                    "description": "Optional case-insensitive regex filter on log messages.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum filtered entries to return (1..2000, default 200).",
+                    "default": 200,
+                    "minimum": 1,
+                    "maximum": 2000,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vise_scaffold_package",
+        "description": (
+            "Create a clean VISE 1.4.0 mod package from a template ('luau-package' with "
+            "vise.d.luau types, 'vfs-labels' override + localization mod, or 'modshop-vehicle' "
+            "add-on vehicle .modshop.json mod) and validate the generated package."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Lowercase package ID slug matching '[a-z0-9][a-z0-9_-]*'.",
+                },
+                "template": {
+                    "type": "string",
+                    "enum": list(vise_package.SCAFFOLD_TEMPLATES),
+                    "description": "Template kind: 'luau-package', 'vfs-labels', or 'modshop-vehicle'.",
+                },
+                "out_dir": {
+                    "type": "string",
+                    "description": "Destination directory for the scaffolded package.",
+                },
+                "author": {
+                    "type": "string",
+                    "description": "Optional author name (default 'Author').",
+                    "default": "Author",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional human-readable display title.",
+                },
+                "with_types": {
+                    "type": "boolean",
+                    "description": "Copy sdk/luau/vise.d.luau into types/vise.d.luau for standalone luau-package templates.",
+                    "default": False,
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Allow writing into a non-empty output directory (default false).",
+                    "default": False,
+                },
+            },
+            "required": ["name", "template", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -1840,6 +1993,10 @@ class ViseMcpServer:
             "vise_inspect_anim": self._tool_inspect_anim,
             "vise_crash_report": self._tool_crash_report,
             "vise_search_assets": self._tool_search_assets,
+            "vise_validate_package": self._tool_validate_package,
+            "vise_check_conflicts": self._tool_check_conflicts,
+            "vise_parse_log": self._tool_parse_log,
+            "vise_scaffold_package": self._tool_scaffold_package,
         }
 
     # --- Tool Implementations ---
@@ -2028,6 +2185,122 @@ class ViseMcpServer:
             "isError": not bool(data.get("ok", False)),
         }
 
+    def _tool_validate_package(self, args: dict[str, Any]) -> dict[str, Any]:
+        target = args.get("path")
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("Missing required string parameter 'path'.")
+        strict = bool(args.get("strict", False))
+        report = vise_package.validate_package_target(target.strip(), strict=strict)
+        text = vise_package.format_package_validation(report)
+        return {
+            "content": [
+                {"type": "text", "text": f"{text}\n\n```json\n{json.dumps(report, indent=2)}\n```"}
+            ],
+            "isError": not bool(report.get("ok", False)),
+        }
+
+    def _tool_check_conflicts(self, args: dict[str, Any]) -> dict[str, Any]:
+        game_dir = args.get("game_dir") or self.default_game_dir
+        packages_dir = args.get("packages_dir")
+        mods_dir = args.get("mods_dir")
+        if not packages_dir and not game_dir:
+            dirs = discover_game_dirs(None)
+            if dirs:
+                game_dir = str(dirs[0])
+        if not packages_dir and not game_dir:
+            raise ValueError(
+                "Provide 'packages_dir' or 'game_dir' (or set VISE_GAME_DIR) to scan for conflicts."
+            )
+        report = vise_package.check_package_conflicts(
+            game_dir=str(game_dir) if game_dir else None,
+            packages_dir=str(packages_dir) if packages_dir else None,
+            mods_dir=str(mods_dir) if mods_dir else None,
+        )
+        text = vise_package.format_conflict_report(report)
+        return {
+            "content": [
+                {"type": "text", "text": f"{text}\n\n```json\n{json.dumps(report, indent=2)}\n```"}
+            ],
+            "isError": False,
+        }
+
+    def _tool_parse_log(self, args: dict[str, Any]) -> dict[str, Any]:
+        log_path_arg = args.get("log_path")
+        game_dir = args.get("game_dir") or self.default_game_dir
+        level = str(args.get("level", "trace"))
+        subsystem = args.get("subsystem")
+        sub_str = str(subsystem) if subsystem is not None and str(subsystem).strip() else None
+        grep = args.get("grep")
+        grep_str = str(grep) if grep is not None and str(grep) != "" else None
+        limit = int(args.get("limit", 200))
+
+        target_log: Optional[pathlib.Path] = None
+        if isinstance(log_path_arg, str) and log_path_arg.strip():
+            target_log = pathlib.Path(log_path_arg.strip()).expanduser()
+        else:
+            dirs = discover_game_dirs(str(game_dir) if game_dir else None)
+            target_log = _find_newest_file(dirs, ("vise.log",)) if dirs else None
+
+        if target_log is None or not target_log.is_file():
+            msg = (
+                f"vise.log not found at '{target_log}'."
+                if target_log is not None
+                else "No vise.log found. Pass log_path or game_dir (or set VISE_GAME_DIR)."
+            )
+            return {
+                "content": [{"type": "text", "text": msg}],
+                "isError": True,
+            }
+
+        report = vise_package.parse_vise_log_file(
+            target_log,
+            min_level=level,
+            subsystem=sub_str,
+            grep=grep_str,
+            max_entries=limit,
+        )
+        text = vise_package.format_log_diagnostics(report)
+        return {
+            "content": [
+                {"type": "text", "text": f"{text}\n\n```json\n{json.dumps(report, indent=2)}\n```"}
+            ],
+            "isError": not bool(report.get("ok", False)),
+        }
+
+    def _tool_scaffold_package(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = args.get("name")
+        template = args.get("template")
+        out_dir = args.get("out_dir")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Missing required string parameter 'name'.")
+        if not isinstance(template, str) or not template.strip():
+            raise ValueError("Missing required string parameter 'template'.")
+        if not isinstance(out_dir, str) or not out_dir.strip():
+            raise ValueError("Missing required string parameter 'out_dir'.")
+        report = vise_package.scaffold_package(
+            name=name,
+            template=template,
+            out_dir=out_dir,
+            author=str(args.get("author") or "Author"),
+            title=str(args["title"]) if args.get("title") else None,
+            with_types=bool(args.get("with_types", False)),
+            force=bool(args.get("force", False)),
+            repo_root=_REPO_ROOT,
+        )
+        lines = [
+            f"Scaffolded VISE 1.4.0 '{report['template']}' package '{report['id']}' in {report['out_dir']}:",
+            *[f"  - {rel}" for rel in report["files"]],
+        ]
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "\n".join(lines) + f"\n\n```json\n{json.dumps(report, indent=2)}\n```",
+                }
+            ],
+            "isError": not bool(report.get("ok", False)),
+        }
+
     # --- JSON-RPC 2.0 Protocol Handler ---
 
     @staticmethod
@@ -2086,12 +2359,13 @@ class ViseMcpServer:
                         "version": SERVER_VERSION,
                     },
                     "instructions": (
-                        "VISE DevBridge MCP server for live GTA VI debugging. "
+                        "VISE DevBridge MCP server (1.4.0) for live GTA VI debugging and offline mod authoring. "
                         "Use vise_status to verify connection, vise_screenshot to inspect "
                         "the live DX12 frame, vise_eval / vise_inspect_player / vise_inspect_anim "
                         "to run Luau diagnostics on the game thread, vise_logs & vise_perf for "
-                        "telemetry, vise_reload for hot-reload, vise_crash_report for offline "
-                        "crash triage, and vise_search_assets to search checked-in catalogs."
+                        "telemetry, vise_reload for hot-reload, vise_crash_report & vise_parse_log for offline "
+                        "crash/log triage, vise_search_assets to search checked-in catalogs, and "
+                        "vise_validate_package / vise_check_conflicts / vise_scaffold_package for 1.4.0 packages."
                     ),
                 },
             )
