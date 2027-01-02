@@ -2403,6 +2403,50 @@ class InstallViseCmdTests(unittest.TestCase):
             self.assertIn(f"{key}=none", ini)
         self.assertEqual(self.read("plugins/Kerosene.asi"), "kerosene asi 0.12.0")
 
+    def test_enginehook_wingvin_and_vesper_2_0_install_and_warnings(self) -> None:
+        self.make_bundle("1")
+
+        # 1. EngineHook install preserves enginehook.toml and logs post-crash Mods reminder.
+        eh = self.root / "EngineHook"
+        eh.mkdir()
+        (eh / "enginehook.exe").touch()
+        (eh / "enginehook.toml").write_text("[paths]\ndata_dir = 'data'\n", encoding="utf-8")
+        self.runner = eh
+        eh_out = self.run_installer("/install")
+        self.assertTrue((eh / "xinput1_4.dll").is_file())
+        self.assertTrue((eh / "enginehook.toml").is_file())
+        self.assertIn("EngineHook disables mods", eh_out)
+        eh_rec = json.loads((eh / ".vise-install-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(eh_rec["runner_exes"], ["enginehook.exe"])
+
+        # 2. WingVIn install warns when bundled mods/vise/vise.dll also exists.
+        wv = self.root / "WingVIn"
+        (wv / "mods" / "vise").mkdir(parents=True)
+        (wv / "WingVIn.exe").touch()
+        (wv / "mods" / "vise" / "vise.dll").touch()
+        self.runner = wv
+        wv_out = self.run_installer("/install")
+        self.assertTrue((wv / "xinput1_4.dll").is_file())
+        self.assertIn("WingVIn already bundles VISE", wv_out)
+        wv_rec = json.loads((wv / ".vise-install-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(wv_rec["runner_exes"], ["WingVIn.exe"])
+
+        # 3. Vesper 2.0 nested layout with XeSS-FG warns if preserved vise.ini has frame_gen_compat = off.
+        vesper_root = self.root / "Vesper-2.0"
+        vesper_dir = vesper_root / "vesper"
+        (vesper_dir / "xess").mkdir(parents=True)
+        (vesper_root / "VesperLauncher.exe").touch()
+        (vesper_dir / "vesper.exe").touch()
+        (vesper_dir / "vesper_engine.dll").touch()
+        (vesper_dir / "xess" / "libxess_fg.dll").touch()
+        (vesper_dir / "vise.ini").write_text("[vise]\nframe_gen_compat = off\n", encoding="utf-8")
+        self.runner = vesper_root
+        v_out = self.run_installer("/install")
+        self.assertTrue((vesper_dir / "xinput1_4.dll").is_file())
+        self.assertFalse((vesper_root / "xinput1_4.dll").exists())
+        self.assertIn("libxess_fg.dll", v_out)
+        self.assertIn("frame_gen_compat=off", v_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

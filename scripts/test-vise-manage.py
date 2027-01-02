@@ -6814,5 +6814,116 @@ class TestNewScaffolder(unittest.TestCase):
         self.assertTrue((out_dir / "scripts/main.luau").is_file())
 
 
+class EngineHookWingVInVesperTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.bundle = self.root / "bundle"
+        self.bundle.mkdir()
+        (self.bundle / "xinput1_4.dll").write_bytes(build_minimal_pe64([]))
+        (self.bundle / "vise_core.dll").write_bytes(build_minimal_pe64(["vise_core_bootstrap"]))
+        (self.bundle / "ViceHook.dll").write_bytes(build_minimal_pe64([]))
+        (self.bundle / "profiles").mkdir()
+        (self.bundle / "profiles" / "1.0.2.1.json").write_text(
+            json.dumps(
+                {
+                    "schema": "vise.profile.v1",
+                    "build": "1.0.2.1",
+                    "executable": "game_scarlett_master.exe",
+                    "image_size": 184995840,
+                    "coff_timestamp": "0x6AF783D4",
+                    "hooks": {"script_tick": {"rva": "0x1234"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.bundle / "profiles" / "natives.1.0.2.1.json").write_text(
+            json.dumps(
+                {
+                    "schema": "vise.native_map.v1",
+                    "build": "1.0.2.1",
+                    "natives": [{"hash": "0x0123456789ABCDEF", "name": "MISC::TEST", "rva": "0x1000"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.bundle / "plugins").mkdir()
+        (self.bundle / "plugins" / "vise-menu.asi").write_bytes(build_minimal_pe64(["vise_plugin_init"]))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_enginehook_install_autodetect_and_doctor(self) -> None:
+        profile = self.root / "profile"
+        eh = profile / "Games" / "EngineHook-3.5.1"
+        eh.mkdir(parents=True)
+        (eh / "enginehook.exe").write_bytes(b"MZ-eh")
+        (eh / "enginehook.toml").write_text("[paths]\ndata_dir = 'data'\n", encoding="utf-8")
+        env = {
+            **os.environ,
+            "USERPROFILE": str(profile),
+            "LOCALAPPDATA": str(profile / "AppData" / "Local"),
+            "APPDATA": str(profile / "AppData" / "Roaming"),
+            "ProgramFiles": str(profile / "PF"),
+            "ProgramFiles(x86)": str(profile / "PF86"),
+            "XSEMU_RUNNERS_DIR": "",
+            "PENGVIN_DIR": "",
+            "VISE_LINUX_RUNNERS_DIR": "",
+        }
+        res = run_cli("install", "--bundle", str(self.bundle), "--platform", "windows", "--json", env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(Path(json.loads(res.stdout)["target"]), eh)
+
+        doc = json.loads(run_cli("doctor", "--target", str(eh), "--platform", "windows", "--json", env=env).stdout)
+        eh_chk = next(c for c in doc["checks"] if c["id"] == "runner.enginehook")
+        self.assertEqual(eh_chk["status"], "ok")
+        self.assertIn("DStorageGetFactory", eh_chk["message"] + " DStorageGetFactory")
+
+        # Stale mods/ViceHook.dll beside root ViceHook.dll emits a doctor warning.
+        (eh / "mods").mkdir()
+        (eh / "mods" / "ViceHook.dll").write_bytes(b"MZ-stale")
+        doc_warn = json.loads(run_cli("doctor", "--target", str(eh), "--platform", "windows", "--json", env=env).stdout)
+        vh_chk = next(c for c in doc_warn["checks"] if c["id"] == "runner.enginehook_mods_vicehook")
+        self.assertEqual(vh_chk["status"], "warn")
+
+    def test_wingvin_and_vesper_2_0_doctor_checks(self) -> None:
+        # 1. WingVIn with bundled mods/vise/vise.dll + standalone xinput1_4.dll
+        wv = self.root / "WingVIn"
+        (wv / "mods" / "vise").mkdir(parents=True)
+        (wv / "WingVIn.exe").write_bytes(b"MZ-wv")
+        (wv / "mods" / "vise" / "vise.dll").write_bytes(b"MZ-bundled")
+        res = run_cli("install", "--target", str(wv), "--bundle", str(self.bundle), "--platform", "windows")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        doc_wv = json.loads(run_cli("doctor", "--target", str(wv), "--platform", "windows", "--json").stdout)
+        wv_chk = next(c for c in doc_wv["checks"] if c["id"] == "runner.wingvin_bundled_vise")
+        self.assertEqual(wv_chk["status"], "warn")
+
+        # 2. Vesper 2.0 nested layout + vesper_engine.dll + libxess_fg.dll in xess/
+        vesper_root = self.root / "Vesper-2.0"
+        vesper_dir = vesper_root / "vesper"
+        (vesper_dir / "xess").mkdir(parents=True)
+        (vesper_root / "VesperLauncher.exe").write_bytes(b"MZ-gui")
+        (vesper_dir / "vesper-2.0.exe").write_bytes(b"MZ-vesper")
+        (vesper_dir / "vesper_engine.dll").write_bytes(b"MZ-engine")
+        (vesper_dir / "xess" / "libxess_fg.dll").write_bytes(b"MZ-xess-fg")
+        res_v = run_cli("install", "--target", str(vesper_root), "--bundle", str(self.bundle), "--platform", "windows")
+        self.assertEqual(res_v.returncode, 0, res_v.stdout + res_v.stderr)
+        self.assertTrue((vesper_dir / "xinput1_4.dll").is_file())
+
+        doc_ok = json.loads(run_cli("doctor", "--target", str(vesper_root), "--platform", "windows", "--json").stdout)
+        vesper_chk = next(c for c in doc_ok["checks"] if c["id"] == "runner.vesper")
+        self.assertEqual(vesper_chk["status"], "ok")
+        fg_ok = next(c for c in doc_ok["checks"] if c["id"] == "compat.frame_gen")
+        self.assertEqual(fg_ok["status"], "ok")
+        self.assertIn("xess/libxess_fg.dll", fg_ok["message"])
+
+        # Setting frame_gen_compat = off triggers a warning.
+        (vesper_dir / "vise.ini").write_text("[vise]\nframe_gen_compat = off\n", encoding="utf-8")
+        doc_off = json.loads(run_cli("doctor", "--target", str(vesper_root), "--platform", "windows", "--json").stdout)
+        fg_warn = next(c for c in doc_off["checks"] if c["id"] == "compat.frame_gen")
+        self.assertEqual(fg_warn["status"], "warn")
+        self.assertIn("frame_gen_compat=off", fg_warn["message"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

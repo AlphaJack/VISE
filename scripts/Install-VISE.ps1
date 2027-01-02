@@ -34,6 +34,7 @@ $RUNNER_PATTERNS = @(
     'minixs*.exe',
     'minivi*.exe',
     'darner*.exe',
+    'enginehook*.exe',
     'suspect-native.exe',
     'victory*.exe',
     'oceandrive*.exe',
@@ -51,6 +52,7 @@ $RUNNER_PATTERNS = @(
     'leila.exe',
     'leonida.exe',
     'palmline.exe',
+    'wingvin*.exe',
     'pengvin*.exe',
     'port.exe',
     'ravana.exe',
@@ -548,7 +550,7 @@ function Get-RunnerExesInDir {
 
 function Test-HasRunnerMarkers {
     param([string]$Dir)
-    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', 'pengvin.toml', '.larp-root', 'game-dir.txt', 'PLAY.cmd', 'START.cmd', 'MAKE.cmd', 'render.pack', 'made.txt')) {
+    foreach ($name in @('config.toml', 'victory.toml', 'larp.toml', 'pengvin.toml', 'enginehook.toml', 'vesper.toml', '.larp-root', 'game-dir.txt', 'PLAY.cmd', 'START.cmd', 'MAKE.cmd', 'render.pack', 'made.txt')) {
         if ([System.IO.File]::Exists((Join-Path $Dir $name))) { return $true }
     }
     $assetCount = 0
@@ -556,7 +558,7 @@ function Test-HasRunnerMarkers {
         if ([System.IO.Directory]::Exists((Join-Path $Dir $name))) { $assetCount++ }
     }
     return ($assetCount -ge 2 -or @(Get-ChildItem -LiteralPath $Dir -Filter '*.dll' -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^(xinput|d3d12|xenon|scarlett|xmem|hustler_game|darner_native).*\.dll$' } |
+        Where-Object { $_.Name -match '^(xinput|d3d12|xenon|scarlett|xmem|hustler_game|darner_native|vesper_engine).*\.dll$' } |
         Select-Object -First 1).Count -gt 0)
 }
 
@@ -774,6 +776,89 @@ function Write-PreservedOverlayViceHookWarning {
     if ($plugins.Count -eq 0) { return }
     Write-Warn ("enable_overlay=false in the preserved vise.ini hides ViceHook overlay draws for " + ($plugins -join ', ') + '.')
     Write-Warn 'Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render.'
+}
+
+$FRAME_GEN_MODULE_FILES = @(
+    'sl.interposer.dll', 'sl.dlss_g.dll', 'sl.dlssg.dll', 'nvngx_dlssg.dll',
+    'amd_fidelityfx_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll',
+    'ffx_framegeneration_dx12.dll', 'ffx_frameinterpolation_x64.dll',
+    'libxess_fg.dll'
+)
+$FRAME_GEN_SUBDIRS = @(
+    'plugins', 'mods', 'bin', 'streamline', 'nvidia', 'ngx', '_nvngx',
+    'xess', 'dlss', 'fsr', 'upscalers'
+)
+
+function Test-ViseIniFrameGenOff {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ([int][char]$Text[0] -eq 0xFEFF) { $Text = $Text.Substring(1) }
+    $section = 'vise'
+    $isOff = $false
+    foreach ($raw in ($Text -split '\r?\n')) {
+        $line = $raw
+        $cut = $line.IndexOfAny(@([char]'#', [char]';'))
+        if ($cut -ge 0) { $line = $line.Substring(0, $cut) }
+        $line = $line.Trim()
+        if (-not $line) { continue }
+        if ($line.StartsWith('[')) {
+            if ($line.EndsWith(']') -and $line.Length -ge 2) {
+                $section = $line.Substring(1, $line.Length - 2).Trim().ToLowerInvariant()
+            }
+            continue
+        }
+        if ($section -ne 'vise') { continue }
+        $eq = $line.IndexOf('=')
+        if ($eq -lt 1) { continue }
+        $key = $line.Substring(0, $eq).Trim().ToLowerInvariant()
+        if ($key -ne 'frame_gen_compat') { continue }
+        $value = $line.Substring($eq + 1).Trim().ToLowerInvariant()
+        $isOff = ($value -eq 'off')
+    }
+    return $isOff
+}
+
+function Get-FrameGenModulesInDir {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($dll in $FRAME_GEN_MODULE_FILES) {
+        if (Test-RegularPayloadFile (Join-Path $TargetDir $dll)) {
+            [void]$found.Add($dll)
+            continue
+        }
+        foreach ($sub in $FRAME_GEN_SUBDIRS) {
+            if (Test-RegularPayloadFile (Join-Path (Join-Path $TargetDir $sub) $dll)) {
+                [void]$found.Add("$sub\$dll")
+                break
+            }
+        }
+    }
+    return @($found)
+}
+
+function Write-RunnerCompatWarnings {
+    param([Parameter(Mandatory = $true)][string]$TargetDir, [string[]]$RunnerExes = @())
+    if ($RunnerExes -like 'enginehook*.exe' -or [IO.File]::Exists((Join-Path $TargetDir 'enginehook.exe'))) {
+        Write-Info "EngineHook disables mods after a crash or force-close; re-enable them on EngineHook's Mods page if needed."
+        Write-Info 'Keep VISE plugins in plugins\ and EngineHook data mods in data\mods\.'
+    }
+    if (($RunnerExes -like 'wingvin*.exe' -or [IO.File]::Exists((Join-Path $TargetDir 'WingVIn.exe'))) -and
+        (Test-RegularPayloadFile (Join-Path $TargetDir 'mods\vise\vise.dll'))) {
+        Write-Warn 'WingVIn already bundles VISE in mods\vise\vise.dll. Keep either the bundled mod or standalone xinput1_4.dll active, not both.'
+    }
+    $fgModules = @(Get-FrameGenModulesInDir -TargetDir $TargetDir)
+    if ($fgModules.Count -gt 0) {
+        $iniPath = Join-Path $TargetDir 'vise.ini'
+        if (Test-RegularPayloadFile $iniPath) {
+            try {
+                $iniText = [System.IO.File]::ReadAllText($iniPath)
+                if (Test-ViseIniFrameGenOff -Text $iniText) {
+                    Write-Warn ("Frame generation modules detected (" + ($fgModules -join ', ') + '), but frame_gen_compat=off in vise.ini forces shared DX12 hooks and disables DLSS/FSR/XeSS Frame Generation.')
+                    Write-Warn 'Set frame_gen_compat = auto (or safe) in vise.ini to keep Frame Generation active.'
+                }
+            } catch {}
+        }
+    }
 }
 
 function Write-StaleViceHookPayloadWarnings {
@@ -1866,9 +1951,15 @@ function Find-CandidateRunnerFolders {
 
     foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:USERPROFILE 'Games'))) {
         if (-not $base) { continue }
-        foreach ($package in Get-ChildItem -LiteralPath $base -Directory -Filter '*darner*' -ErrorAction SilentlyContinue) {
-            if ($package.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-            & $inspectDir $package.FullName 'Darner'
+        foreach ($spec in @(
+            @{ Filter = '*darner*'; Label = 'Darner' },
+            @{ Filter = '*enginehook*'; Label = 'EngineHook' },
+            @{ Filter = '*wingvin*'; Label = 'WingVIn' }
+        )) {
+            foreach ($package in Get-ChildItem -LiteralPath $base -Directory -Filter $spec.Filter -ErrorAction SilentlyContinue) {
+                if ($package.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                & $inspectDir $package.FullName $spec.Label
+            }
         }
     }
 
@@ -1952,7 +2043,7 @@ function Find-CandidateRunnerFolders {
 }
 
 function Show-FolderBrowserDialog {
-    param([string]$Description = 'Select your runner folder (containing larp.exe, vodka.exe, tequila.exe, minixs.exe, jaxe.exe, vesper.exe, victory.exe, or another fork .exe)')
+    param([string]$Description = 'Select your runner folder (containing larp.exe, vodka.exe, tequila.exe, enginehook.exe, vesper.exe, wingvin.exe, victory.exe, or another fork .exe)')
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $owner = New-Object System.Windows.Forms.Form
@@ -3994,6 +4085,7 @@ function Invoke-InstallCore {
         Write-Host ''
         Write-Host '  Next steps:' -ForegroundColor Cyan
         Write-VodkaLauncherWarnings -TargetDir $TargetDir -RunnerExes $RunnerExes
+        Write-RunnerCompatWarnings -TargetDir $TargetDir -RunnerExes $RunnerExes
         Write-PreservedOverlayViceHookWarning -TargetDir $TargetDir
         Write-StaleViceHookPayloadWarnings -TargetDir $TargetDir
         if ([System.IO.File]::Exists((Join-Path $TargetDir 'xinput1_4.dll'))) {

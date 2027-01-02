@@ -238,6 +238,8 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "minixs*.exe",
     "minivi*.exe",
     "darner*.exe",
+    "enginehook*.exe",
+    "suspect-native.exe",
     "victory*.exe",
     "oceandrive*.exe",
     "revictory*.exe",
@@ -254,6 +256,7 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "leila.exe",
     "leonida.exe",
     "palmline.exe",
+    "wingvin*.exe",
     "pengvin*.exe",
     "port.exe",
     "ravana.exe",
@@ -263,7 +266,7 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "xcl.exe",
     "whiskey.exe",
     "vice-tay.exe",
-    "vesper.exe",
+    "vesper*.exe",
     "foxhound.exe",
     "ditto.exe",
     "xmem.exe",
@@ -307,8 +310,33 @@ BOGDY_REINJECTION_WARNING = (
 BOGDY_REINJECTION_FIX = 'Toggle OFF "Bogdy Menu" in the VIctory-Bogdy Launcher Mods tab before clicking Play.'
 RUST_OUTPUT_FOLDERS = ("release", "diag", "dist", "fast")
 RUNNER_MARKERS = (
-    "config.toml", "victory.toml", "larp.toml", "pengvin.toml", ".larp-root",
+    "config.toml", "victory.toml", "larp.toml", "pengvin.toml", "enginehook.toml", "vesper.toml", ".larp-root",
     "game-dir.txt", "PLAY.cmd", "START.cmd", "MAKE.cmd", "render.pack", "made.txt",
+)
+# Same names as core/include/vise/frame_gen_compat.hpp and core/src/dx12_hook_discovery.cpp.
+FRAME_GEN_MODULE_FILES: Tuple[str, ...] = (
+    "sl.interposer.dll",
+    "sl.dlss_g.dll",
+    "sl.dlssg.dll",
+    "nvngx_dlssg.dll",
+    "amd_fidelityfx_dx12.dll",
+    "amd_fidelityfx_framegeneration_dx12.dll",
+    "ffx_framegeneration_dx12.dll",
+    "ffx_frameinterpolation_x64.dll",
+    "libxess_fg.dll",
+)
+FRAME_GEN_SUBDIRS: Tuple[str, ...] = (
+    "plugins",
+    "mods",
+    "bin",
+    "streamline",
+    "nvidia",
+    "ngx",
+    "_nvngx",
+    "xess",
+    "dlss",
+    "fsr",
+    "upscalers",
 )
 RUNNER_ASSET_DIRS = ("game", "larp", "xenon", "scarlett", "xmem", "mods", "shaders")
 LINUX_RUNNER_BINS: Tuple[str, ...] = (
@@ -3962,7 +3990,7 @@ def _has_runner_markers(directory: Path) -> bool:
         return True
     return any(
         entry.is_file() and entry.suffix.lower() == ".dll"
-        and entry.name.lower().startswith(("xinput", "d3d12", "xenon", "scarlett", "xmem", "hustler_game", "darner_native"))
+        and entry.name.lower().startswith(("xinput", "d3d12", "xenon", "scarlett", "xmem", "hustler_game", "darner_native", "vesper_engine"))
         for entry in _runner_dir_entries(directory)
     )
 
@@ -4521,18 +4549,27 @@ def _detect_install_runner(platform: str, bundle: Optional[str] = None) -> Path:
                 for root in _runner_dir_entries(container):
                     if root.is_dir() and (root.name.lower() in LAUNCHER_FOLDERS or _is_runner_folder_name(root.name)):
                         found.update(folder.resolve() for folder, _ in _runner_locations(root))
-        # Portable Darner packages are also commonly unpacked outside AppData.
+        # Portable Darner, EngineHook, and WingVIn packages are also commonly unpacked outside AppData.
         for variable, subdir in (("ProgramFiles", ""), ("ProgramFiles(x86)", ""), ("USERPROFILE", "Games"),
                                  ("USERPROFILE", "Desktop"), ("USERPROFILE", "Downloads"), ("USERPROFILE", "Documents")):
             base = os.environ.get(variable)
             if not base:
                 continue
             for root in _runner_dir_entries(Path(base) / subdir):
-                if "darner" not in root.name.lower() or _is_reparse_path(root):
+                if _is_reparse_path(root):
                     continue
-                for folder in (root, root / "native"):
-                    if not _is_reparse_path(folder) and (folder / "darner.exe").is_file():
-                        found.add(folder.resolve())
+                low_name = root.name.lower()
+                if "darner" in low_name:
+                    for folder in (root, root / "native"):
+                        if not _is_reparse_path(folder) and (folder / "darner.exe").is_file():
+                            found.add(folder.resolve())
+                elif "enginehook" in low_name and (root / "enginehook.exe").is_file():
+                    found.add(root.resolve())
+                elif "wingvin" in low_name and any(
+                    fnmatchcase(entry.name.lower(), "wingvin*.exe") and entry.is_file()
+                    for entry in _runner_dir_entries(root)
+                ):
+                    found.add(root.resolve())
         _apply_bogdy_discovery_preference(found)
         if (
             os.name != "nt"
@@ -5767,6 +5804,51 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     path=str(legacy_file),
                 )
 
+    if platform == "windows" and any(fnmatchcase(name.lower(), "enginehook*.exe") for name in runner_exes):
+        add_check(
+            "runner.enginehook",
+            "ok",
+            (
+                "EngineHook runner detected. After a crash or force-close, EngineHook disables mods "
+                "until re-enabled on its Mods page; DirectStorage texture/range hooks are skipped automatically."
+            ),
+        )
+        eh_mods_vh = target_dir / "mods" / "ViceHook.dll"
+        if eh_mods_vh.is_file() and (target_dir / "ViceHook.dll").is_file():
+            add_check(
+                "runner.enginehook_mods_vicehook",
+                "warn",
+                "Standalone mods/ViceHook.dll conflicts with VISE's root ViceHook.dll bridge on EngineHook.",
+                "Move third-party mods/*.asi into plugins/ and move mods/ViceHook.dll out of mods/.",
+                path=str(eh_mods_vh),
+            )
+
+    if platform == "windows" and any(fnmatchcase(name.lower(), "wingvin*.exe") for name in runner_exes):
+        bundled_vise = target_dir / "mods" / "vise" / "vise.dll"
+        if bundled_vise.is_file() and (target_dir / "xinput1_4.dll").is_file():
+            add_check(
+                "runner.wingvin_bundled_vise",
+                "warn",
+                "WingVIn already bundles VISE at mods/vise/vise.dll while standalone xinput1_4.dll is also active.",
+                "Keep either WingVIn's bundled mods/vise or standalone xinput1_4.dll active, not both.",
+                path=str(bundled_vise),
+            )
+        else:
+            add_check(
+                "runner.wingvin",
+                "ok",
+                "WingVIn runner detected.",
+            )
+
+    if platform == "windows" and any(fnmatchcase(name.lower(), "vesper*.exe") for name in runner_exes):
+        if (target_dir / "vesper_engine.dll").is_file():
+            add_check(
+                "runner.vesper",
+                "ok",
+                "Vesper 2.0 native engine (vesper_engine.dll) detected.",
+                path=str(target_dir / "vesper_engine.dll"),
+            )
+
     pengvin_ctx = _detect_pengvin_context(target_dir, runner_exes, platform)
     if pengvin_ctx is not None:
         if pengvin_ctx["mode"] == "proton" and platform == "linux":
@@ -6222,6 +6304,36 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
 
     cfg = cfg_result.config
+    if platform == "windows":
+        fg_found: List[str] = []
+        for dll in FRAME_GEN_MODULE_FILES:
+            direct = target_dir / dll
+            if direct.is_file() and not _is_reparse_path(direct):
+                fg_found.append(dll)
+                continue
+            for sub in FRAME_GEN_SUBDIRS:
+                cand = target_dir / sub / dll
+                if cand.is_file() and not _is_reparse_path(cand):
+                    fg_found.append(f"{sub}/{dll}")
+                    break
+        if fg_found:
+            if cfg["frame_gen_compat"] == "off":
+                add_check(
+                    "compat.frame_gen",
+                    "warn",
+                    (
+                        f"Frame generation modules detected ({', '.join(fg_found)}), "
+                        "but frame_gen_compat=off in vise.ini forces shared DX12 hooks and disables DLSS/FSR/XeSS Frame Generation."
+                    ),
+                    "Set frame_gen_compat = auto (or safe) in vise.ini to keep Frame Generation active.",
+                    path=str(ini_path),
+                )
+            else:
+                add_check(
+                    "compat.frame_gen",
+                    "ok",
+                    f"Frame generation modules detected ({', '.join(fg_found)}); frame_gen_compat={cfg['frame_gen_compat']} protects shared DX12/DXGI vtables.",
+                )
     profiles_dir = target_dir / cfg["profiles_dir"]
     plugins_dir = target_dir / cfg["plugins_dir"]
     scripts_dir = target_dir / cfg["scripts_dir"]
