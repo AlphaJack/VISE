@@ -4072,6 +4072,24 @@ void test_community_locale_packs() {
     CHECK(i18n.translate("My Garage") == "قراجي");
     CHECK(i18n.translate("SAVED GARAGE (2 / 256)") == "القراج (2 / 256)");
     CHECK(i18n.translate("Saved vehicle: Hellcat") == "تم حفظ المركبة: Hellcat");
+    CHECK(i18n.set_language("ru"));
+    CHECK(i18n.translate("MAIN MENU") == "ГЛАВНОЕ МЕНЮ");
+    CHECK(i18n.translate("NPC Spawner") == "Спавнер NPC");
+    CHECK(i18n.translate("Arrows/D-Pad: Nav | Enter/A: Select | Back/B | F4/") ==
+          "Стрелки/D-Pad: Нав. | Enter/A: Выбор | Back/B | F4/");
+    CHECK(i18n.format("Renamed to {}", {"Banshee"}) == "Переименовано в Banshee");
+    CHECK(i18n.format("SAVED GARAGE ({} / {})", {"2", "8"}) == "СОХРАНЁННЫЙ ГАРАЖ (2 / 8)");
+    CHECK(i18n.format("Chapter {}", {"3"}) == "Глава 3");
+    CHECK(i18n.translate("Enter to spawn 'Vice City Cop' as an NPC [0x1234].") ==
+          "Enter — создать NPC: 'Vice City Cop' [0x1234]");
+    CHECK(i18n.translate("Verified model 'a_c_alligator' [0x1234] - Enter to spawn NPC.") ==
+          "Проверенная модель 'a_c_alligator' [0x1234] - Enter — создать NPC.");
+    CHECK(i18n.translate("Found 12 live preset(s) (3 unlisted / standout)") ==
+          "Найдено пресетов в памяти: 12 (скрытых / особых: 3)");
+    CHECK(i18n.translate("Apply loadout 'Night' (Right/F7/X: Delete)") ==
+          "Применить снаряжение 'Night' (Right/F7/X: Удалить)");
+    CHECK(i18n.translate_builtin("NPC disguise active. Restore your original protagonist before saving.") ==
+          "Активна маскировка под NPC. Восстановите исходного героя перед сохранением.");
     CHECK(i18n.set_language("ko-KR"));
     CHECK(i18n.translate("MAIN MENU") == "메인 메뉴");
     CHECK(i18n.translate("Apply loadout 'Night' | Vehicle: Bravado Banshee (Right/F7/X: Delete)") ==

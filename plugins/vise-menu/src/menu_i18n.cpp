@@ -3240,16 +3240,24 @@ constexpr std::pair<std::string_view, std::string_view> kArabicSaveWarnings[] = 
      "أرسلت طلب حفظ القصة أثناء التنكر. استعد شخصيتك الأصلية قبل الحفظ مجددا."},
 };
 
+constexpr std::pair<std::string_view, std::string_view> kRussianSaveWarnings[] = {
+    {"NPC disguise active. Restore your original protagonist before saving.",
+     "Активна маскировка под NPC. Восстановите исходного героя перед сохранением."},
+    {"Story save submitted while disguised. Restore your protagonist before saving again.",
+     "Отправлен запрос на сохранение сюжета в облике NPC. Восстановите героя перед повторным сохранением."},
+};
+
 std::span<const std::pair<std::string_view, std::string_view>> builtin_save_warnings(std::string_view code) noexcept {
     if (code == "ar") return kArabicSaveWarnings;
     if (code == "ko-KR") return kKoreanSaveWarnings;
+    if (code == "ru") return kRussianSaveWarnings;
     if (code == "vi") return kVietnameseSaveWarnings;
     return {};
 }
 
 // Packs that translate the reusable phrases of catalogue help, not only whole sentences.
 bool composes_catalogue_help(std::string_view code) noexcept {
-    return code == "ko-KR" || code == "vi";
+    return code == "ko-KR" || code == "ru" || code == "vi";
 }
 
 constexpr std::string_view kPrefixBoundaries = ": ('\"";
