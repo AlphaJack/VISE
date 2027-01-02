@@ -1,3 +1,4 @@
+#include "console_diagnostics.hpp"
 #include "console_engine.hpp"
 #include "log_file.hpp"
 
@@ -666,6 +667,475 @@ void fileFollowTests()
 }
 
 
+void historyPersistenceTests()
+{
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("vise-console-hist-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    } const cleanup{dir};
+    const auto hist_file = dir / "history.txt";
+
+    {
+        Engine e({});
+        e.set_history_limit(4);
+        CHECK(e.history_limit() == 4);
+        CHECK(e.bind_history_file(hist_file));
+        e.submit("hash one");
+        e.submit("hash one"); // Consecutive duplicate collapsed.
+        e.submit("hash two");
+        e.submit("hash three");
+        e.submit("hash four");
+        e.submit("hash five"); // Evicts "hash one" under limit=4.
+        e.drain();
+        const auto entries = e.history_entries();
+        CHECK((entries == std::vector<std::string>{"hash two", "hash three", "hash four", "hash five"}));
+    }
+
+    // Reload persisted history into a fresh Engine instance.
+    {
+        Engine e({});
+        e.set_history_limit(16);
+        CHECK(e.bind_history_file(hist_file));
+        const auto entries = e.history_entries();
+        CHECK((entries == std::vector<std::string>{"hash two", "hash three", "hash four", "hash five"}));
+        CHECK(e.navigate(-1, "wip") == "hash five");
+        CHECK(e.navigate(-1, "wip") == "hash four");
+        CHECK(e.navigate(1, "wip") == "hash five");
+        CHECK(e.navigate(1, "wip") == "wip");
+        run(e, "history search four");
+        CHECK(contains(e, "= history search \"four\": 1 match(es)"));
+        CHECK(contains(e, "hash four"));
+        run(e, "history clear");
+        CHECK(e.history_entries().empty());
+    }
+
+    // Sanitization on load: blank lines, CRLF, tabs, control chars, oversized lines.
+    {
+        std::ofstream out(hist_file, std::ios::binary | std::ios::trunc);
+        out << "\n  \r\nhelp\r\nfind\tped\nbad\x01line\n"
+            << std::string(1200, 'a') << "\nstatus\nstatus\n";
+        out.close();
+
+        Engine e({});
+        CHECK(e.load_history(hist_file));
+        const auto entries = e.history_entries();
+        CHECK((entries == std::vector<std::string>{"help", "find ped", "status"}));
+    }
+}
+
+void aliasAndParserTests()
+{
+    std::string eval_seen_code;
+    uint32_t eval_seen_timeout = 0;
+    std::string emit_seen_name, emit_seen_payload;
+
+    Engine e({});
+    Diagnostics diag{};
+    diag.eval_luau = [&](std::string_view code, uint32_t timeout_ms) {
+        eval_seen_code = std::string(code);
+        eval_seen_timeout = timeout_ms;
+        return std::vector<std::string>{"= [luau] ok"};
+    };
+    diag.emit_event = [&](std::string_view name, std::string_view payload) {
+        emit_seen_name = std::string(name);
+        emit_seen_payload = std::string(payload);
+        return VISE_OK;
+    };
+    e.set_diagnostics(std::move(diag));
+
+    run(e, "alias h = hash");
+    CHECK(contains(e, "= alias h = hash"));
+    run(e, "h adder");
+    CHECK(contains(e, "joaat=0xB779A091"));
+    run(e, "alias");
+    CHECK(contains(e, "h = hash"));
+
+    // Built-in alias/unalias cannot be shadowed.
+    run(e, "alias alias = help");
+    CHECK(contains(e, "! cannot shadow built-in command: alias"));
+
+    // Recursive alias cycle guard.
+    run(e, "alias loop1 = loop2");
+    run(e, "alias loop2 = loop1");
+    run(e, "loop1");
+    CHECK(contains(e, "! alias expansion depth exceeded"));
+
+    run(e, "unalias h");
+    CHECK(contains(e, "= removed alias h"));
+    run(e, "unalias nonexistent");
+    CHECK(contains(e, "! unknown alias: nonexistent"));
+
+    // Raw-argument parser handles nested parentheses, single quotes, and JSON payloads.
+    run(e, "eval --timeout 750 return print(math.sin(1) + (2 * 3))");
+    CHECK(eval_seen_timeout == 750u);
+    CHECK(eval_seen_code == "return print(math.sin(1) + (2 * 3))");
+    run(e, "lua return {a = 'ok', b = (1 + 2)}");
+    CHECK(eval_seen_timeout == 2000u);
+    CHECK(eval_seen_code == "return {a = 'ok', b = (1 + 2)}");
+    run(e, R"json(emit custom.event {"msg":"(hello)","n":3})json");
+    CHECK(emit_seen_name == "custom.event");
+    CHECK(emit_seen_payload == R"json({"msg":"(hello)","n":3})json");
+
+    run(e, "help filter");
+    CHECK(contains(e, "filter [trace|debug|info|warn|error]"));
+}
+
+void smartAutocompleteTests(const std::filesystem::path& profile)
+{
+    Engine e({});
+    CHECK(e.catalog.load(profile));
+    Diagnostics diag{};
+    diag.complete_plugins = [] { return std::vector<std::string>{"vise-menu.asi", "vise-vfs.asi"}; };
+    e.set_diagnostics(std::move(diag));
+
+    CHECK(e.register_alias("pkg", "packages"));
+    CHECK(e.register_alias("myalias", "status"));
+    run(e, "set myvar = 42");
+    e.log(VISE_LOG_INFO, "vise-luau: script loaded");
+    e.log(VISE_LOG_WARN, "[vfs] override active");
+
+    // First-token completion includes commands, aliases, vars, and natives.
+    const auto fi = e.complete("fi");
+    CHECK(std::find(fi.begin(), fi.end(), "filter") != fi.end());
+    CHECK(std::find(fi.begin(), fi.end(), "find") != fi.end());
+    const auto my = e.complete("my");
+    CHECK(std::find(my.begin(), my.end(), "myalias") != my.end());
+    CHECK(std::find(my.begin(), my.end(), "myvar") != my.end());
+
+    // Filter subcommand + dynamic log tag completion.
+    const auto flt = e.complete("filter ");
+    CHECK(std::find(flt.begin(), flt.end(), "warn") != flt.end());
+    CHECK(std::find(flt.begin(), flt.end(), "--exact") != flt.end());
+    CHECK(std::find(flt.begin(), flt.end(), "vise-luau") != flt.end());
+    CHECK(std::find(flt.begin(), flt.end(), "vfs") != flt.end());
+
+    // Reload plugin target completion.
+    const auto rel = e.complete("reload vise-");
+    CHECK(std::find(rel.begin(), rel.end(), "vise-menu.asi") != rel.end());
+    CHECK(std::find(rel.begin(), rel.end(), "vise-vfs.asi") != rel.end());
+
+    // Alias-aware flag completion (`pkg` -> `packages`).
+    const auto pkg_flags = e.complete("pkg --p");
+    CHECK(!pkg_flags.empty() && pkg_flags.front() == "--plugins");
+
+    // Eval helper completion.
+    const auto ev = e.complete("eval vise.s");
+    CHECK(std::find(ev.begin(), ev.end(), "vise.services") != ev.end());
+    CHECK(std::find(ev.begin(), ev.end(), "vise.state") != ev.end());
+
+    // Multi-token forward + reverse Tab cycling preserves preceding tokens.
+    Completion tab;
+    std::string input = "packages --";
+    tab.update(e, input);
+    CHECK(tab.token_start == 9u);
+    CHECK(tab.matches.size() >= 6u);
+    tab.cycle(input, 1);
+    const std::string first = input;
+    CHECK(first.starts_with("packages --"));
+    tab.cycle(input, 1);
+    const std::string second = input;
+    CHECK(second != first && second.starts_with("packages --"));
+    tab.cycle(input, -1); // Shift+Tab returns to previous match.
+    CHECK(input == first);
+}
+
+void liveFilterAndSearchTests()
+{
+    Engine e({});
+    e.log(VISE_LOG_TRACE, "dx12: frame 1");
+    e.log(VISE_LOG_DEBUG, "vise-luau: compiling main.luau");
+    e.log(VISE_LOG_INFO, "vise-luau: loaded main.luau");
+    e.log(VISE_LOG_WARN, "vise-luau: slow tick");
+    e.log(VISE_LOG_ERROR, "[vfs] missing archive");
+    e.log(VISE_LOG_ERROR, "dx12: device lost");
+
+    const auto tags = e.known_tags();
+    CHECK(std::find(tags.begin(), tags.end(), "dx12") != tags.end());
+    CHECK(std::find(tags.begin(), tags.end(), "vise-luau") != tags.end());
+    CHECK(std::find(tags.begin(), tags.end(), "vfs") != tags.end());
+
+    // Level >= WARN hides TRACE/DEBUG/INFO logs.
+    run(e, "filter warn");
+    CHECK(contains(e, "[WARN] vise-luau: slow tick"));
+    CHECK(contains(e, "[ERROR] [vfs] missing archive"));
+    CHECK(!contains(e, "[INFO] vise-luau: loaded main.luau"));
+    CHECK(!contains(e, "[DEBUG] vise-luau: compiling main.luau"));
+
+    // Exact level match shows ONLY WARN logs.
+    run(e, "filter --exact warn");
+    CHECK(contains(e, "[WARN] vise-luau: slow tick"));
+    CHECK(!contains(e, "[ERROR] [vfs] missing archive"));
+
+    // Combined level + tag filter.
+    run(e, "filter warn luau");
+    CHECK(contains(e, "[WARN] vise-luau: slow tick"));
+    CHECK(!contains(e, "[ERROR] [vfs] missing archive"));
+    CHECK(!contains(e, "[INFO] vise-luau: loaded main.luau"));
+
+    // Inverted tag filter excludes dx12 logs.
+    run(e, "filter --invert dx12");
+    CHECK(contains(e, "[ERROR] [vfs] missing archive"));
+    CHECK(!contains(e, "dx12: device lost"));
+    CHECK(!contains(e, "dx12: frame 1"));
+
+    // Logs-only filter hides console command echo lines.
+    run(e, "filter --logs error");
+    const auto err_only = e.visible();
+    CHECK(err_only.size() == 2u);
+    CHECK(err_only[0].starts_with("[ERROR] "));
+    CHECK(err_only[1].starts_with("[ERROR] "));
+
+    // Clearing filter restores all hidden lines losslessly.
+    run(e, "filter off");
+    CHECK(contains(e, "[TRACE] dx12: frame 1"));
+    CHECK(contains(e, "[INFO] vise-luau: loaded main.luau"));
+
+    // Output search (case-insensitive & case-sensitive).
+    const auto hits = e.find_in_output("MAIN.LUAU", false);
+    CHECK(hits.size() == 2u);
+    CHECK(e.find_in_output("MAIN.LUAU", true).empty());
+
+    run(e, "search missing archive");
+    CHECK(contains(e, "= search \"missing archive\": 1 match(es)"));
+    CHECK(e.matches_search("[ERROR] [vfs] missing archive"));
+    CHECK(!e.matches_search("[INFO] vise-luau: loaded main.luau"));
+
+    // Live search filter mode narrows visible() until `search off`.
+    run(e, "search --filter vise-luau");
+    for (const auto& line : e.visible())
+        CHECK(line.find("luau") != std::string::npos || line.find("LUAU") != std::string::npos);
+    run(e, "search off");
+    CHECK(!e.search().active());
+    CHECK(contains(e, "[TRACE] dx12: frame 1"));
+}
+
+void diagnosticsAndBridgeTests()
+{
+    // PerfMonitor rolling window, p95, hitch counters, and reset.
+    PerfMonitor perf;
+    for (int i = 0; i < 10; ++i)
+        perf.record_tick(0.010); // 10 ms
+    perf.record_tick(0.020);     // 20 ms -> hitch (>16.67ms)
+    perf.record_tick(0.040);     // 40 ms -> hitch + severe (>33.33ms)
+    perf.record_drain_us(125);
+    perf.record_hud_us(310);
+    const auto snap = perf.snapshot();
+    CHECK(snap.frames == 12u);
+    CHECK(snap.hitches_16ms == 2u);
+    CHECK(snap.severe_33ms == 1u);
+    CHECK(snap.max_ms >= 39.9 && snap.max_ms <= 40.1);
+    CHECK(snap.p95_ms >= 20.0);
+    CHECK(snap.last_drain_us == 125u && snap.max_hud_us == 310u);
+    const auto perf_lines = format_perf_report(snap, "--hitches", {"[WARN] perf hitch: luau 22ms"}, 99, "1.0.2.1");
+    CHECK(!perf_lines.empty() && perf_lines.front().find("build=1.0.2.1") != std::string::npos);
+    CHECK(std::any_of(perf_lines.begin(), perf_lines.end(),
+                      [](const auto& l) { return l.find("perf hitch: luau 22ms") != std::string::npos; }));
+    perf.reset();
+    CHECK(perf.snapshot().frames == 0u);
+
+    // Packages report with real active, disabled, and invalid packages.
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("vise-console-pkgs-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    } const cleanup{dir};
+    std::filesystem::create_directories(dir / "demo_pkg" / "scripts");
+    std::filesystem::create_directories(dir / "demo_pkg" / "plugins");
+    std::filesystem::create_directories(dir / ".disabled" / "off_pkg" / "scripts");
+    std::filesystem::create_directories(dir / "bad_pkg");
+    std::ofstream(dir / "demo_pkg" / "scripts" / "main.luau") << "return 1\n";
+    std::ofstream(dir / "demo_pkg" / "plugins" / "demo.asi") << "MZ";
+    std::ofstream(dir / "demo_pkg" / "vise.mod.json")
+        << R"({"schema":"vise.mod.v1","id":"demo_pkg","name":"Demo Mod","version":"1.4.0","entry":"scripts/main.luau","plugins":["plugins/demo.asi"],"load_order":5})";
+    std::ofstream(dir / ".disabled" / "off_pkg" / "scripts" / "main.luau") << "return 0\n";
+    std::ofstream(dir / ".disabled" / "off_pkg" / "vise.mod.json")
+        << R"({"schema":"vise.mod.v1","id":"off_pkg","version":"0.9.0","entry":"scripts/main.luau"})";
+    std::ofstream(dir / "bad_pkg" / "vise.mod.json") << "{broken json";
+
+    const auto pkg_all = format_packages_report(dir, "--all");
+    CHECK(!pkg_all.empty() && pkg_all.front().find("1 active, 1 disabled, 1 invalid") != std::string::npos);
+    CHECK(std::any_of(pkg_all.begin(), pkg_all.end(),
+                      [](const auto& l) { return l.find("[active] demo_pkg v1.4.0") != std::string::npos; }));
+    CHECK(std::any_of(pkg_all.begin(), pkg_all.end(),
+                      [](const auto& l) { return l.find("[disabled] off_pkg v0.9.0") != std::string::npos; }));
+    CHECK(std::any_of(pkg_all.begin(), pkg_all.end(),
+                      [](const auto& l) { return l.find("[invalid] bad_pkg") != std::string::npos; }));
+    const auto pkg_plugins = format_packages_report(dir, "--plugins");
+    CHECK(std::any_of(pkg_plugins.begin(), pkg_plugins.end(),
+                      [](const auto& l) { return l.find("demo_pkg -> plugins/demo.asi") != std::string::npos; }));
+
+    // Luau dev bridge JSON formatters & event payload parsers.
+    const auto eval_ok = format_luau_eval_json(
+        R"({"ok":true,"result":{"hp":100},"prints":["hello"],"error":"","elapsed_ms":1.25})");
+    CHECK(eval_ok.size() == 2u && eval_ok[0] == "[luau] hello");
+    CHECK(eval_ok[1].find("= [luau] {hp=100} (1.25 ms)") != std::string::npos);
+    const auto eval_err = format_luau_eval_json(
+        R"({"ok":false,"result":null,"prints":[],"error":"syntax error","elapsed_ms":0.2})");
+    CHECK(eval_err.size() == 1u && eval_err[0].find("! [luau] syntax error") != std::string::npos);
+
+    const auto reload_ok = format_luau_reload_json(R"({"ok":true,"reloaded":3,"message":"watched dir"})");
+    CHECK(reload_ok.size() == 1u && reload_ok[0].find("reloaded 3 script(s)") != std::string::npos);
+
+    const auto scripts_all = format_luau_scripts_json(
+        R"({"ok":true,"scripts":[{"name":"a.luau","path":"s/a.luau","active":true,"last_error":"","memory_bytes":2048},{"name":"b.luau","path":"s/b.luau","active":false,"last_error":"boom","memory_bytes":0}]})");
+    CHECK(scripts_all.front().find("2 total, 1 active, 1 with errors") != std::string::npos);
+    const auto scripts_err = format_luau_scripts_json(
+        R"({"ok":true,"scripts":[{"name":"a.luau","path":"s/a.luau","active":true,"last_error":"","memory_bytes":2048},{"name":"b.luau","path":"s/b.luau","active":false,"last_error":"boom","memory_bytes":0}]})",
+        "--errors");
+    CHECK(scripts_err.size() == 2u && scripts_err[1].find("b.luau") != std::string::npos);
+
+    const auto alias_ev = parse_register_alias_json(R"json({"name":"heal","command":"eval player.heal()"})json");
+    CHECK(alias_ev.has_value() && alias_ev->first == "heal" && alias_ev->second == "eval player.heal()");
+    CHECK(parse_console_print_payload(R"({"text":"from-mod"})") == "from-mod");
+    CHECK(parse_console_print_payload(R"("quoted")") == "quoted");
+    CHECK(parse_console_print_payload("plain text") == "plain text");
+}
+
+struct EventHost {
+    vise_key_fn key{};
+    vise_hud_fn hud{};
+    vise_tick_fn tick{};
+    struct Sub {
+        std::string name;
+        vise_event_fn fn{};
+        void* user{};
+        uint32_t id = 0;
+    };
+    std::vector<Sub> subs;
+    std::vector<std::pair<std::string, std::string>> emitted;
+    int unsubscribed = 0;
+    std::string rendered;
+    vise_host_api_v1 api{};
+    vise_draw_api_v1 draw{};
+
+    EventHost()
+    {
+        api.ctx = this;
+        api.abi_major = 1;
+        api.abi_minor = 12;
+        api.size = sizeof(api);
+        api.register_key = [](void* p, vise_key_fn fn, void*, vise_handle_t* h) {
+            static_cast<EventHost*>(p)->key = fn;
+            h->id = 1;
+            return VISE_OK;
+        };
+        api.register_tick = [](void* p, vise_tick_fn fn, void*, vise_handle_t* h) {
+            static_cast<EventHost*>(p)->tick = fn;
+            h->id = 2;
+            return VISE_OK;
+        };
+        api.register_hud = [](void* p, vise_hud_fn fn, void*, vise_handle_t* h) {
+            static_cast<EventHost*>(p)->hud = fn;
+            h->id = 3;
+            return VISE_OK;
+        };
+        api.unregister_key = api.unregister_hud = api.unregister_tick = [](void*, vise_handle_t) {
+            return VISE_OK;
+        };
+        api.invoke_native = [](void*, uint64_t, vise_native_ctx_v1*) { return VISE_OK; };
+        api.query_capability = [](void*, vise_str_view_t name, int32_t* out) {
+            const auto sv = vise::view(name);
+            *out = (sv == "events" || sv == "host_info");
+            return VISE_OK;
+        };
+        api.subscribe_event = [](void* p, vise_str_view_t name, vise_event_fn fn, void* user,
+                                 vise_handle_t* h) {
+            auto& self = *static_cast<EventHost*>(p);
+            const uint32_t id = static_cast<uint32_t>(self.subs.size() + 10u);
+            self.subs.push_back(Sub{std::string(vise::view(name)), fn, user, id});
+            h->id = id;
+            return VISE_OK;
+        };
+        api.unsubscribe_event = [](void* p, vise_handle_t) {
+            ++static_cast<EventHost*>(p)->unsubscribed;
+            return VISE_OK;
+        };
+        api.emit_event = [](void* p, vise_str_view_t name, vise_str_view_t payload, uint32_t) {
+            static_cast<EventHost*>(p)->emitted.emplace_back(std::string(vise::view(name)),
+                                                             std::string(vise::view(payload)));
+            return VISE_OK;
+        };
+        draw.size = sizeof(draw);
+        draw.ctx = this;
+        draw.viewport_width = 1280;
+        draw.viewport_height = 720;
+        draw.draw_rect = [](void*, float, float, float, float, float, float, float, float, float) {};
+        draw.draw_text = [](void* p, float, float, vise_str_view_t text, float, float, float, float,
+                            float, int32_t) {
+            static_cast<EventHost*>(p)->rendered += std::string(vise::view(text)) + "\n";
+        };
+    }
+
+    void deliver(std::string_view name, std::string_view payload)
+    {
+        for (const auto& s : subs) {
+            if (s.name == name)
+                s.fn(s.user, vise::view(name), vise::view(payload));
+        }
+    }
+
+    std::string screen()
+    {
+        rendered.clear();
+        hud(nullptr, &draw);
+        return rendered;
+    }
+};
+
+void pluginEventBusTests()
+{
+    EventHost host;
+    vise_plugin_info_v1 info{};
+    CHECK(vise_plugin_init(&host.api, &info) == VISE_OK);
+    CHECK(vise::view(info.version) == "1.4.0");
+    CHECK(host.subs.size() == 3u);
+
+    host.key(nullptr, 0xC0, 1, 0);
+    host.deliver("vise.console.print", R"({"text":"hello from bus"})");
+    host.deliver("vise.console.eval.result",
+                 R"({"ok":true,"result":42,"prints":["step"],"error":"","elapsed_ms":0.5})");
+    host.deliver("vise.console.register_alias", R"({"name":"ping","command":"hash pong"})");
+
+    const auto screen = host.screen();
+    CHECK(screen.find("hello from bus\n") != std::string::npos);
+    CHECK(screen.find("[luau] step\n") != std::string::npos);
+    CHECK(screen.find("= [luau] 42 (0.5 ms)\n") != std::string::npos);
+
+#ifdef _WIN32
+    auto type = [&](std::string_view line) {
+        for (char c : line) {
+            if (c == ' ')
+                host.key(nullptr, VK_SPACE, 1, 0);
+            else if (c >= 'a' && c <= 'z')
+                host.key(nullptr, static_cast<uint32_t>(c - 'a' + 'A'), 1, 0);
+            else if (c >= 'A' && c <= 'Z')
+                host.key(nullptr, static_cast<uint32_t>(c), 1, VISE_KEY_MOD_SHIFT);
+            else if (c >= '0' && c <= '9')
+                host.key(nullptr, static_cast<uint32_t>(c), 1, 0);
+        }
+        host.key(nullptr, VK_RETURN, 1, 0);
+    };
+    type("ping");
+    type("eval return 9");
+    host.tick(nullptr, 0.016);
+    const auto after = host.screen();
+    CHECK(after.find("joaat=") != std::string::npos);
+    CHECK(std::any_of(host.emitted.begin(), host.emitted.end(), [](const auto& ev) {
+        return ev.first == "vise.console.eval" && ev.second.find("return 9") != std::string::npos;
+    }));
+#endif
+
+    vise_plugin_shutdown(&host.api);
+    CHECK(host.unsubscribed == 3);
+}
+
+
 } // namespace
 
 int main(int argc, char** argv) try
@@ -680,6 +1150,12 @@ int main(int argc, char** argv) try
     engineLogTests();
     hostLogTests();
     fileLogTests();
+    historyPersistenceTests();
+    aliasAndParserTests();
+    smartAutocompleteTests(argv[1]);
+    liveFilterAndSearchTests();
+    diagnosticsAndBridgeTests();
+    pluginEventBusTests();
     std::cout << "Console tests passed\n";
     return 0;
 } catch (const std::exception& e) {

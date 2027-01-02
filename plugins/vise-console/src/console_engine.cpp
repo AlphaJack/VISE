@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cmath>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -18,6 +19,18 @@ using namespace std::string_view_literals;
 using Error = std::runtime_error;
 namespace fs = std::filesystem;
 
+constexpr size_t kMaxAliasDepth = 8;
+constexpr size_t kMaxAliasNameLen = 32;
+constexpr size_t kMaxAliasBodyLen = 512;
+constexpr size_t kMaxHistoryFileBytes = 256u * 1024u;
+constexpr size_t kMaxHistoryLineBytes = 1024u;
+
+constexpr std::array<std::string_view, 22> kBuiltinCommands = {
+    "alias",    "clear",   "emit",   "eval",    "filter",  "find",   "hash", "help",
+    "history",  "log",     "lua",    "packages","peek",    "perf",   "plugins",
+    "reload",   "scripts", "search", "set",     "status",  "unalias","vars",
+};
+
 std::string upper(std::string_view text)
 {
     std::string result(text);
@@ -25,6 +38,69 @@ std::string upper(std::string_view text)
         if (c >= 'a' && c <= 'z')
             c = static_cast<char>(c - 'a' + 'A');
     return result;
+}
+
+std::string lower(std::string_view text)
+{
+    std::string result(text);
+    for (char& c : result)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return result;
+}
+
+bool contains_substr(std::string_view haystack, std::string_view needle, bool case_sensitive)
+{
+    if (needle.empty())
+        return true;
+    if (case_sensitive)
+        return haystack.find(needle) != std::string_view::npos;
+    return lower(haystack).find(lower(needle)) != std::string::npos;
+}
+
+bool starts_with_icase(std::string_view text, std::string_view prefix)
+{
+    if (prefix.size() > text.size())
+        return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        char a = text[i];
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z')
+            a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = static_cast<char>(b - 'A' + 'a');
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+std::string_view level_name(vise_log_level_t level)
+{
+    switch (level) {
+    case VISE_LOG_TRACE: return "TRACE";
+    case VISE_LOG_DEBUG: return "DEBUG";
+    case VISE_LOG_INFO: return "INFO";
+    case VISE_LOG_WARN: return "WARN";
+    case VISE_LOG_ERROR: return "ERROR";
+    }
+    return "LOG";
+}
+
+std::optional<vise_log_level_t> parse_log_level(std::string_view token)
+{
+    const auto k = upper(token);
+    if (k == "TRACE")
+        return VISE_LOG_TRACE;
+    if (k == "DEBUG")
+        return VISE_LOG_DEBUG;
+    if (k == "INFO")
+        return VISE_LOG_INFO;
+    if (k == "WARN" || k == "WARNING")
+        return VISE_LOG_WARN;
+    if (k == "ERROR" || k == "ERR")
+        return VISE_LOG_ERROR;
+    return std::nullopt;
 }
 
 std::string hex(uint64_t value, int width = 16)
@@ -119,6 +195,59 @@ std::vector<std::string> tokens(std::string_view line)
     if (start < line.size())
         words.emplace_back(line.substr(start));
     return words;
+}
+
+std::string_view leading_word(std::string_view trimmed)
+{
+    const auto sep = trimmed.find_first_of(" \t=");
+    return sep == std::string_view::npos ? trimmed : trimmed.substr(0, sep);
+}
+
+std::string sanitize_history_line(std::string_view raw)
+{
+    while (!raw.empty() && (raw.back() == '\r' || raw.back() == '\n'))
+        raw.remove_suffix(1);
+    raw = trim(raw);
+    if (raw.empty() || raw.size() > kMaxHistoryLineBytes)
+        return {};
+    std::string clean;
+    clean.reserve(raw.size());
+    for (const char c : raw) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (c == '\t')
+            clean.push_back(' ');
+        else if (uc < 0x20u || uc == 0x7Fu)
+            return {};
+        else
+            clean.push_back(c);
+    }
+    return clean;
+}
+
+void push_unique_icase(std::vector<std::string>& out, std::set<std::string>& seen, std::string item)
+{
+    const auto key = lower(item);
+    if (seen.insert(key).second)
+        out.push_back(std::move(item));
+}
+
+void rank_candidates(const std::vector<std::string>& pool, std::string_view prefix,
+                     std::vector<std::string>& out, std::set<std::string>& seen)
+{
+    std::vector<std::string> first, rest;
+    for (const auto& item : pool) {
+        if (prefix.empty() || starts_with_icase(item, prefix))
+            first.push_back(item);
+        else if (contains_substr(item, prefix, false))
+            rest.push_back(item);
+    }
+    auto cmp = [](const std::string& a, const std::string& b) { return lower(a) < lower(b); };
+    std::sort(first.begin(), first.end(), cmp);
+    std::sort(rest.begin(), rest.end(), cmp);
+    for (auto& s : first)
+        push_unique_icase(out, seen, std::move(s));
+    for (auto& s : rest)
+        push_unique_icase(out, seen, std::move(s));
 }
 
 // The registry validates verified_x64_sig but discards it. Retain the optional
@@ -326,6 +455,37 @@ constexpr ViseBuiltin kViseBuiltins[] = {
 };
 } // namespace
 
+std::string FilterState::describe() const
+{
+    if (!active())
+        return "off";
+    std::string out;
+    auto add = [&](std::string part) {
+        if (!out.empty())
+            out += ", ";
+        out += std::move(part);
+    };
+    if (min_level)
+        add(std::string("level") + (exact_level ? "==" : ">=") + std::string(level_name(*min_level)));
+    if (!tag.empty())
+        add(std::string("tag") + (invert_tag ? "!=" : "=") + tag);
+    if (logs_only)
+        add("logs-only");
+    return out;
+}
+
+std::string SearchState::describe() const
+{
+    if (!active())
+        return "off";
+    std::string out = "\"" + query + "\"";
+    if (case_sensitive)
+        out += " [case]";
+    if (filter_mode)
+        out += " [filter]";
+    return out;
+}
+
 Catalog::Catalog()
 {
     seed_vise_builtins();
@@ -429,22 +589,44 @@ std::vector<std::string> Catalog::complete(std::string_view prefix) const
 void Completion::update(const Catalog& catalog, std::string_view text)
 {
     next = 0;
+    token_start = 0;
+    cycled = false;
     matches.clear();
     if (!text.empty() && text.find(' ') == text.npos)
         matches = catalog.complete(text);
 }
 
-void Completion::cycle(std::string& input)
+void Completion::update(const Engine& engine, std::string_view text)
 {
-    if (!matches.empty()) {
-        input = matches[next];
-        next = (next + 1) % matches.size();
+    next = 0;
+    token_start = 0;
+    cycled = false;
+    matches = engine.complete(text, &token_start);
+}
+
+void Completion::cycle(std::string& input, int direction)
+{
+    if (matches.empty())
+        return;
+    const size_t n = matches.size();
+    size_t idx = 0;
+    if (direction < 0) {
+        if (!cycled)
+            idx = n - 1u;
+        else
+            idx = (next + n - (2u % n)) % n;
+    } else {
+        idx = next % n;
     }
+    const size_t prefix_len = std::min(token_start, input.size());
+    input.replace(prefix_len, input.size() - prefix_len, matches[idx]);
+    next = (idx + 1u) % n;
+    cycled = true;
 }
 
 Engine::Engine(Invoke invoke, Reader read, Module module, size_t limit)
     : invoke_(std::move(invoke)), read_(std::move(read)), module_(std::move(module)),
-      limit_(std::clamp<size_t>(limit, 1, 256))
+      limit_(std::clamp<size_t>(limit, 1, 4096))
 {
 }
 
@@ -454,15 +636,318 @@ bool Engine::open_log(const fs::path& file)
     return log_.is_open();
 }
 
+void Engine::set_history_limit(size_t limit)
+{
+    std::lock_guard lock(mutex_);
+    history_limit_ = std::clamp<size_t>(limit, 1, 1024);
+    while (history_.size() > history_limit_)
+        history_.pop_front();
+    index_ = std::min(index_, history_.size());
+}
+
+size_t Engine::history_limit() const
+{
+    std::lock_guard lock(mutex_);
+    return history_limit_;
+}
+
+bool Engine::load_history(const fs::path& file)
+{
+    std::error_code ec;
+    const auto sz = fs::file_size(file, ec);
+    if (ec || sz > kMaxHistoryFileBytes)
+        return false;
+    std::ifstream in(file, std::ios::binary);
+    if (!in.is_open())
+        return false;
+    std::deque<std::string> loaded;
+    const size_t cap = history_limit();
+    for (std::string raw; std::getline(in, raw);) {
+        auto clean = sanitize_history_line(raw);
+        if (clean.empty())
+            continue;
+        if (!loaded.empty() && loaded.back() == clean)
+            continue;
+        loaded.push_back(std::move(clean));
+        if (loaded.size() > cap)
+            loaded.pop_front();
+    }
+    std::lock_guard lock(mutex_);
+    history_ = std::move(loaded);
+    index_ = history_.size();
+    draft_.clear();
+    history_dirty_ = false;
+    return true;
+}
+
+bool Engine::save_history_locked(const fs::path& file) const
+{
+    if (file.empty())
+        return false;
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out.is_open())
+        return false;
+    for (const auto& entry : history_)
+        out << entry << '\n';
+    out.flush();
+    if (!out.good())
+        return false;
+    history_dirty_ = false;
+    return true;
+}
+
+bool Engine::save_history(const fs::path& file) const
+{
+    std::lock_guard lock(mutex_);
+    return save_history_locked(file);
+}
+
+bool Engine::bind_history_file(const fs::path& file)
+{
+    {
+        std::lock_guard lock(mutex_);
+        history_path_ = file;
+    }
+    std::error_code ec;
+    if (fs::exists(file, ec) && !ec)
+        return load_history(file);
+    return true;
+}
+
+void Engine::flush_history() const
+{
+    std::lock_guard lock(mutex_);
+    if (history_dirty_ && !history_path_.empty())
+        (void)save_history_locked(history_path_);
+}
+
+void Engine::clear_history()
+{
+    std::lock_guard lock(mutex_);
+    history_.clear();
+    index_ = 0;
+    draft_.clear();
+    history_dirty_ = true;
+    if (!history_path_.empty())
+        (void)save_history_locked(history_path_);
+}
+
+std::vector<std::string> Engine::history_entries() const
+{
+    std::lock_guard lock(mutex_);
+    return {history_.begin(), history_.end()};
+}
+
+std::vector<std::string> Engine::search_history(std::string_view query) const
+{
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> out;
+    for (const auto& entry : history_) {
+        if (contains_substr(entry, query, false))
+            out.push_back(entry);
+    }
+    return out;
+}
+
+bool Engine::register_alias(std::string name, std::string expansion, std::string* error)
+{
+    auto fail = [&](std::string msg) {
+        if (error)
+            *error = std::move(msg);
+        return false;
+    };
+    const auto trimmed_name = trim(name);
+    const auto trimmed_body = trim(expansion);
+    if (trimmed_name.empty() || trimmed_name.size() > kMaxAliasNameLen)
+        return fail("alias name must be 1..32 characters");
+    constexpr auto lead_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"sv;
+    constexpr auto body_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789.-"sv;
+    if (lead_chars.find(trimmed_name.front()) == std::string_view::npos ||
+        trimmed_name.find_first_not_of(body_chars) != std::string_view::npos) {
+        return fail("invalid alias name: " + std::string(trimmed_name));
+    }
+    const auto key = lower(trimmed_name);
+    if (key == "alias" || key == "unalias")
+        return fail("cannot shadow built-in command: " + key);
+    if (trimmed_body.empty() || trimmed_body.size() > kMaxAliasBodyLen)
+        return fail("alias command must be 1..512 characters");
+    std::lock_guard lock(mutex_);
+    aliases_[key] = std::string(trimmed_body);
+    return true;
+}
+
+bool Engine::unregister_alias(std::string_view name)
+{
+    std::lock_guard lock(mutex_);
+    return aliases_.erase(lower(trim(name))) > 0;
+}
+
+std::map<std::string, std::string> Engine::aliases() const
+{
+    std::lock_guard lock(mutex_);
+    return aliases_;
+}
+
+std::vector<std::string> Engine::complete(std::string_view text, size_t* out_token_start) const
+{
+    if (out_token_start)
+        *out_token_start = 0;
+    const auto lead = text.find_first_not_of(" \t");
+    if (lead == std::string_view::npos) {
+        if (out_token_start)
+            *out_token_start = text.size();
+        return {};
+    }
+
+    const auto first_space = text.find_first_of(" \t", lead);
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+
+    std::map<std::string, std::string> alias_copy;
+    std::vector<std::string> var_names;
+    std::vector<std::string> tags;
+    {
+        std::lock_guard lock(mutex_);
+        alias_copy = aliases_;
+        std::set<std::string> tag_set;
+        for (const auto& entry : output_) {
+            if (!entry.tag.empty())
+                tag_set.insert(entry.tag);
+        }
+        tags.assign(tag_set.begin(), tag_set.end());
+    }
+    for (const auto& [k, _] : vars_)
+        var_names.push_back(k);
+
+    if (first_space == std::string_view::npos) {
+        // Completing the first token (command, alias, variable, or native).
+        if (out_token_start)
+            *out_token_start = lead;
+        const auto prefix = text.substr(lead);
+
+        std::vector<std::string> cmd_and_alias;
+        for (auto cmd : kBuiltinCommands)
+            cmd_and_alias.emplace_back(cmd);
+        for (const auto& [name, _] : alias_copy)
+            cmd_and_alias.push_back(name);
+
+        // Priority 1: commands & aliases matching prefix.
+        std::vector<std::string> prefix_cmds, sub_cmds;
+        for (const auto& item : cmd_and_alias) {
+            if (starts_with_icase(item, prefix))
+                prefix_cmds.push_back(item);
+            else if (contains_substr(item, prefix, false))
+                sub_cmds.push_back(item);
+        }
+        auto cmp = [](const std::string& a, const std::string& b) { return lower(a) < lower(b); };
+        std::sort(prefix_cmds.begin(), prefix_cmds.end(), cmp);
+        std::sort(sub_cmds.begin(), sub_cmds.end(), cmp);
+        for (auto& s : prefix_cmds)
+            push_unique_icase(out, seen, std::move(s));
+
+        // Priority 2: built-in special vars + user vars matching prefix.
+        std::vector<std::string> expr_vars = {"me", "veh", "pos", "$last"};
+        expr_vars.insert(expr_vars.end(), var_names.begin(), var_names.end());
+        for (const auto& v : expr_vars) {
+            if (starts_with_icase(v, prefix))
+                push_unique_icase(out, seen, v);
+        }
+
+        // Priority 3: native catalog matches.
+        for (auto& nat : catalog.complete(prefix))
+            push_unique_icase(out, seen, std::move(nat));
+
+        // Priority 4: substring matches on commands & aliases.
+        for (auto& s : sub_cmds)
+            push_unique_icase(out, seen, std::move(s));
+        return out;
+    }
+
+    // Completing an argument, subcommand, or flag after the first word.
+    const auto last_ws = text.find_last_of(" \t");
+    const size_t arg_start = last_ws + 1u;
+    if (out_token_start)
+        *out_token_start = arg_start;
+    const auto arg_prefix = text.substr(arg_start);
+
+    std::string cmd = lower(text.substr(lead, first_space - lead));
+    if (auto it = alias_copy.find(cmd); it != alias_copy.end()) {
+        const auto expanded_word = leading_word(trim(it->second));
+        if (!expanded_word.empty())
+            cmd = lower(expanded_word);
+    }
+
+    std::vector<std::string> pool;
+    if (cmd == "help") {
+        for (auto c : kBuiltinCommands)
+            pool.emplace_back(c);
+    } else if (cmd == "log") {
+        pool = {"on", "off", "status"};
+    } else if (cmd == "filter") {
+        pool = {"all", "clear", "off", "reset", "trace", "debug", "info", "warn", "error",
+                "--exact", "--invert", "--logs", "level:", "tag:"};
+        for (const auto& t : tags)
+            pool.push_back(t);
+    } else if (cmd == "search") {
+        pool = {"clear", "off", "--case", "--filter", "--limit"};
+    } else if (cmd == "history") {
+        pool = {"clear", "search", "--limit"};
+    } else if (cmd == "alias" || cmd == "unalias") {
+        for (const auto& [name, _] : alias_copy)
+            pool.push_back(name);
+    } else if (cmd == "packages") {
+        pool = {"--all", "--active", "--disabled", "--invalid", "--plugins", "--verbose"};
+    } else if (cmd == "plugins") {
+        pool = {"--all", "--reloadable", "--verbose"};
+    } else if (cmd == "perf") {
+        pool = {"--reset", "--hitches", "--all"};
+    } else if (cmd == "reload") {
+        pool = {"luau", "scripts", "plugins", "all"};
+        if (diag_.complete_plugins) {
+            for (auto& p : diag_.complete_plugins())
+                pool.push_back(std::move(p));
+        }
+    } else if (cmd == "scripts") {
+        pool = {"--all", "--errors", "--verbose"};
+    } else if (cmd == "eval" || cmd == "lua") {
+        pool = {"--timeout", "return", "print(", "vise.log", "vise.events", "vise.services",
+                "vise.state", "vise.game", "vise.ui", "vise.storage", "vise.natives"};
+    } else if (cmd == "emit") {
+        pool = {"vise.console.print", "vise.console.eval", "vise.console.register_alias",
+                "vise.language"};
+    } else if (cmd == "find") {
+        if (!arg_prefix.empty()) {
+            for (auto& nat : catalog.complete(arg_prefix))
+                push_unique_icase(out, seen, std::move(nat));
+            return out;
+        }
+    } else if (cmd == "peek") {
+        pool = {"module+"};
+        pool.insert(pool.end(), var_names.begin(), var_names.end());
+    } else {
+        pool = {"me", "veh", "pos", "$last", "true", "false",
+                "out:int", "out:float", "out:vec3", "vec3(", "joaat(\"", "mm3(\""};
+        pool.insert(pool.end(), var_names.begin(), var_names.end());
+    }
+
+    rank_candidates(pool, arg_prefix, out, seen);
+    return out;
+}
+
 void Engine::submit(std::string line)
 {
     if (trim(line).empty())
         return;
     std::lock_guard lock(mutex_);
     queue_.push_back(line);
-    history_.push_back(std::move(line));
-    if (history_.size() > 64)
-        history_.pop_front();
+    if (history_.empty() || history_.back() != line) {
+        history_.push_back(std::move(line));
+        if (history_.size() > history_limit_)
+            history_.pop_front();
+        history_dirty_ = true;
+        if (!history_path_.empty())
+            (void)save_history_locked(history_path_);
+    }
     index_ = history_.size();
     draft_.clear();
     offset_ = 0;
@@ -479,7 +964,7 @@ void Engine::drain()
         me_.reset();
         print("> " + line);
         try {
-            execute(line);
+            execute(line, 0);
         } catch (const std::exception& e) {
             print(std::string("! ") + e.what());
         }
@@ -492,17 +977,65 @@ void Engine::print(const std::string& text)
 {
     if (log_.is_open())
         log_ << text << '\n';
-    append(text);
+    append(OutputEntry{text, false, VISE_LOG_INFO, {}});
 }
 
-void Engine::append(std::string text)
+void Engine::print_lines(const std::vector<std::string>& lines)
+{
+    for (const auto& l : lines)
+        print(l);
+}
+
+void Engine::post_line(std::string text)
+{
+    append(OutputEntry{std::move(text), false, VISE_LOG_INFO, {}});
+}
+
+void Engine::clear_output()
 {
     std::lock_guard lock(mutex_);
-    output_.push_back(std::move(text));
+    output_.clear();
+    offset_ = 0;
+}
+
+void Engine::append(OutputEntry entry)
+{
+    std::lock_guard lock(mutex_);
+    const bool matched = matches_entry_locked(entry);
+    output_.push_back(std::move(entry));
     if (output_.size() > limit_)
         output_.pop_front();
-    if (offset_)
-        offset_ = std::min(offset_ + 1, output_.size() - 1);
+    const size_t total_filtered = filtered_count_locked();
+    if (total_filtered == 0) {
+        offset_ = 0;
+    } else if (offset_ && matched) {
+        offset_ = std::min(offset_ + 1u, total_filtered - 1u);
+    } else {
+        offset_ = std::min(offset_, total_filtered - 1u);
+    }
+}
+
+std::string Engine::extract_tag(std::string_view message)
+{
+    const auto trimmed = trim(message);
+    if (trimmed.empty())
+        return {};
+    if (trimmed.front() == '[') {
+        const auto close = trimmed.find(']', 1);
+        if (close != std::string_view::npos && close > 1 && close <= 33) {
+            const auto candidate = trimmed.substr(1, close - 1);
+            if (candidate.find(' ') == std::string_view::npos)
+                return lower(candidate);
+        }
+    }
+    const auto colon = trimmed.find(':');
+    if (colon != std::string_view::npos && colon > 0 && colon <= 32) {
+        const auto candidate = trimmed.substr(0, colon);
+        constexpr auto allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"sv;
+        if (candidate.find_first_not_of(allowed) == std::string_view::npos)
+            return lower(candidate);
+    }
+    return {};
 }
 
 void Engine::log(vise_log_level_t level, std::string_view message)
@@ -515,7 +1048,153 @@ void Engine::log(vise_log_level_t level, std::string_view message)
     text.reserve(text.size() + message.size());
     for (const char c : message)
         text += c == '\t' ? ' ' : (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) ? '?' : c;
-    append(std::move(text));
+    std::string tag = extract_tag(message);
+    append(OutputEntry{std::move(text), true, level, std::move(tag)});
+}
+
+bool Engine::matches_entry_locked(const OutputEntry& entry) const
+{
+    if (filter_.active()) {
+        if (entry.is_log) {
+            if (filter_.min_level) {
+                if (filter_.exact_level) {
+                    if (entry.level != *filter_.min_level)
+                        return false;
+                } else {
+                    if (static_cast<int>(entry.level) < static_cast<int>(*filter_.min_level))
+                        return false;
+                }
+            }
+            if (!filter_.tag.empty()) {
+                const bool hit = contains_substr(entry.tag, filter_.tag, false) ||
+                                 contains_substr(entry.text, filter_.tag, false);
+                if (filter_.invert_tag ? hit : !hit)
+                    return false;
+            }
+        } else {
+            if (filter_.logs_only)
+                return false;
+        }
+    }
+    if (search_.active() && search_.filter_mode) {
+        if (!contains_substr(entry.text, search_.query, search_.case_sensitive))
+            return false;
+    }
+    return true;
+}
+
+size_t Engine::filtered_count_locked() const
+{
+    if (!filter_.active() && !(search_.active() && search_.filter_mode))
+        return output_.size();
+    size_t count = 0;
+    for (const auto& entry : output_) {
+        if (matches_entry_locked(entry))
+            ++count;
+    }
+    return count;
+}
+
+void Engine::set_filter(FilterState filter)
+{
+    filter.tag = lower(trim(filter.tag));
+    std::lock_guard lock(mutex_);
+    filter_ = std::move(filter);
+    offset_ = 0;
+}
+
+void Engine::clear_filter()
+{
+    std::lock_guard lock(mutex_);
+    filter_ = FilterState{};
+    offset_ = 0;
+}
+
+FilterState Engine::filter() const
+{
+    std::lock_guard lock(mutex_);
+    return filter_;
+}
+
+std::vector<std::string> Engine::known_tags() const
+{
+    std::lock_guard lock(mutex_);
+    std::set<std::string> tags;
+    for (const auto& entry : output_) {
+        if (!entry.tag.empty())
+            tags.insert(entry.tag);
+    }
+    return {tags.begin(), tags.end()};
+}
+
+size_t Engine::total_output_lines() const
+{
+    std::lock_guard lock(mutex_);
+    return output_.size();
+}
+
+size_t Engine::filtered_output_lines() const
+{
+    std::lock_guard lock(mutex_);
+    return filtered_count_locked();
+}
+
+std::vector<OutputMatch> Engine::find_in_output(std::string_view query, bool case_sensitive) const
+{
+    std::lock_guard lock(mutex_);
+    std::vector<OutputMatch> out;
+    if (query.empty())
+        return out;
+    for (size_t i = 0; i < output_.size(); ++i) {
+        if (contains_substr(output_[i].text, query, case_sensitive))
+            out.push_back(OutputMatch{i + 1u, output_[i].text});
+    }
+    return out;
+}
+
+void Engine::set_search(SearchState search)
+{
+    std::lock_guard lock(mutex_);
+    search_ = std::move(search);
+    offset_ = 0;
+}
+
+void Engine::clear_search()
+{
+    std::lock_guard lock(mutex_);
+    search_ = SearchState{};
+    offset_ = 0;
+}
+
+SearchState Engine::search() const
+{
+    std::lock_guard lock(mutex_);
+    return search_;
+}
+
+bool Engine::matches_search(std::string_view line) const
+{
+    std::lock_guard lock(mutex_);
+    if (!search_.active())
+        return false;
+    return contains_substr(line, search_.query, search_.case_sensitive);
+}
+
+void Engine::set_diagnostics(Diagnostics diag)
+{
+    diag_ = std::move(diag);
+}
+
+std::vector<std::string> Engine::recent_hitch_logs(size_t max_count) const
+{
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> out;
+    for (auto it = output_.rbegin(); it != output_.rend() && out.size() < max_count; ++it) {
+        if (it->is_log && contains_substr(it->text, "perf hitch:", false))
+            out.push_back(it->text);
+    }
+    std::reverse(out.begin(), out.end());
+    return out;
 }
 
 std::string Engine::navigate(int direction, const std::string& current)
@@ -533,16 +1212,51 @@ std::string Engine::navigate(int direction, const std::string& current)
 void Engine::scroll(int lines)
 {
     std::lock_guard lock(mutex_);
-    const int maxOffset = std::max(0, static_cast<int>(output_.size()) - 1);
+    const size_t count = filtered_count_locked();
+    const int maxOffset = std::max(0, static_cast<int>(count) - 1);
     offset_ = static_cast<size_t>(std::clamp(static_cast<int64_t>(offset_) + lines,
                                             int64_t{0}, int64_t{maxOffset}));
+}
+
+void Engine::scroll_to_top()
+{
+    std::lock_guard lock(mutex_);
+    const size_t count = filtered_count_locked();
+    offset_ = count > 0 ? count - 1u : 0u;
+}
+
+void Engine::scroll_to_bottom()
+{
+    std::lock_guard lock(mutex_);
+    offset_ = 0;
 }
 
 std::vector<std::string> Engine::visible(size_t rows) const
 {
     std::lock_guard lock(mutex_);
-    const auto end = output_.end() - static_cast<ptrdiff_t>(offset_);
-    return {end - static_cast<ptrdiff_t>(std::min(rows, output_.size() - offset_)), end};
+    if (!filter_.active() && !(search_.active() && search_.filter_mode)) {
+        const size_t count = output_.size();
+        const size_t off = std::min(offset_, count > 0 ? count - 1u : 0u);
+        const size_t end_idx = count - off;
+        const size_t take = std::min(rows, end_idx);
+        std::vector<std::string> result_lines;
+        result_lines.reserve(take);
+        for (size_t i = end_idx - take; i < end_idx; ++i)
+            result_lines.push_back(output_[i].text);
+        return result_lines;
+    }
+
+    std::vector<std::string> matched;
+    matched.reserve(output_.size());
+    for (const auto& entry : output_) {
+        if (matches_entry_locked(entry))
+            matched.push_back(entry.text);
+    }
+    if (matched.empty())
+        return {};
+    const size_t off = std::min(offset_, matched.size() - 1u);
+    const auto end = matched.end() - static_cast<ptrdiff_t>(off);
+    return {end - static_cast<ptrdiff_t>(std::min(rows, matched.size() - off)), end};
 }
 
 std::string Engine::display(const Value& value)
@@ -680,37 +1394,387 @@ void Engine::peek(const std::vector<std::string>& words)
     }
 }
 
-void Engine::execute(const std::string& line)
+void Engine::execute_filter(const std::vector<std::string>& words)
 {
-    const auto words = tokens(line);
+    if (words.size() == 1) {
+        const auto cur = filter();
+        print("= filter: " + cur.describe() + " (" + std::to_string(filtered_output_lines()) +
+              "/" + std::to_string(total_output_lines()) + " lines)");
+        return;
+    }
+    const auto first = upper(words[1]);
+    if (words.size() == 2 && (first == "OFF" || first == "CLEAR" || first == "RESET" || first == "ALL")) {
+        clear_filter();
+        print("= filter: off (" + std::to_string(total_output_lines()) + " lines)");
+        return;
+    }
+
+    FilterState next{};
+    for (size_t i = 1; i < words.size(); ++i) {
+        const auto& raw = words[i];
+        const auto k = lower(raw);
+        if (k == "--exact") {
+            next.exact_level = true;
+        } else if (k == "--invert" || k == "-v") {
+            next.invert_tag = true;
+        } else if (k == "--logs") {
+            next.logs_only = true;
+        } else if (k.starts_with("level:")) {
+            const auto parsed = parse_log_level(raw.substr(6));
+            if (!parsed)
+                throw Error("unknown log level: " + raw.substr(6));
+            next.min_level = *parsed;
+        } else if (k.starts_with("tag:")) {
+            const auto tag = lower(trim(raw.substr(4)));
+            if (tag.empty())
+                throw Error("filter tag:<name>");
+            next.tag = tag;
+        } else if (k.starts_with('-')) {
+            throw Error("filter [off|trace|debug|info|warn|error|<tag>|--exact|--invert|--logs]");
+        } else if (const auto parsed = parse_log_level(raw)) {
+            next.min_level = *parsed;
+        } else {
+            next.tag = raw.starts_with('"') ? lower(unquote(raw)) : k;
+        }
+    }
+    set_filter(next);
+    print("= filter: " + next.describe() + " (" + std::to_string(filtered_output_lines()) +
+          "/" + std::to_string(total_output_lines()) + " lines)");
+}
+
+void Engine::execute_search(std::string_view rest)
+{
+    if (rest.empty()) {
+        const auto cur = search();
+        if (!cur.active())
+            print("= search: off  (usage: search [--case] [--filter] [--limit N] <query>)");
+        else
+            print("= search: " + cur.describe());
+        return;
+    }
+    const auto upper_rest = upper(rest);
+    if (upper_rest == "OFF" || upper_rest == "CLEAR") {
+        clear_search();
+        print("= search: off");
+        return;
+    }
+
+    bool case_sensitive = false;
+    bool filter_mode = false;
+    size_t max_results = 20;
+
+    std::string_view cursor = rest;
+    while (!cursor.empty()) {
+        cursor = trim(cursor);
+        if (!cursor.starts_with('-'))
+            break;
+        const auto ws = cursor.find_first_of(" \t");
+        const auto flag = lower(ws == std::string_view::npos ? cursor : cursor.substr(0, ws));
+        cursor = ws == std::string_view::npos ? ""sv : trim(cursor.substr(ws));
+        if (flag == "--case" || flag == "-c") {
+            case_sensitive = true;
+        } else if (flag == "--filter" || flag == "-f") {
+            filter_mode = true;
+        } else if (flag == "--limit" || flag == "-n") {
+            const auto nws = cursor.find_first_of(" \t");
+            const auto num = nws == std::string_view::npos ? cursor : cursor.substr(0, nws);
+            max_results = std::clamp<size_t>(static_cast<size_t>(integer(num)), 1, 100);
+            cursor = nws == std::string_view::npos ? ""sv : trim(cursor.substr(nws));
+        } else {
+            throw Error("search [--case] [--filter] [--limit N] <query>");
+        }
+    }
+
+    if (cursor.empty())
+        throw Error("search [--case] [--filter] [--limit N] <query>");
+    std::string query = (cursor.size() >= 2 && cursor.front() == '"' && cursor.back() == '"')
+                            ? unquote(cursor)
+                            : std::string(cursor);
+    if (query.empty())
+        throw Error("search query cannot be empty");
+
+    if (filter_mode) {
+        set_search(SearchState{query, case_sensitive, true});
+        print("= search filter: " + search().describe() + " (" +
+              std::to_string(filtered_output_lines()) + " visible)");
+        return;
+    }
+
+    auto hits = find_in_output(query, case_sensitive);
+    // Exclude the echo of the current `> search ...` command itself at the tail.
+    if (!hits.empty() && hits.back().text.starts_with("> "))
+        hits.pop_back();
+
+    set_search(SearchState{query, case_sensitive, false});
+    print("= search \"" + query + "\": " + std::to_string(hits.size()) + " match(es)");
+    const size_t start = hits.size() > max_results ? hits.size() - max_results : 0u;
+    for (size_t i = start; i < hits.size(); ++i)
+        print("  [#" + std::to_string(hits[i].index) + "] " + hits[i].text);
+    if (start > 0)
+        print("  ... (" + std::to_string(start) + " earlier match(es) omitted; use --limit N or --filter)");
+}
+
+void Engine::execute_history(const std::vector<std::string>& words, std::string_view rest)
+{
+    if (words.size() == 1) {
+        const auto copy = history_entries();
+        if (copy.empty()) {
+            print("= history: empty");
+            return;
+        }
+        for (size_t i = 0; i < copy.size(); ++i)
+            print("  " + std::to_string(i + 1u) + ": " + copy[i]);
+        return;
+    }
+    const auto sub = upper(words[1]);
+    if (sub == "CLEAR") {
+        clear_history();
+        print("= history cleared");
+        return;
+    }
+    if (sub == "--LIMIT") {
+        if (words.size() != 3)
+            throw Error("history --limit <1..1024>");
+        set_history_limit(static_cast<size_t>(integer(words[2])));
+        print("= history limit: " + std::to_string(history_limit()));
+        return;
+    }
+    std::string query;
+    if (sub == "SEARCH") {
+        const auto after = trim(rest.substr(words[1].size()));
+        if (after.empty())
+            throw Error("history search <query>");
+        query = after.starts_with('"') ? unquote(after) : std::string(after);
+    } else {
+        query = rest.starts_with('"') ? unquote(rest) : std::string(rest);
+    }
+    auto hits = search_history(query);
+    if (!hits.empty() && starts_with_icase(trim(hits.back()), "history"))
+        hits.pop_back();
+    print("= history search \"" + query + "\": " + std::to_string(hits.size()) + " match(es)");
+    for (const auto& h : hits)
+        print("  " + h);
+}
+
+void Engine::execute_alias(std::string_view rest)
+{
+    if (rest.empty()) {
+        const auto map = aliases();
+        if (map.empty()) {
+            print("= aliases: none  (usage: alias <name> = <command>)");
+            return;
+        }
+        print("= aliases (" + std::to_string(map.size()) + "):");
+        for (const auto& [name, body] : map)
+            print("  " + name + " = " + body);
+        return;
+    }
+    const auto name = leading_word(rest);
+    auto tail = trim(rest.substr(name.size()));
+    if (!tail.empty() && tail.front() == '=')
+        tail = trim(tail.substr(1));
+    if (tail.empty()) {
+        const auto map = aliases();
+        if (auto it = map.find(lower(name)); it != map.end()) {
+            print("= " + it->first + " = " + it->second);
+            return;
+        }
+        throw Error("alias <name> = <command>");
+    }
+    std::string err;
+    if (!register_alias(std::string(name), std::string(tail), &err))
+        throw Error(err);
+    print("= alias " + lower(name) + " = " + std::string(tail));
+}
+
+void Engine::execute_eval(std::string_view rest)
+{
+    uint32_t timeout_ms = 2000u;
+    std::string_view cursor = trim(rest);
+    if (cursor.starts_with("--timeout") || cursor.starts_with("-t")) {
+        const auto ws = cursor.find_first_of(" \t");
+        const auto flag = ws == std::string_view::npos ? cursor : cursor.substr(0, ws);
+        if (flag == "--timeout" || flag == "-t") {
+            cursor = ws == std::string_view::npos ? ""sv : trim(cursor.substr(ws));
+            const auto nws = cursor.find_first_of(" \t");
+            const auto num = nws == std::string_view::npos ? cursor : cursor.substr(0, nws);
+            timeout_ms = static_cast<uint32_t>(std::clamp<uint64_t>(integer(num), 50u, 10000u));
+            cursor = nws == std::string_view::npos ? ""sv : trim(cursor.substr(nws));
+        }
+    }
+    if (cursor.empty())
+        throw Error("eval [--timeout ms] <luau code>");
+    if (!diag_.eval_luau)
+        throw Error("Luau eval bridge unavailable");
+    print_lines(diag_.eval_luau(cursor, timeout_ms));
+}
+
+void Engine::execute_emit(std::string_view rest)
+{
+    const auto trimmed = trim(rest);
+    if (trimmed.empty())
+        throw Error("emit <event_name> [json_payload]");
+    const auto ws = trimmed.find_first_of(" \t");
+    const auto name = ws == std::string_view::npos ? trimmed : trimmed.substr(0, ws);
+    const auto payload = ws == std::string_view::npos ? ""sv : trim(trimmed.substr(ws));
+    if (!diag_.emit_event)
+        throw Error("host event bus unavailable");
+    const auto status = diag_.emit_event(name, payload);
+    if (status != VISE_OK)
+        throw Error("emit " + std::string(name) + ": " + vise_status_name(status));
+    print("= emitted " + std::string(name) +
+          (payload.empty() ? "" : (" (" + std::to_string(payload.size()) + " bytes)")));
+}
+
+void Engine::execute_help(std::string_view topic)
+{
+    const auto k = upper(trim(topic));
+    if (k == "FILTER") {
+        print("filter [off|clear|reset|all]");
+        print("filter [trace|debug|info|warn|error] [<tag>] [--exact] [--invert] [--logs]");
+        print("  e.g. filter error   |   filter warn luau   |   filter --invert dx12");
+        return;
+    }
+    if (k == "SEARCH") {
+        print("search [--case|-c] [--filter|-f] [--limit N] <query>   |   search off");
+        return;
+    }
+    if (k == "ALIAS" || k == "UNALIAS") {
+        print("alias [<name> = <command>]   list or define command aliases");
+        print("unalias <name>               remove an alias");
+        return;
+    }
+    if (k == "EVAL" || k == "LUA") {
+        print("eval [--timeout ms] <luau code>   evaluate Luau via vise-luau.asi or event bus");
+        return;
+    }
+    if (k == "PACKAGES" || k == "PLUGINS" || k == "PERF" || k == "RELOAD" || k == "SCRIPTS" || k == "STATUS") {
+        print("packages [--all|--active|--disabled|--invalid|--plugins|--verbose]");
+        print("plugins  [--all|--reloadable|--verbose]");
+        print("perf     [--reset|--hitches|--all]");
+        print("reload   [luau|scripts|plugins|all|<plugin>]");
+        print("scripts  [--all|--errors|--verbose]");
+        print("status   host ABI, build, capabilities, and console state");
+        return;
+    }
+    print("NAME | NS::NAME | 0x<16 hex>  [me veh pos $last number true \"text\" vec3(x,y,z)]");
+    print("joaat(\"text\")  mm3(\"text\")  out:int  out:float  out:vec3");
+    print("find query   hash text   peek address|module+rva [bytes]   set name = expr   vars   clear");
+    print("log [on|off]   show or hide vise.log lines");
+    print("filter [info|warn|error|<tag>|off]   search [--filter] <query>   history [clear|search <q>]");
+    print("alias [name = cmd]   unalias <name>   emit <event> [json]   status");
+    print("packages   plugins   perf   reload [luau|plugins|all|<name>]   scripts   eval|lua <code>");
+}
+
+void Engine::execute(const std::string& line, size_t alias_depth)
+{
+    const auto trimmed = trim(line);
+    if (trimmed.empty())
+        return;
+    const auto first = leading_word(trimmed);
+    const auto first_upper = upper(first);
+
+    // Expand registered user aliases (except when invoking alias/unalias directly).
+    if (first_upper != "ALIAS" && first_upper != "UNALIAS") {
+        std::optional<std::string> expansion;
+        {
+            std::lock_guard lock(mutex_);
+            if (auto it = aliases_.find(lower(first)); it != aliases_.end())
+                expansion = it->second;
+        }
+        if (expansion) {
+            if (alias_depth >= kMaxAliasDepth)
+                throw Error("alias expansion depth exceeded");
+            const auto tail = trim(trimmed.substr(first.size()));
+            std::string expanded = *expansion;
+            if (!tail.empty()) {
+                expanded.push_back(' ');
+                expanded.append(tail);
+            }
+            execute(expanded, alias_depth + 1u);
+            return;
+        }
+    }
+
+    const auto raw_rest = trim(trimmed.substr(first.size()));
+
+    // Raw-argument commands parsed before expression tokenization so Luau code, JSON,
+    // search queries, and alias bodies may freely contain nested parens or quotes.
+    if (first_upper == "EVAL" || first_upper == "LUA") {
+        execute_eval(raw_rest);
+        return;
+    }
+    if (first_upper == "ALIAS") {
+        execute_alias(raw_rest);
+        return;
+    }
+    if (first_upper == "SEARCH") {
+        execute_search(raw_rest);
+        return;
+    }
+    if (first_upper == "EMIT") {
+        execute_emit(raw_rest);
+        return;
+    }
+
+    const auto words = tokens(trimmed);
     if (words.empty())
         return;
     const auto cmd = upper(words[0]);
-    const auto rest = trim(trim(line).substr(cmd.size()));
+    const auto rest = trim(trimmed.substr(words[0].size()));
+
     if (cmd == "HELP") {
-        print("NAME | NS::NAME | 0x<16 hex>  [me veh pos $last number true \"text\" vec3(x,y,z)]");
-        print("joaat(\"text\")  mm3(\"text\")  out:int  out:float  out:vec3");
-        print("find query   hash text   peek address|module+rva [bytes]   set name = expr   vars   history   clear");
-        print("log [on|off]   show or hide vise.log lines");
+        execute_help(rest);
     } else if (cmd == "LOG") {
         const auto mode = upper(rest);
         if (mode == "ON" || mode == "OFF")
             show_log(mode == "ON");
-        else if (!mode.empty())
+        else if (!mode.empty() && mode != "STATUS")
             throw Error("log [on|off]");
         print(std::string("= vise.log lines ") + (showing_log() ? "shown" : "hidden"));
     } else if (cmd == "CLEAR") {
-        std::lock_guard lock(mutex_);
-        output_.clear();
-        offset_ = 0;
+        clear_output();
+    } else if (cmd == "FILTER") {
+        execute_filter(words);
     } else if (cmd == "HISTORY") {
-        std::deque<std::string> copy;
-        {
-            std::lock_guard lock(mutex_);
-            copy = history_;
-        }
-        for (const auto& entry : copy)
-            print(entry);
+        execute_history(words, rest);
+    } else if (cmd == "UNALIAS") {
+        if (words.size() != 2)
+            throw Error("unalias <name>");
+        if (!unregister_alias(words[1]))
+            throw Error("unknown alias: " + words[1]);
+        print("= removed alias " + lower(words[1]));
+    } else if (cmd == "PACKAGES") {
+        if (!diag_.packages)
+            throw Error("packages inspection unavailable");
+        print_lines(diag_.packages(rest));
+    } else if (cmd == "PLUGINS") {
+        if (!diag_.plugins)
+            throw Error("plugins inspection unavailable");
+        print_lines(diag_.plugins(rest));
+    } else if (cmd == "PERF") {
+        if (!diag_.perf)
+            throw Error("perf diagnostics unavailable");
+        print_lines(diag_.perf(rest));
+    } else if (cmd == "RELOAD") {
+        if (!diag_.reload)
+            throw Error("reload unavailable");
+        print_lines(diag_.reload(rest));
+    } else if (cmd == "SCRIPTS") {
+        if (!diag_.scripts)
+            throw Error("Luau scripts listing unavailable");
+        print_lines(diag_.scripts(rest));
+    } else if (cmd == "STATUS") {
+        if (diag_.status)
+            print_lines(diag_.status());
+        print("= console: natives=" + std::to_string(catalog.size()) +
+              " output=" + std::to_string(filtered_output_lines()) + "/" +
+              std::to_string(total_output_lines()) +
+              " history=" + std::to_string(history_entries().size()) + "/" +
+              std::to_string(history_limit()) +
+              " aliases=" + std::to_string(aliases().size()) +
+              " filter=" + filter().describe() +
+              " search=" + search().describe());
     } else if (cmd == "FIND") {
         if (rest.empty())
             throw Error("find pattern");
@@ -800,4 +1864,5 @@ void Engine::execute(const std::string& line)
         }
     }
 }
+
 } // namespace vise::console
