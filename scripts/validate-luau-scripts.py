@@ -483,6 +483,9 @@ VISE_BUILTIN_NATIVES: dict[str, str] = {
     "VISE::_SOCIAL_REMOVE": "u32,u32->b",
     "VISE::_SOCIAL_SET_IMAGE": "u32,u64,f32,f32,f32,f32->b",
     "VISE::_SOCIAL_SET_INTERACT": "u32,buf->b",
+    "VISE::_SET_VEHICLE_BOOT_STORAGE": "h,b->b",
+    "VISE::_SET_VEHICLE_STOCK_ENGINE_MUTED": "h,b->b",
+    "VISE::_SET_VEHICLE_ENGINE_SOUND_ALIAS": "u64,u32->b",
 }
 
 # Alternate signatures accepted in addition to the canonical entry in VISE_BUILTIN_NATIVES.
@@ -497,6 +500,7 @@ VISE_BUILTIN_ALT_SIGNATURES: dict[str, tuple[str, ...]] = {
     "VISE::_WARDROBE_HAS_ITEM": ("i32,u32->b", "u32,u32->b"),
     "VISE::_WARDROBE_ADD_ITEM": ("i32,u32,u32->b", "u32,u32,u32->b"),
     "VISE::_POOL_FIND_NEAREST": ("i32,f32,f32,f32,f32->h",),
+    "VISE::_SET_VEHICLE_BOOT_STORAGE": ("h,b,u32->b",),
 }
 
 # `buf` arguments a native writes into or reads as an array of numbers: these take a buffer,
@@ -686,6 +690,9 @@ VISE_BUILTIN_NATIVE_HASHES: dict[str, str] = {
     "0X56495345534F4338": "VISE::_SOCIAL_REMOVE",
     "0X56495345534F4339": "VISE::_SOCIAL_SET_IMAGE",
     "0X56495345534F4341": "VISE::_SOCIAL_SET_INTERACT",
+    "0X56495345424F4F54": "VISE::_SET_VEHICLE_BOOT_STORAGE",
+    "0X56495345454D5554": "VISE::_SET_VEHICLE_STOCK_ENGINE_MUTED",
+    "0X5649534545414C53": "VISE::_SET_VEHICLE_ENGINE_SOUND_ALIAS",
 }
 
 # Same-slot spellings, folded to one form when comparing signatures.

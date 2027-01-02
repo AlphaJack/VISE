@@ -922,6 +922,21 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x56495345534F4341",
         "signature": "u32,buf->b",
     },
+    "VISE::_SET_VEHICLE_BOOT_STORAGE": {
+        "name": "VISE::_SET_VEHICLE_BOOT_STORAGE",
+        "hash": "0x56495345424F4F54",
+        "signature": "h,b->b",
+    },
+    "VISE::_SET_VEHICLE_STOCK_ENGINE_MUTED": {
+        "name": "VISE::_SET_VEHICLE_STOCK_ENGINE_MUTED",
+        "hash": "0x56495345454D5554",
+        "signature": "h,b->b",
+    },
+    "VISE::_SET_VEHICLE_ENGINE_SOUND_ALIAS": {
+        "name": "VISE::_SET_VEHICLE_ENGINE_SOUND_ALIAS",
+        "hash": "0x5649534545414C53",
+        "signature": "u64,u32->b",
+    },
 }
 VISE_BUILTIN_BY_HASH: dict[str, dict[str, str]] = {
     entry["hash"].upper(): entry for entry in VISE_BUILTIN_NATIVES.values()

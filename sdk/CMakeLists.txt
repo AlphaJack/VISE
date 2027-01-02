@@ -56,6 +56,7 @@ install(FILES
     include/vise_game.hpp
     include/vise_story.hpp
     include/vise_story_script.h
+    include/vise_vehicle_audio.h
     include/vise_builtins.hpp
     "${PROJECT_SOURCE_DIR}/plugins/luau/include/vise_luau.h"
     DESTINATION include

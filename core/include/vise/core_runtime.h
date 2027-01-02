@@ -283,6 +283,10 @@ VISE_CORE_API int VISE_CALL vise_core_set_language_v1(const char* code);
  * VISE_ERR_UNAVAILABLE before the image matched. Safe from any thread. */
 VISE_CORE_API vise_status_t VISE_CALL vise_core_get_host_info_v1(vise_host_info_v1* out_info);
 
+/* Pulls the size-tagged Vehicle Boot Storage & Engine Audio C ABI table
+ * (sdk/include/vise_vehicle_audio.h). Returns 1 on success, 0 on invalid arg. */
+VISE_CORE_API int VISE_CALL vise_core_get_vehicle_audio_api_v1(void* out_api, uint32_t api_size);
+
 #ifdef __cplusplus
 }
 #endif

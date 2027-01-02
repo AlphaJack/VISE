@@ -52,6 +52,7 @@ add_library(vise_offline_core STATIC
     src/outfit_content_tags.cpp
     src/model_outfits.cpp
     src/outfit_items.cpp
+    src/vehicle_audio.cpp
     src/vehicle_create.cpp
     src/vehicle_cosmetics_natives.cpp
     src/vehicle_durability.cpp

@@ -56,6 +56,7 @@
 #include <vise/tracked_spawn.hpp>
 #include <vise/vehicle_cosmetics_natives.hpp>
 #include <vise/timecycle.hpp>
+#include <vise/vehicle_audio.hpp>
 #include <vise/vehicle_durability.hpp>
 #include <vise/weapon_tuning.hpp>
 #include <vise/vehicle_fit_guard.hpp>
@@ -2091,6 +2092,19 @@ void log_vehicle_durability_fault(const char* stage,
         log_runtime_fault(
             std::string("vehicle durability (") + (stage ? stage : "unknown") +
                 ") faulted; hook auto-disabled until game restart",
+            target, report);
+    } catch (...) {
+    }
+}
+
+void log_vehicle_audio_fault(const char* stage,
+                             const void* target,
+                             const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(
+            std::string("vehicle audio/boot (") + (stage ? stage : "unknown") +
+                ") faulted; feature auto-disabled until game restart",
             target, report);
     } catch (...) {
     }
@@ -6722,6 +6736,7 @@ void script_tick_detour(void* script_thread)
                                         }
                                         vise::core::keep_native_items();
                                         run_weapon_bridge_tick();
+                                        vise::core::vehicle_audio().on_script_tick();
                                         vise::core::keep_native_store();
                                         vise::core::keep_vehicle_kits();
                                         vise::core::free_replaced_item_tables();
@@ -9388,6 +9403,7 @@ private:
                     active = false;
                     modshop_registry().uninstall_hooks_keep_trampoline();
                     vise::core::vehicle_durability().shutdown();
+                    vise::core::vehicle_audio().detach();
                     vise::core::timecycle_manager().shutdown();
                     vise::core::weapon_tuning().shutdown();
                 }
@@ -9492,6 +9508,53 @@ private:
                 } else {
                     log(VISE_LOG_WARN,
                         std::string("weapon tuning: inactive: ") + vise_status_name(weapon_status));
+                }
+
+                // Bind Vehicle Boot Storage & Engine Audio (1.0.2.1): scan
+                // packages/<id>/audio/engine_aliases.json & vehicle/boot_storage.json
+                // and arm the alias CallHook only when rules exist; stock-engine mute
+                // stays lazy until a script opts in.
+                std::string veh_audio_summary;
+                auto& veh_audio = vise::core::vehicle_audio();
+                const bool veh_audio_ok = veh_audio.attach_game_image(
+                    static_cast<uintptr_t>(matched_base),
+                    static_cast<std::size_t>(match->identity.image_size),
+                    match->identity.coff_timestamp,
+                    &has_valid_title_thread_tls,
+                    &log_vehicle_audio_fault,
+                    &veh_audio_summary);
+                if (veh_audio_ok) {
+                    log(VISE_LOG_INFO, "vehicle audio/boot: verified (" + veh_audio_summary + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "vehicle audio/boot: inactive (" + veh_audio_summary + ")");
+                }
+                const auto va_scan = veh_audio.scan_and_load(root_path, early_packages_dir);
+                for (const auto& issue : va_scan.issues) {
+                    log(VISE_LOG_WARN,
+                        std::string(issue.is_conflict ? "vehicle audio/boot conflict ("
+                                                      : "vehicle audio/boot skipped (") +
+                            issue.source + "): " + issue.reason);
+                }
+                if (va_scan.loaded_aliases > 0u || va_scan.loaded_boot_rules > 0u ||
+                    va_scan.duplicate_aliases > 0u || va_scan.duplicate_boot_rules > 0u) {
+                    log(VISE_LOG_INFO,
+                        "vehicle audio/boot scan: aliases=" +
+                            std::to_string(va_scan.loaded_aliases) +
+                            " (dups=" + std::to_string(va_scan.duplicate_aliases) +
+                            "), boot_rules=" + std::to_string(va_scan.loaded_boot_rules) +
+                            " (dups=" + std::to_string(va_scan.duplicate_boot_rules) + ")");
+                }
+                if (va_scan.loaded_aliases > 0u || va_scan.loaded_boot_rules > 0u) {
+                    std::string alias_err;
+                    if (veh_audio.ensure_alias_hook(&alias_err)) {
+                        log(VISE_LOG_INFO,
+                            "vehicle audio/boot: engine sound alias CallHook armed");
+                    } else {
+                        log(VISE_LOG_WARN,
+                            "vehicle audio/boot: engine sound alias hook inactive (" +
+                                alias_err + "); falling back to stock spare sound");
+                    }
                 }
             }
 
@@ -10716,6 +10779,46 @@ private:
                                                         &frag_breaking_state,
                                                         vise::core::frag_breaking_native_name) == VISE_OK)
                         log(VISE_LOG_INFO, std::string(vise::core::frag_breaking_native_name) + " ready");
+                }
+            }
+
+            // VISE::_SET_VEHICLE_BOOT_STORAGE / _SET_VEHICLE_STOCK_ENGINE_MUTED /
+            // _SET_VEHICLE_ENGINE_SOUND_ALIAS: backed by VehicleAudioManager.
+            {
+                auto& veh_audio = vise::core::vehicle_audio();
+                const uint32_t caps = veh_audio.capabilities();
+                if ((caps & VISE_VEH_AUDIO_CAP_BOOT_STORAGE) != 0u &&
+                    !native_registry.contains(vise::core::vehicle_boot_storage_native_hash)) {
+                    if (native_registry.register_native(
+                            vise::core::vehicle_boot_storage_native_hash,
+                            &vise::core::VehicleAudioManager::boot_storage_native,
+                            &veh_audio,
+                            vise::core::vehicle_boot_storage_native_name) == VISE_OK) {
+                        log(VISE_LOG_INFO,
+                            std::string(vise::core::vehicle_boot_storage_native_name) + " ready");
+                    }
+                }
+                if ((caps & VISE_VEH_AUDIO_CAP_ENGINE_MUTE) != 0u &&
+                    !native_registry.contains(vise::core::vehicle_engine_mute_native_hash)) {
+                    if (native_registry.register_native(
+                            vise::core::vehicle_engine_mute_native_hash,
+                            &vise::core::VehicleAudioManager::engine_mute_native,
+                            &veh_audio,
+                            vise::core::vehicle_engine_mute_native_name) == VISE_OK) {
+                        log(VISE_LOG_INFO,
+                            std::string(vise::core::vehicle_engine_mute_native_name) + " ready");
+                    }
+                }
+                if ((caps & VISE_VEH_AUDIO_CAP_ENGINE_ALIAS) != 0u &&
+                    !native_registry.contains(vise::core::vehicle_engine_alias_native_hash)) {
+                    if (native_registry.register_native(
+                            vise::core::vehicle_engine_alias_native_hash,
+                            &vise::core::VehicleAudioManager::engine_alias_native,
+                            &veh_audio,
+                            vise::core::vehicle_engine_alias_native_name) == VISE_OK) {
+                        log(VISE_LOG_INFO,
+                            std::string(vise::core::vehicle_engine_alias_native_name) + " ready");
+                    }
                 }
             }
 
@@ -14147,6 +14250,11 @@ VISE_CORE_API int VISE_CALL vise_core_get_modshop_api_v1(void* out_api, uint32_t
 VISE_CORE_API int VISE_CALL vise_core_get_vehicle_durability_api_v1(void* out_api, uint32_t api_size)
 {
     return vise::core::vehicle_durability().copy_api(out_api, api_size);
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_vehicle_audio_api_v1(void* out_api, uint32_t api_size)
+{
+    return vise::core::vehicle_audio().copy_api(out_api, api_size);
 }
 
 VISE_CORE_API int VISE_CALL vise_core_get_timecycle_api_v1(void* out_api, uint32_t api_size)

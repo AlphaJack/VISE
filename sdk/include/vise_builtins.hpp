@@ -425,6 +425,9 @@ inline constexpr uint64_t get_preset_at_hash = 0x5649534556505241ull;           
 inline constexpr uint64_t get_light_group_count_hash = 0x56495345564C4743ull;     // "VISEVLGC"
 inline constexpr uint64_t get_light_group_at_hash = 0x56495345564C4741ull;        // "VISEVLGA"
 inline constexpr uint64_t add_kit_hash = 0x56495345564B4144ull;                   // "VISEVKAD"
+inline constexpr uint64_t set_boot_storage_hash = 0x56495345424F4F54ull;          // "VISEBOOT"
+inline constexpr uint64_t set_stock_engine_muted_hash = 0x56495345454D5554ull;    // "VISEEMUT"
+inline constexpr uint64_t set_engine_sound_alias_hash = 0x5649534545414C53ull;    // "VISEEALS"
 
 enum class PartParamTag : int32_t {
     unknown = 0,
@@ -918,6 +921,56 @@ add_kit(vise::Host host, uint32_t kit_hash, const char* model, const uint32_t* s
     if (host.invoke_native(add_kit_hash, call) != VISE_OK || call.ctx.return_count < 1u)
         return std::nullopt;
     return call.return_i32();
+}
+
+// VISE::_SET_VEHICLE_BOOT_STORAGE(vehicle, enabled [, layout_hash]) -> bool.
+// Enables or disables the game's native boot (trunk) storage on a vehicle.
+// layout_hash == 0 defaults to 0x92FF53C0 (sedan layout) when CVehicleModelInfo+0x36C == 0.
+[[nodiscard]] inline std::optional<bool> set_boot_storage(vise::Host host,
+                                                          vise::NativeHandle vehicle,
+                                                          bool enabled,
+                                                          uint32_t layout_hash = 0u) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle) || !call.push_bool(enabled) || !call.push_u32(layout_hash))
+        return std::nullopt;
+    if (host.invoke_native(set_boot_storage_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    return call.return_bool();
+}
+
+// VISE::_SET_VEHICLE_STOCK_ENGINE_MUTED(vehicle, muted) -> bool.
+// Mutes or unmutes the stock engine/exhaust audio on one live vehicle while
+// preserving tire, wind, collision, radio, and live RPM telemetry.
+[[nodiscard]] inline std::optional<bool> set_stock_engine_muted(vise::Host host,
+                                                                vise::NativeHandle vehicle,
+                                                                bool muted) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle) || !call.push_bool(muted))
+        return std::nullopt;
+    if (host.invoke_native(set_stock_engine_muted_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
+}
+
+// VISE::_SET_VEHICLE_ENGINE_SOUND_ALIAS(addon_model_hash64, stock_sound_joaat32) -> bool.
+// Registers (stock_sound_joaat32 != 0) or clears (0) a runtime engine sound alias
+// for an add-on vehicle model before it spawns.
+[[nodiscard]] inline std::optional<bool>
+set_engine_sound_alias(vise::Host host, uint64_t addon_model_hash64,
+                       uint32_t stock_sound_joaat32) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_u64(addon_model_hash64) || !call.push_u32(stock_sound_joaat32))
+        return std::nullopt;
+    if (host.invoke_native(set_engine_sound_alias_hash, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        return std::nullopt;
+    }
+    return call.return_bool();
 }
 
 } // namespace vise::vehicle

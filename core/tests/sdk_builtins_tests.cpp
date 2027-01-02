@@ -27,6 +27,7 @@
 #include <vise/text_messages.hpp>
 #include <vise/timecycle_vars.hpp>
 #include <vise/tracked_spawn.hpp>
+#include <vise/vehicle_audio.hpp>
 #include <vise/vehicle_cosmetics_natives.hpp>
 #include <vise/vehicle_create.hpp>
 #include <vise/vehicle_handling_natives.hpp>
@@ -129,6 +130,12 @@ static_assert(vise::vehicle::get_light_group_count_hash ==
               vise::core::get_vehicle_light_group_count_hash);
 static_assert(vise::vehicle::get_light_group_at_hash ==
               vise::core::get_vehicle_light_group_at_hash);
+static_assert(vise::vehicle::set_boot_storage_hash ==
+              vise::core::vehicle_boot_storage_native_hash);
+static_assert(vise::vehicle::set_stock_engine_muted_hash ==
+              vise::core::vehicle_engine_mute_native_hash);
+static_assert(vise::vehicle::set_engine_sound_alias_hash ==
+              vise::core::vehicle_engine_alias_native_hash);
 
 static_assert(vise::ui::show_hint_hash == vise::core::hud_hint_native_hash);
 static_assert(vise::ui::set_interaction_prompt_text_hash ==
