@@ -63,6 +63,9 @@ fn local_game(dir: &Path) -> Option<PathBuf> {
         .or_else(|| GAME_DIR_FILES.iter().find_map(|name| pointer(&dir.join(name))))
         .or_else(|| ["launcher-config.json","config.json","launcher.json"].iter().find_map(|name| json_game(&dir.join(name))))
         .or_else(|| valid_game_dir(&toml_path(dir, "victory.toml", "paths", "game_dir")?))
+        .or_else(|| valid_game_dir(&toml_path(dir, "enginehook.toml", "paths", "game_dir")?))
+        .or_else(|| valid_game_dir(&toml_path(dir, "enginehook.toml", "paths", "game_data_dir")?))
+        .or_else(|| valid_game_dir(&toml_path(dir, "vesper.toml", "paths", "game_dir")?))
 }
 
 pub(super) fn global_game(env: Option<&EnvMap>) -> Option<PathBuf> {

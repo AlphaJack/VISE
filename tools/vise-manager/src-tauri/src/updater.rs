@@ -2857,6 +2857,14 @@ fn perform_update_from_zip_inner(
 
     result.ok = true;
     result.updated = true;
+    if runner_dir.join("enginehook.exe").is_file() {
+        log("Note: EngineHook disables mods after a crash or force-close; re-enable them on EngineHook's Mods page if needed.".to_string());
+    }
+    if runner_dir.join("WingVIn.exe").is_file()
+        && runner_dir.join("mods").join("vise").join("vise.dll").is_file()
+    {
+        log("Note: WingVIn already bundles VISE in mods/vise; keep either the bundled mod or standalone xinput1_4.dll active, not both.".to_string());
+    }
     log(format!(
         "Update complete: {} -> {}",
         result.from_version.as_deref().unwrap_or("not installed"),
@@ -3995,5 +4003,109 @@ mod tests {
         assert!(!hook_dir.join(PROXY_ENABLED_NAME).exists());
         assert!(!coroq_root.join(PROXY_ENABLED_NAME).exists());
         assert!(!coroq_root.join("vise_core.dll").exists());
+    }
+
+    fn build_standard_bundle_zip(zip_path: &Path, version: &str) {
+        let manifest_json = serde_json::json!({
+            "schema": "vise.bundle_manifest.v1",
+            "version": version,
+            "abi": "1.11",
+            "target_build": "1.0.2.1",
+            "platform": "windows-x64",
+            "compat_libraries": ["ViceHook.dll"],
+            "bundled_plugins": ["plugins/vise-menu.asi"]
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest_json).unwrap();
+        let mut zw = ZipWriter::new(File::create(zip_path).unwrap());
+        let opts = SimpleFileOptions::default();
+        let prefix = format!("VISE-Runner-Bundle-{}-windows-x64", version);
+        let entries: Vec<(&str, &[u8])> = vec![
+            (PROXY_ENABLED_NAME, b"MZ proxy"),
+            ("vise_core.dll", b"MZ core"),
+            ("ViceHook.dll", b"MZ vicehook"),
+            ("vise.ini", b"[vise]\nlog_level=info\n"),
+            ("plugins/vise-menu.asi", b"MZ menu"),
+            (MANIFEST_FILE_NAME, &manifest_bytes),
+        ];
+        let mut sums = String::new();
+        for (rel, data) in &entries {
+            zw.start_file(format!("{}/{}", prefix, rel), opts).unwrap();
+            zw.write_all(data).unwrap();
+            let mut h = Sha256::new();
+            h.update(data);
+            sums.push_str(&format!("{}  {}\n", hex::encode(h.finalize()), rel));
+        }
+        zw.start_file(format!("{}/{}", prefix, SHA256SUMS_NAME), opts)
+            .unwrap();
+        zw.write_all(sums.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn enginehook_vesper_and_wingvin_update_and_uninstall_preserve_runner_files() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let zip_path = tmp.path().join("VISE-Runner-Bundle-1.3.1-windows-x64.zip");
+        build_standard_bundle_zip(&zip_path, "1.3.1");
+        let release = make_release("1.3.1");
+
+        // 1. EngineHook: preserves enginehook.toml + data/mods/, migrates mods/*.asi, parks mods/ViceHook.dll.
+        let eh = tmp.path().join("EngineHook");
+        fs::create_dir_all(eh.join("mods")).unwrap();
+        fs::create_dir_all(eh.join("data").join("mods")).unwrap();
+        fs::write(eh.join("enginehook.exe"), b"MZ eh").unwrap();
+        fs::write(eh.join("enginehook.toml"), b"[paths]\ndata_dir = 'data'\n").unwrap();
+        fs::write(eh.join("data").join("mods").join("cars.rpf"), b"RPF").unwrap();
+        fs::write(eh.join("mods").join("ViceHook.dll"), b"MZ old vh").unwrap();
+        fs::write(eh.join("mods").join("Kerosene.asi"), b"MZ kerosene").unwrap();
+        let mut eh_install = make_install(&eh, "enginehook-1");
+        eh_install.launcher = "EngineHook".to_string();
+        eh_install.runner_exe = Some(eh.join("enginehook.exe"));
+        let eh_res = perform_update_from_zip(&eh_install, &release, &zip_path, &work, false, None).unwrap();
+        assert!(eh_res.ok && eh_res.updated);
+        assert!(eh.join("enginehook.toml").is_file());
+        assert!(eh.join("data").join("mods").join("cars.rpf").is_file());
+        assert!(eh.join("plugins").join("Kerosene.asi").is_file());
+        assert!(!eh.join("mods").join("ViceHook.dll").exists());
+        assert!(eh_res.log.iter().any(|l| l.contains("EngineHook disables mods")));
+
+        let eh_un = uninstall_vise_inner(&eh, &work, &|_| Vec::new()).unwrap();
+        assert_eq!(eh_un["ok"], true);
+        assert!(eh.join("enginehook.exe").is_file());
+        assert!(eh.join("enginehook.toml").is_file());
+        assert!(eh.join("data").join("mods").join("cars.rpf").is_file());
+
+        // 2. Vesper 2.0: preserves vesper_engine.dll, launcher.json, and XeSS-FG / Streamline DLLs.
+        let vesper = tmp.path().join("Vesper").join("vesper");
+        fs::create_dir_all(vesper.join("xess")).unwrap();
+        fs::write(vesper.join("vesper.exe"), b"MZ vesper").unwrap();
+        fs::write(vesper.join("vesper_engine.dll"), b"MZ engine").unwrap();
+        fs::write(vesper.join("launcher.json"), b"{\"paths\":{\"dataDir\":\"data\"}}").unwrap();
+        fs::write(vesper.join("xess").join("libxess_fg.dll"), b"MZ xess").unwrap();
+        let mut vesper_install = make_install(&vesper, "vesper-1");
+        vesper_install.launcher = "Vesper".to_string();
+        vesper_install.runner_exe = Some(vesper.join("vesper.exe"));
+        let v_res = perform_update_from_zip(&vesper_install, &release, &zip_path, &work, false, None).unwrap();
+        assert!(v_res.ok && v_res.updated);
+        assert!(vesper.join("vesper_engine.dll").is_file());
+        assert!(vesper.join("xess").join("libxess_fg.dll").is_file());
+        let v_un = uninstall_vise_inner(&vesper, &work, &|_| Vec::new()).unwrap();
+        assert_eq!(v_un["ok"], true);
+        assert!(vesper.join("vesper_engine.dll").is_file());
+        assert!(vesper.join("launcher.json").is_file());
+        assert!(vesper.join("xess").join("libxess_fg.dll").is_file());
+
+        // 3. WingVIn: preserves bundled mods/vise/vise.dll and logs overlap warning.
+        let wv = tmp.path().join("WingVIn");
+        fs::create_dir_all(wv.join("mods").join("vise")).unwrap();
+        fs::write(wv.join("WingVIn.exe"), b"MZ wv").unwrap();
+        fs::write(wv.join("mods").join("vise").join("vise.dll"), b"MZ bundled").unwrap();
+        let mut wv_install = make_install(&wv, "wingvin-1");
+        wv_install.launcher = "WingVIn".to_string();
+        wv_install.runner_exe = Some(wv.join("WingVIn.exe"));
+        let wv_res = perform_update_from_zip(&wv_install, &release, &zip_path, &work, false, None).unwrap();
+        assert!(wv_res.ok && wv_res.updated);
+        assert!(wv.join("mods").join("vise").join("vise.dll").is_file());
+        assert!(wv_res.log.iter().any(|l| l.contains("WingVIn already bundles VISE")));
     }
 }

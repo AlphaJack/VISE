@@ -61,6 +61,7 @@ const RUNNER_EXE_PATTERNS: &[&str] = &[
     "minixs*.exe",
     "minivi*.exe",
     "darner*.exe",
+    "enginehook*.exe",
     "suspect-native.exe",
     "anachronic.exe",
     "victory*.exe",
@@ -79,7 +80,7 @@ const RUNNER_EXE_PATTERNS: &[&str] = &[
     "leila.exe",
     "leonida.exe",
     "palmline.exe",
-    "wingvin.exe",
+    "wingvin*.exe",
     "pengvin*.exe",
     "port.exe",
     "ravana.exe",
@@ -300,6 +301,7 @@ const KNOWN_LAUNCHERS: &[(&str, &str)] = &[
     ("larplauncher", "LarpLauncher"),
     ("larp-launcher", "LarpLauncher"),
     ("darner", "Darner"),
+    ("enginehook", "EngineHook"),
     ("suspect", "Suspect"),
     ("larpsandwich", "LarpSandwich"),
     ("larpslop", "LARPSLOP"),
@@ -1050,7 +1052,7 @@ pub fn find_runner_exe(runner_dir: &Path) -> Option<PathBuf> {
         .collect();
 
     // The canonical runtime takes priority over wildcard builds in the same package.
-    for preferred in ["darner.exe", "larpslop.exe", "vodka-continued.exe", "vodka.exe", "tequila.exe", "larp.exe"] {
+    for preferred in ["darner.exe", "enginehook.exe", "larpslop.exe", "vodka-continued.exe", "vodka.exe", "tequila.exe", "larp.exe"] {
         if let Some(exe) = eligible.iter().find(|exe| path_name_lower(exe) == preferred) {
             return Some(resolve_path(exe));
         }
@@ -1164,6 +1166,17 @@ pub fn layout_warning(dir: &Path) -> Option<String> {
     }
     if dir.parent().is_some_and(|p| p.join("Anachronic.exe").is_file()) {
         return Some("Anachronic manages loose mods in its root mods folder. VISE plugins belong in bin\\plugins.".into());
+    }
+    if safe_file(&dir.join("WingVIn.exe"))
+        && safe_file(&dir.join("mods").join("vise").join("vise.dll"))
+        && safe_file(&dir.join(PROXY_ENABLED_NAME))
+    {
+        return Some("WingVIn already bundles VISE in mods\\vise. Keep either the bundled mod or standalone xinput1_4.dll active, not both.".into());
+    }
+    if safe_file(&dir.join("enginehook.exe"))
+        && safe_file(&dir.join("mods").join("ViceHook.dll"))
+    {
+        return Some("Standalone mods\\ViceHook.dll conflicts with VISE on EngineHook. Reinstall or update VISE to migrate mods\\*.asi into plugins\\ and park mods\\ViceHook.dll.".into());
     }
     None
 }
@@ -2300,7 +2313,7 @@ fn configured_darner_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn darner_search_dirs(env: Option<&EnvMap>) -> Vec<PathBuf> {
+fn portable_runner_search_dirs(env: Option<&EnvMap>, needle: &str) -> Vec<PathBuf> {
     let mut containers = Vec::new();
     if let Some(profile) = env_value(env, "USERPROFILE") {
         for sub in ["Games", "Desktop", "Downloads", "Documents"] {
@@ -2315,8 +2328,12 @@ fn darner_search_dirs(env: Option<&EnvMap>) -> Vec<PathBuf> {
     containers
         .iter()
         .flat_map(|base| appdata_children(base))
-        .filter(|path| path_name_lower(path).contains("darner") && safe_dir(path))
+        .filter(|path| path_name_lower(path).contains(needle) && safe_dir(path))
         .collect()
+}
+
+fn darner_search_dirs(env: Option<&EnvMap>) -> Vec<PathBuf> {
+    portable_runner_search_dirs(env, "darner")
 }
 
 fn detect_other_runners(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
@@ -2341,7 +2358,15 @@ fn detect_other_runners(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
                 let Some(label) =
                     launcher_family(&low)
                         .or_else(|| low.contains("darner").then_some("Darner"))
+                        .or_else(|| low.contains("enginehook").then_some("EngineHook"))
+                        .or_else(|| child.join("enginehook.exe").is_file().then_some("EngineHook"))
                         .or_else(|| child.join("WingVIn.exe").is_file().then_some("WingVIn"))
+                        .or_else(|| {
+                            (child.join("VesperLauncher.exe").is_file()
+                                || child.join("vesper.exe").is_file()
+                                || child.join("vesper/vesper.exe").is_file())
+                            .then_some("Vesper")
+                        })
                         .or_else(|| (child.join("cnf.exe").is_file()
                             || child.join("bin/cnf.exe").is_file()).then_some("CNF"))
                 else {
@@ -2358,6 +2383,13 @@ fn detect_other_runners(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
     for dir in darner_search_dirs(env) {
         if seen_roots.insert(norm_path_key(&dir)) {
             roots.push((dir, "Darner"));
+        }
+    }
+    for (needle, label) in [("enginehook", "EngineHook"), ("wingvin", "WingVIn")] {
+        for dir in portable_runner_search_dirs(env, needle) {
+            if seen_roots.insert(norm_path_key(&dir)) {
+                roots.push((dir, label));
+            }
         }
     }
 
@@ -2444,6 +2476,13 @@ fn detect_other_runners(env: Option<&EnvMap>) -> Vec<RunnerInstall> {
                     .as_deref()
                     .is_some_and(|path| path_name_lower(path).starts_with("darner"));
             if root_label == "Darner" && !darner {
+                continue;
+            }
+            if root_label == "EngineHook"
+                && !exe
+                    .as_deref()
+                    .is_some_and(|path| path_name_lower(path).starts_with("enginehook"))
+            {
                 continue;
             }
             let launcher_name = if native_lmb {
@@ -4502,6 +4541,168 @@ mod tests {
         assert_eq!(target.kind, "cmd");
         assert!(same_path(&target.path, &cnf_launch));
         assert!(same_path(&target.cwd, &cnf_root));
+
+        // WingVIn with both bundled mods/vise/vise.dll and standalone xinput1_4.dll triggers a layout warning.
+        let wingvin_dir = local.join("portable");
+        assert!(layout_warning(&wingvin_dir).is_none());
+        touch_exe(&wingvin_dir.join(PROXY_ENABLED_NAME));
+        assert!(layout_warning(&wingvin_dir)
+            .unwrap()
+            .contains("mods\\vise"));
+    }
+
+    #[test]
+    fn enginehook_discovery_config_saves_and_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = resolve_path(tmp.path());
+        let local = base.join("local");
+        let roaming = base.join("roaming");
+        let mut env = env_pair(&local, &roaming);
+        env.insert(
+            "USERPROFILE".into(),
+            base.to_string_lossy().into_owned(),
+        );
+
+        let game = base.join("GTA6");
+        touch_exe(&game.join(TITLE));
+
+        // Portable EngineHook unpacked under USERPROFILE\Games\EngineHook-3.5.1.
+        let eh = base.join("Games").join("EngineHook-3.5.1");
+        touch_exe(&eh.join("enginehook.exe"));
+        touch_exe(&eh.join("enginehook-test.exe"));
+        touch_text(
+            &eh.join("enginehook.toml"),
+            &format!(
+                "[paths]\ngame_dir = '{}'\ndata_dir = 'custom-data'\n[shaders.savings]\nsun-march = true\n",
+                game.display()
+            ),
+        );
+
+        // AppData portable folder with non-matching folder name still detects enginehook.exe.
+        let eh_local = local.join("MyEH");
+        touch_exe(&eh_local.join("enginehook.exe"));
+
+        let detected = detect_runners(Some(&env));
+        let eh_inst = detected
+            .iter()
+            .find(|i| same_path(&i.runner_dir, &eh))
+            .expect("portable EngineHook should be detected");
+        assert_eq!(eh_inst.launcher, "EngineHook");
+        assert_eq!(
+            eh_inst.runner_exe.as_deref().map(path_name_lower).as_deref(),
+            Some("enginehook.exe")
+        );
+        assert!(detected
+            .iter()
+            .any(|i| i.launcher == "EngineHook" && same_path(&i.runner_dir, &eh_local)));
+
+        // Custom add on both folder and exe resolves cleanly to EngineHook.
+        let custom = add_custom_runner(&eh.join("enginehook.exe")).unwrap();
+        assert_eq!(custom.launcher, "EngineHook");
+        assert!(same_path(&custom.runner_dir, &eh));
+
+        // Game folder discovered from enginehook.toml [paths] game_dir.
+        assert_eq!(resolve_game_folder(&eh, None, None, Some(&env)), Some(game.clone()));
+
+        // Data dir follows ENGINEHOOK_HOME > ENGINEHOOK_CONFIG > enginehook.toml data_dir > data/.
+        assert_eq!(
+            configured_data_dir(&custom, Some(&env)),
+            Some(eh.join("custom-data"))
+        );
+        let alt_cfg = base.join("alt-eh").join("eh.toml");
+        touch_text(&alt_cfg, "[paths]\ndata_dir = 'from-cfg'\n");
+        let mut env_cfg = env.clone();
+        env_cfg.insert(
+            "ENGINEHOOK_CONFIG".into(),
+            alt_cfg.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            configured_data_dir(&custom, Some(&env_cfg)),
+            Some(base.join("alt-eh").join("from-cfg"))
+        );
+        let mut env_home = env_cfg.clone();
+        env_home.insert(
+            "ENGINEHOOK_HOME".into(),
+            base.join("eh-home").to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            configured_data_dir(&custom, Some(&env_home)),
+            Some(base.join("eh-home"))
+        );
+        assert_eq!(
+            configured_data_dir(&add_custom_runner(&eh_local).unwrap(), Some(&env)),
+            Some(eh_local.join("data"))
+        );
+
+        // Direct GUI launch of enginehook.exe.
+        let target = find_launch_target(&eh, custom.runner_exe.as_deref(), None, Some(&env))
+            .expect("EngineHook launch target");
+        assert_eq!(target.kind, "exe");
+        assert!(!target.needs_console);
+        assert!(same_path(&target.path, &eh.join("enginehook.exe")));
+        assert!(target.args.is_empty());
+
+        // Layout warning fires when stale mods/ViceHook.dll sits beside enginehook.exe.
+        assert!(layout_warning(&eh).is_none());
+        touch_exe(&eh.join("mods").join("ViceHook.dll"));
+        assert!(layout_warning(&eh).unwrap().contains("mods\\ViceHook.dll"));
+    }
+
+    #[test]
+    fn vesper_2_0_layouts_config_and_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = resolve_path(tmp.path());
+        let local = base.join("local");
+        let env = env_pair(&local, &base.join("roaming"));
+        let game = base.join("GTA6");
+        touch_exe(&game.join(TITLE));
+
+        // Nested Vesper 2.0 layout with VesperLauncher.exe, vesper/vesper.exe, vesper_engine.dll, and vesper.toml.
+        let vesper_root = local.join("RDNA-Port");
+        let vesper_dir = vesper_root.join("vesper");
+        touch_exe(&vesper_root.join("VesperLauncher.exe"));
+        touch_exe(&vesper_dir.join("vesper.exe"));
+        touch_exe(&vesper_dir.join("vesper_engine.dll"));
+        touch_exe(&vesper_dir.join("xess").join("libxess_fg.dll"));
+        touch_text(
+            &vesper_dir.join("vesper.toml"),
+            &format!("[paths]\ngame_dir = '{}'\ndata_dir = 'save-data'\n", game.display()),
+        );
+
+        let detected = detect_runners(Some(&env));
+        let inst = detected
+            .iter()
+            .find(|i| same_path(&i.runner_dir, &vesper_dir))
+            .expect("Vesper 2.0 should be detected even in non-vesper folder name");
+        assert_eq!(inst.launcher, "Vesper");
+        assert_eq!(
+            resolve_game_folder(&vesper_dir, inst.launcher_dir.as_deref(), None, Some(&env)),
+            Some(game.clone())
+        );
+        assert_eq!(
+            configured_data_dir(inst, Some(&env)),
+            Some(vesper_dir.join("save-data"))
+        );
+
+        let target = find_launch_target(
+            &vesper_dir,
+            inst.runner_exe.as_deref(),
+            inst.launcher_dir.as_deref(),
+            Some(&env),
+        )
+        .expect("Vesper 2.0 launcher target");
+        assert_eq!(target.kind, "exe");
+        assert!(same_path(&target.path, &vesper_root.join("VesperLauncher.exe")));
+
+        // Flat Vesper 2.0 exe without VesperLauncher.exe launches directly.
+        let flat = base.join("Vesper-2.0");
+        touch_exe(&flat.join("vesper-2.0.exe"));
+        touch_exe(&flat.join("vesper_engine.dll"));
+        let flat_inst = add_custom_runner(&flat).unwrap();
+        assert_eq!(flat_inst.launcher, "Vesper");
+        let flat_target = find_launch_target(&flat, flat_inst.runner_exe.as_deref(), None, Some(&env))
+            .expect("flat Vesper 2.0 launch target");
+        assert!(same_path(&flat_target.path, &flat.join("vesper-2.0.exe")));
     }
 
     #[test]

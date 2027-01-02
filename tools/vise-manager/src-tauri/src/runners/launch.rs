@@ -307,6 +307,31 @@ pub(crate) fn configured_data_dir(i: &RunnerInstall, env: Option<&EnvMap>) -> Op
             .map(|p| root.join(p).join("data"))
             .or_else(|| local("HustlerAMD/data"));
     }
+    if family.contains("enginehook")
+        || safe_file(&dir.join("enginehook.toml"))
+        || safe_file(&root.join("enginehook.toml"))
+    {
+        if let Some(home) = env_value(env, "ENGINEHOOK_HOME") {
+            return Some(PathBuf::from(home));
+        }
+        if let Some(cfg_raw) = env_value(env, "ENGINEHOOK_CONFIG") {
+            let cfg_path = dir.join(cfg_raw);
+            if let (Some(parent), Some(name)) = (
+                cfg_path.parent(),
+                cfg_path.file_name().and_then(|s| s.to_str()),
+            ) {
+                if let Some(p) = toml_path(parent, name, "paths", "data_dir") {
+                    return Some(parent.join(p));
+                }
+            }
+        }
+        for folder in [dir, root] {
+            if let Some(p) = toml_path(folder, "enginehook.toml", "paths", "data_dir") {
+                return Some(folder.join(p));
+            }
+        }
+        return Some(dir.join("data"));
+    }
     for folder in [dir, root] {
         if safe_file(&folder.join("Launch-ReVIctory.bat")) {
             let vars = script_paths(folder, "Launch-ReVIctory.bat", env);
@@ -314,7 +339,9 @@ pub(crate) fn configured_data_dir(i: &RunnerInstall, env: Option<&EnvMap>) -> Op
                 return Some(folder.join(p));
             }
         }
-        if let Some(p) = toml_path(folder, "victory.toml", "paths", "data_dir") {
+        if let Some(p) = toml_path(folder, "victory.toml", "paths", "data_dir")
+            .or_else(|| toml_path(folder, "vesper.toml", "paths", "data_dir"))
+        {
             return Some(folder.join(p));
         }
         if let Some(json) = json_file(&folder.join("launcher.json")) {

@@ -53,6 +53,8 @@ pub(crate) fn guard(i: &RunnerInstall) -> ViseResult<()> {
                         | "hustler.exe"
                         | "darner.exe"
                         | "darner-native.exe"
+                        | "enginehook.exe"
+                        | "wingvin.exe"
                         | "vesper.exe"
                         | "revictory.exe"
                         | "game_scarlett_master.exe"
