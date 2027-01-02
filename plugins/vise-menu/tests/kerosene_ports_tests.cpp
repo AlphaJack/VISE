@@ -501,6 +501,27 @@ void test_training_query_budget_and_scan_cap() {
     scanner.reset_scanned_bytes();
     CHECK(scanner.poll(1.2, 0x3u, true, ops) == 0u);
     CHECK(scanner.total_scanned_bytes() == 0u);
+
+    // Training lock row-id parser & SkillLock deferred-target state (#803).
+    int who = -1;
+    Skill skill = Skill::Strength;
+    CHECK(parse_training_lock_row_id("self_training_jason/lock_strength", who, skill) && who == 0 && skill == Skill::Strength);
+    CHECK(parse_training_lock_row_id("self_training_jason/lock_cardio", who, skill) && who == 0 && skill == Skill::Cardio);
+    CHECK(parse_training_lock_row_id("self_training_jason/lock_focus", who, skill) && who == 0 && skill == Skill::Focus);
+    CHECK(parse_training_lock_row_id("self_training_lucia/lock_strength", who, skill) && who == 1 && skill == Skill::Strength);
+    CHECK(parse_training_lock_row_id("self_training_lucia/lock_cardio", who, skill) && who == 1 && skill == Skill::Cardio);
+    CHECK(parse_training_lock_row_id("self_training_lucia/lock_focus", who, skill) && who == 1 && skill == Skill::Focus);
+    CHECK(!parse_training_lock_row_id("self_training_jason/strength_level", who, skill));
+    CHECK(!parse_training_lock_row_id("self_training/lock_strength", who, skill));
+    CHECK(!parse_training_lock_row_id("self/god_mode", who, skill));
+
+    TrainingState ts{};
+    CHECK(!any_lock_enabled(ts) && locked_character_mask(ts) == 0u);
+    ts.locks[0][0].locked = true;
+    CHECK(!ts.locks[0][0].has_target);
+    CHECK(any_lock_enabled(ts) && locked_character_mask(ts) == 0x1u);
+    ts.locks[1][2].locked = true;
+    CHECK(locked_character_mask(ts) == 0x3u);
 }
 
 // ---------------------------------------------------------------------------

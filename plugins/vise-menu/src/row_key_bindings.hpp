@@ -708,7 +708,7 @@ inline constexpr std::string_view kStartupBlockedRows[] = {
 // menu already saves itself, and pages for the current vehicle, the story or script files.
 [[nodiscard]] inline bool is_startup_row_allowed(std::string_view row_id) noexcept {
     static constexpr std::string_view kPagePrefixes[] = {
-        "settings", "luau_", "self_criminal_profile", "self_training",
+        "settings", "luau_", "self_criminal_profile",
         "world_missions", "veh_mods", "veh_extras",
         "npc_spawned_anim_", "self_anim_zcd_",
     };
@@ -720,6 +720,19 @@ inline constexpr std::string_view kStartupBlockedRows[] = {
                         [&](std::string_view p) { return page.starts_with(p); }) &&
            std::find(std::begin(kStartupBlockedRows), std::end(kStartupBlockedRows), row_id) ==
                std::end(kStartupBlockedRows);
+}
+
+// Character prefix for per-protagonist training stat lock rows so Settings -> At Start
+// and start-mode toasts distinguish Jason's and Lucia's identically labeled lock toggles.
+[[nodiscard]] inline std::string_view start_toggle_character_prefix(std::string_view row_id) noexcept {
+    const std::string_view page = row_id_page(row_id);
+    if (page == "self_training_jason") {
+        return "Jason";
+    }
+    if (page == "self_training_lucia") {
+        return "Lucia";
+    }
+    return {};
 }
 
 // Drops bad ids, blocked rows, duplicates and rows in their default state, and caps the

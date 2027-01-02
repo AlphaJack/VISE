@@ -4785,13 +4785,40 @@ void test_startup_toggles_portable() {
     CHECK(MenuSettingsStore::parse_json(
         R"({"start_states": [{"row": "misc/hide_hud", "state": "MAYBE"}, {"row": "misc/hide_minimap", "state": "ON"}]})", v122));
     CHECK(v122.startup_toggles.size() == 1u && v122.startup_toggles[0].row_id == "misc/hide_minimap");
-    for (const char* id : {"settings/lock_game_input", "luau_scripts/a_luau", "self_training_jason/lock",
+    for (const char* id : {"settings/lock_game_input", "luau_scripts/a_luau",
                            "veh_extras/emergency_siren", "misc/pause_game", "world_carry/carry_gravity_hold",
                            "model_changer/save_protection", "bad id"}) {
         CHECK(!is_startup_row_allowed(id));
     }
-    for (const char* id : {"self/god_mode", "vehicle/seatbelt", "veh_handling/drift_mode", "ext_mod/x"}) {
+    for (const char* id : {"self/god_mode", "vehicle/seatbelt", "veh_handling/drift_mode", "ext_mod/x",
+                           "self_training_jason/lock_strength", "self_training_jason/lock_cardio",
+                           "self_training_jason/lock_focus", "self_training_lucia/lock_strength",
+                           "self_training_lucia/lock_cardio", "self_training_lucia/lock_focus"}) {
         CHECK(is_startup_row_allowed(id));
+    }
+    CHECK(start_toggle_character_prefix("self_training_jason/lock_strength") == "Jason");
+    CHECK(start_toggle_character_prefix("self_training_lucia/lock_focus") == "Lucia");
+    CHECK(start_toggle_character_prefix("self/god_mode").empty());
+    // Training stat lock start states survive JSON round-trip (ON and SAVE).
+    {
+        MenuProfileData lock_prof{};
+        lock_prof.startup_toggles.push_back(
+            StartupToggle{"self_training_jason/lock_strength", "Lock Strength", StartState::On, false});
+        lock_prof.startup_toggles.push_back(
+            StartupToggle{"self_training_lucia/lock_cardio", "Lock Cardio", StartState::Save, true});
+        lock_prof.startup_toggles.push_back(
+            StartupToggle{"self_training_lucia/lock_focus", "Lock Focus", StartState::Save, false});
+        MenuSettingsStore lock_store;
+        lock_store.set_data(lock_prof);
+        MenuProfileData lock_back{};
+        CHECK(MenuSettingsStore::parse_json(lock_store.serialize_json(), lock_back));
+        CHECK(lock_back.startup_toggles.size() == 3u);
+        CHECK(lock_back.startup_toggles[0].row_id == "self_training_jason/lock_strength" &&
+              lock_back.startup_toggles[0].state == StartState::On && lock_back.startup_toggles[0].wanted());
+        CHECK(lock_back.startup_toggles[1].row_id == "self_training_lucia/lock_cardio" &&
+              lock_back.startup_toggles[1].state == StartState::Save && lock_back.startup_toggles[1].wanted());
+        CHECK(lock_back.startup_toggles[2].row_id == "self_training_lucia/lock_focus" &&
+              lock_back.startup_toggles[2].state == StartState::Save && !lock_back.startup_toggles[2].wanted());
     }
     // A settings file from before this feature, and a wrong type.
     MenuProfileData old{};

@@ -416,6 +416,7 @@ void Trainer::apply_training_levels_tick(vise::NativeHandle ped, double dt) {
     }
 
     std::array<CharacterSnapshot, kCharacterCount> next_snaps{};
+    std::array<std::array<bool, kSkillCount>, kCharacterCount> latched_targets{};
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         next_snaps = training_state_.snapshots;
@@ -434,9 +435,17 @@ void Trainer::apply_training_levels_tick(vise::NativeHandle ped, double dt) {
                     next_snaps[wi].vm_ready = false;
                     break;
                 }
-                if (locks[wi][si].locked && !(cur == locks[wi][si].target)) {
-                    if (write_skill_and_sync(inv_, ped, training_rt_.scanner, ops, who, skill, locks[wi][si].target)) {
-                        cur = locks[wi][si].target;
+                if (locks[wi][si].locked) {
+                    if (!locks[wi][si].has_target) {
+                        // Lock was enabled before the Story VM record was located (for example
+                        // via At Start persistence): latch the character's live value on first read.
+                        locks[wi][si].target = cur;
+                        locks[wi][si].has_target = true;
+                        latched_targets[wi][si] = true;
+                    } else if (!(cur == locks[wi][si].target)) {
+                        if (write_skill_and_sync(inv_, ped, training_rt_.scanner, ops, who, skill, locks[wi][si].target)) {
+                            cur = locks[wi][si].target;
+                        }
                     }
                 }
                 next_snaps[wi].skills[si] = cur;
@@ -460,6 +469,17 @@ void Trainer::apply_training_levels_tick(vise::NativeHandle ped, double dt) {
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         training_state_.snapshots = next_snaps;
+        for (std::size_t wi = 0u; wi < static_cast<std::size_t>(kCharacterCount); ++wi) {
+            for (std::size_t si = 0u; si < static_cast<std::size_t>(kSkillCount); ++si) {
+                if (latched_targets[wi][si]) {
+                    auto& slot = training_state_.locks[wi][si];
+                    if (slot.locked && !slot.has_target) {
+                        slot.target = locks[wi][si].target;
+                        slot.has_target = true;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -474,6 +494,7 @@ void Trainer::shutdown_training_levels() {
     for (auto& ch : training_state_.locks) {
         for (auto& sk : ch) {
             sk.locked = false;
+            sk.has_target = false;
         }
     }
 }
@@ -554,6 +575,7 @@ MenuPage Trainer::build_training_page(const std::string& menu_id) {
                 training_state_.snapshots[cwi].skills[si] = v;
                 if (training_state_.locks[cwi][si].locked) {
                     training_state_.locks[cwi][si].target = v;
+                    training_state_.locks[cwi][si].has_target = true;
                 }
             }
         });
@@ -617,6 +639,7 @@ MenuPage Trainer::build_training_page(const std::string& menu_id) {
                         training_state_.snapshots[cwi].skills[si] = desired;
                         if (training_state_.locks[cwi][si].locked) {
                             training_state_.locks[cwi][si].target = desired;
+                            training_state_.locks[cwi][si].has_target = true;
                         }
                     }
                     training_rt_.next_fitness_sec = 0.0;
@@ -684,6 +707,7 @@ MenuPage Trainer::build_training_page(const std::string& menu_id) {
                         training_state_.snapshots[cwi].skills[idx] = v;
                         if (training_state_.locks[cwi][idx].locked) {
                             training_state_.locks[cwi][idx].target = v;
+                            training_state_.locks[cwi][idx].has_target = true;
                         }
                     });
                 },
@@ -694,24 +718,30 @@ MenuPage Trainer::build_training_page(const std::string& menu_id) {
                 "Hold this character's current level, points, and workouts for the session.",
                 st.locks[wi][si].locked,
                 [this, who_page, skill](bool enabled) {
-                    if (!enabled) {
+                    const std::size_t cwi = static_cast<std::size_t>(who_page);
+                    const std::size_t idx = static_cast<std::size_t>(skill_index(skill));
+                    {
                         std::lock_guard<std::mutex> lk(state_mutex_);
-                        training_state_.locks[static_cast<std::size_t>(who_page)]
-                                             [static_cast<std::size_t>(skill_index(skill))].locked = false;
+                        auto& slot = training_state_.locks[cwi][idx];
+                        slot.locked = enabled;
+                        slot.has_target = false;
+                    }
+                    if (!enabled) {
                         return;
                     }
                     enqueue([this, who_page, skill]() {
                         const ArenaOps ops = make_live_arena_ops();
                         SkillValue cur_val{};
                         if (!training_rt_.scanner.read_skill(who_page, skill, cur_val, ops)) {
-                            notify("Training data is not ready to lock");
                             return;
                         }
                         std::lock_guard<std::mutex> lk(state_mutex_);
                         auto& slot = training_state_.locks[static_cast<std::size_t>(who_page)]
                                                           [static_cast<std::size_t>(skill_index(skill))];
-                        slot.locked = true;
-                        slot.target = cur_val;
+                        if (slot.locked && !slot.has_target) {
+                            slot.target = cur_val;
+                            slot.has_target = true;
+                        }
                     });
                 }));
         }
@@ -721,18 +751,42 @@ MenuPage Trainer::build_training_page(const std::string& menu_id) {
             "Scanning 1.0.2.1 story VM arena for this character's physique record. Controls appear automatically once located in-game.",
             {},
             "PENDING"));
+        // Always expose the three stat-lock toggles even while the Story VM record is pending
+        // so At Start persistence, key bindings, and immediate toggling work at launch; the live
+        // skill target latches automatically on the first tick once the VM record is located.
         for (Skill skill : kAllSkills) {
             const std::size_t si = static_cast<std::size_t>(skill_index(skill));
-            if (st.locks[wi][si].locked) {
-                p.rows.push_back(make_toggle(
-                    kLockLabels[si],
-                    "Turn off active session lock.",
-                    true,
-                    [this, who_page, si](bool enabled) {
+            p.rows.push_back(make_toggle(
+                kLockLabels[si],
+                "Hold this character's current level, points, and workouts for the session.",
+                st.locks[wi][si].locked,
+                [this, who_page, skill](bool enabled) {
+                    const std::size_t cwi = static_cast<std::size_t>(who_page);
+                    const std::size_t idx = static_cast<std::size_t>(skill_index(skill));
+                    {
                         std::lock_guard<std::mutex> lk(state_mutex_);
-                        training_state_.locks[static_cast<std::size_t>(who_page)][si].locked = enabled;
-                    }));
-            }
+                        auto& slot = training_state_.locks[cwi][idx];
+                        slot.locked = enabled;
+                        slot.has_target = false;
+                    }
+                    if (!enabled) {
+                        return;
+                    }
+                    enqueue([this, who_page, skill]() {
+                        const ArenaOps ops = make_live_arena_ops();
+                        SkillValue cur_val{};
+                        if (!training_rt_.scanner.read_skill(who_page, skill, cur_val, ops)) {
+                            return;
+                        }
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        auto& slot = training_state_.locks[static_cast<std::size_t>(who_page)]
+                                                          [static_cast<std::size_t>(skill_index(skill))];
+                        if (slot.locked && !slot.has_target) {
+                            slot.target = cur_val;
+                            slot.has_target = true;
+                        }
+                    });
+                }));
         }
     }
 

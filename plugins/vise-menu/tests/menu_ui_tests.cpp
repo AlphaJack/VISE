@@ -15668,6 +15668,99 @@ void test_training_and_sandbox_pages() {
     CHECK(jason_page.id == "self_training_jason" && !jason_page.rows.empty());
     CHECK(lucia_page.id == "self_training_lucia" && !lucia_page.rows.empty());
 
+    // Issue #803: Lock Strength / Cardio / Focus must always be exposed as saveable toggles
+    // (even while Story VM is still pending), persist across settings reloads, restore through
+    // MenuUi::set_toggle_row_by_id, and disambiguate Jason vs Lucia in Settings -> At Start.
+    {
+        using namespace vise_menu;
+        auto has_toggle = [](const MenuPage& p, std::string_view label) {
+            return std::any_of(p.rows.begin(), p.rows.end(), [&](const MenuRow& r) {
+                return r.kind == RowKind::Toggle && r.label == label;
+            });
+        };
+        for (const char* label : {"Lock Strength", "Lock Cardio", "Lock Focus"}) {
+            CHECK(has_toggle(jason_page, label));
+            CHECK(has_toggle(lucia_page, label));
+        }
+
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / "vise_test_training_stat_locks_803";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path settings_file = dir / "vise-menu-settings.json";
+
+        const StartupToggle jason_str{"self_training_jason/lock_strength", "Lock Strength"};
+        const StartupToggle lucia_focus{"self_training_lucia/lock_focus", "Lock Focus"};
+        {
+            Trainer t;
+            t.set_settings_file_path(settings_file);
+            (void)t.load_settings();
+            bool live = true;
+            CHECK(t.get_row_toggle_state(jason_str.row_id, live) == VISE_OK && !live);
+            CHECK(t.get_row_toggle_state(lucia_focus.row_id, live) == VISE_OK && !live);
+
+            // Toggling ON before Story VM is ready must immediately flip the lock on and
+            // allow SAVE mode to capture live=true cleanly.
+            MenuUi ui;
+            ui.set_page_builder([&t](const std::string& id) { return t.build_page(id); });
+            CHECK(ui.set_toggle_row_by_id(jason_str.row_id, true).status == RowRunOutcome::Status::Ran);
+            CHECK(t.get_row_toggle_state(jason_str.row_id, live) == VISE_OK && live);
+
+            t.set_start_state(jason_str, StartState::Save);
+            t.set_start_state(lucia_focus, StartState::On);
+            CHECK(t.start_state(jason_str.row_id) == StartState::Save);
+            CHECK(t.start_state(lucia_focus.row_id) == StartState::On);
+
+            const MenuPage start_page = t.build_page("settings_start");
+            const auto find_choice = [&](std::string_view label) {
+                return std::find_if(start_page.rows.begin(), start_page.rows.end(), [&](const MenuRow& r) {
+                    return r.kind == RowKind::Choice && r.label == label;
+                });
+            };
+            const auto j_it = find_choice("Jason: Lock Strength");
+            const auto l_it = find_choice("Lucia: Lock Focus");
+            CHECK(j_it != start_page.rows.end() && j_it->start_mark == StartState::Save);
+            CHECK(l_it != start_page.rows.end() && l_it->start_mark == StartState::On);
+        }
+        {
+            // Fresh Trainer reloads persisted stat locks and StartupToggleRunner applies them.
+            Trainer reloaded;
+            reloaded.set_settings_file_path(settings_file);
+            (void)reloaded.load_settings();
+            CHECK(reloaded.start_state(jason_str.row_id) == StartState::Save);
+            CHECK(reloaded.start_state(lucia_focus.row_id) == StartState::On);
+
+            MenuUi ui;
+            ui.set_page_builder([&reloaded](const std::string& id) { return reloaded.build_page(id); });
+            StartupToggleRunner runner(reloaded.startup_toggles());
+            (void)runner.poll(true, 0.0, [&](const StartupToggle& st, bool) {
+                return ui.set_toggle_row_by_id(st.row_id, st.wanted()).status == RowRunOutcome::Status::Ran
+                           ? StartupApply::Done
+                           : StartupApply::Missing;
+            });
+            const auto missing = runner.poll(true, 6.0, [&](const StartupToggle& st, bool) {
+                return ui.set_toggle_row_by_id(st.row_id, st.wanted()).status == RowRunOutcome::Status::Ran
+                           ? StartupApply::Done
+                           : StartupApply::Missing;
+            });
+            CHECK(missing.empty() && runner.done());
+
+            bool jason_on = false;
+            bool lucia_on = false;
+            CHECK(reloaded.get_row_toggle_state(jason_str.row_id, jason_on) == VISE_OK && jason_on);
+            CHECK(reloaded.get_row_toggle_state(lucia_focus.row_id, lucia_on) == VISE_OK && lucia_on);
+
+            // Toggling back OFF updates SAVE persistence via read_saved_toggle().
+            CHECK(ui.set_toggle_row_by_id(jason_str.row_id, false).status == RowRunOutcome::Status::Ran);
+            CHECK(reloaded.read_saved_toggle(jason_str.row_id));
+            const auto saved = reloaded.startup_toggle(jason_str.row_id);
+            CHECK(saved.has_value() && saved->state == StartState::Save && !saved->wanted());
+            reloaded.shutdown_restore();
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+
     const auto world_page = trainer.build_page("world");
     bool has_sandbox_link = false;
     for (const auto& row : world_page.rows) {

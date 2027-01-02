@@ -742,6 +742,7 @@ private:
 
 struct SkillLock {
     bool locked = false;
+    bool has_target = false;
     SkillValue target{};
 };
 
@@ -790,6 +791,38 @@ struct TrainingRuntime {
         }
     }
     return mask;
+}
+
+[[nodiscard]] inline bool parse_training_lock_row_id(std::string_view row_id,
+                                                     int& out_who,
+                                                     Skill& out_skill) noexcept {
+    const std::size_t slash = row_id.find('/');
+    if (slash == std::string_view::npos) {
+        return false;
+    }
+    const std::string_view page = row_id.substr(0u, slash);
+    const std::string_view item = row_id.substr(slash + 1u);
+    int who = -1;
+    if (page == "self_training_jason") {
+        who = 0;
+    } else if (page == "self_training_lucia") {
+        who = 1;
+    } else {
+        return false;
+    }
+    Skill skill = Skill::Strength;
+    if (item == "lock_strength") {
+        skill = Skill::Strength;
+    } else if (item == "lock_cardio") {
+        skill = Skill::Cardio;
+    } else if (item == "lock_focus") {
+        skill = Skill::Focus;
+    } else {
+        return false;
+    }
+    out_who = who;
+    out_skill = skill;
+    return true;
 }
 
 [[nodiscard]] inline std::string format_levels_summary(const CharacterSnapshot& snap) {

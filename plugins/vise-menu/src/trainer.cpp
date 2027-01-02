@@ -10946,7 +10946,16 @@ void Trainer::set_start_state(const StartupToggle& row, StartState state, bool c
         return;
     }
     maybe_auto_save_profile();
-    notify(tr(row.label) + ": " + std::string(start_state_name(state)) + " at start");
+    const std::string_view char_prefix = start_toggle_character_prefix(row_id);
+    const std::string base_label = tr(row.label);
+    std::string display_label = base_label;
+    if (!char_prefix.empty()) {
+        const std::string localized_prefix = tr(std::string(char_prefix)) + ": ";
+        if (base_label.rfind(localized_prefix, 0u) != 0u) {
+            display_label = localized_prefix + base_label;
+        }
+    }
+    notify(display_label + ": " + std::string(start_state_name(state)) + " at start");
 }
 
 void Trainer::reset_start_states() {
@@ -11013,6 +11022,16 @@ vise_status_t Trainer::get_row_toggle_state(std::string_view row_id, bool& out_e
     out_enabled = false;
     if (!is_valid_row_id(row_id)) {
         return VISE_ERR_INVALID_ARG;
+    }
+    // Fast-path for Training stat locks so SavedToggleReader's periodic polling does not
+    // rebuild the training page (or arm Story VM arena watching when no locks are active).
+    int training_who = -1;
+    training::Skill training_skill = training::Skill::Strength;
+    if (training::parse_training_lock_row_id(row_id, training_who, training_skill)) {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        out_enabled = training_state_.locks[static_cast<std::size_t>(training_who)]
+                                           [static_cast<std::size_t>(training::skill_index(training_skill))].locked;
+        return VISE_OK;
     }
     const std::string page_id(row_id_page(row_id));
     if (page_id.size() > 4u && page_id.rfind("ext_", 0u) == 0u &&
@@ -22750,7 +22769,16 @@ MenuPage Trainer::build_settings_start_page() {
     const auto add_rows = [&](const std::vector<StartupToggle>& rows, int first) {
         for (const auto& t : rows) {
             std::vector<std::string> names(std::begin(kStartStateNames) + first, std::end(kStartStateNames));
-            MenuRow row = make_choice(t.label.empty() ? t.row_id : t.label,
+            std::string label = t.label.empty() ? t.row_id : t.label;
+            const std::string_view char_prefix = start_toggle_character_prefix(t.row_id);
+            if (!char_prefix.empty()) {
+                const std::string localized_base = t.label.empty() ? t.row_id : tr(t.label);
+                const std::string localized_prefix = tr(std::string(char_prefix)) + ": ";
+                label = localized_base.rfind(localized_prefix, 0u) == 0u
+                            ? localized_base
+                            : localized_prefix + localized_base;
+            }
+            MenuRow row = make_choice(std::move(label),
                 "OFF: always off. ON: always on. SAVE: the way you left it. LEAVE: the mod decides.",
                 std::move(names), static_cast<int>(t.state) - first,
                 [this, t, first](int idx) { set_start_state(t, static_cast<StartState>(std::clamp(idx + first, first, 3))); });
