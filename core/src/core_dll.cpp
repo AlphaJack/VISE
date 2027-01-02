@@ -4061,6 +4061,7 @@ struct AnimPoseBridge {
         uint64_t ped_hi = 0u;
         uint64_t owner = 0u;
         OwnerPedEntry* entry = nullptr;
+        bool install_failed = false;
     };
 
     void* fk_target = nullptr;
@@ -4090,31 +4091,27 @@ struct AnimPoseBridge {
 
     void locate(uint64_t image_base, uint32_t image_size) noexcept
     {
-        const auto verified = [=](uintptr_t address, std::span<const uint8_t> prologue) -> void* {
+        const auto verified_or_chained = [=](uintptr_t address, std::span<const uint8_t> prologue) -> void* {
             if (!is_exec_in_image_bounds(address, image_base, image_size) ||
                 prologue.size() > image_base + image_size - address ||
                 !is_readable_addr(address, prologue.size())) {
                 return nullptr;
             }
             auto* const code = reinterpret_cast<void*>(address);
-            return std::memcmp(code, prologue.data(), prologue.size()) == 0 ? code : nullptr;
+            return vise::pose_prologue_matches_or_chained(
+                       static_cast<const uint8_t*>(code), prologue.size(),
+                       prologue.data(), prologue.size())
+                       ? code
+                       : nullptr;
         };
-        {
-            const uintptr_t fk_addr = image_base + vise::kPoseFkRva;
-            if (is_exec_in_image_bounds(fk_addr, image_base, image_size) &&
-                vise::kPoseFkPrologueSize <= image_base + image_size - fk_addr &&
-                is_readable_addr(fk_addr, vise::kPoseFkPrologueSize)) {
-                auto* const code = reinterpret_cast<void*>(fk_addr);
-                if (vise::pose_fk_prologue_matches_or_chained(
-                        static_cast<const uint8_t*>(code), vise::kPoseFkPrologueSize)) {
-                    fk_target = code;
-                }
-            }
-        }
+        fk_target = verified_or_chained(
+            image_base + vise::kPoseFkRva,
+            std::span<const uint8_t>(vise::kPoseFkPrologue, vise::kPoseFkPrologueSize));
         ped_from_handle = reinterpret_cast<PedFromHandleFn>(
-            verified(image_base + kPedFromHandleRva, vise::core::clothing_ped_from_handle_prologue_1_0_2_1));
+            verified_or_chained(image_base + kPedFromHandleRva,
+                                vise::core::clothing_ped_from_handle_prologue_1_0_2_1));
         ped_skeleton_of = reinterpret_cast<PedSkeletonOfFn>(
-            verified(image_base + kPedSkeletonOfRva, kPedSkeletonPrologue));
+            verified_or_chained(image_base + kPedSkeletonOfRva, kPedSkeletonPrologue));
     }
 
     [[nodiscard]] bool ready() const noexcept
@@ -4191,14 +4188,20 @@ struct AnimPoseBridge {
             return VISE_ERR_INVALID_ARG;
         auto& self = *static_cast<AnimPoseBridge*>(ctx);
         std::lock_guard<std::mutex> lock(self.mutex);
-        if (!self.ensure_installed_locked())
+        if (!self.ready() ||
+            (self.hook_state != nullptr && self.hook_state->disabled.load(std::memory_order_acquire))) {
             return VISE_ERR_UNAVAILABLE;
+        }
 
+        // Resolve the ped and validate bone bounds BEFORE installing the inline
+        // FK hook so failed probes never modify the game's 0x04DA5740 prologue.
         const PedResolveCtx rctx = resolve_handle_locked(self, ped_lo, ped_hi);
         if (rctx.out_state == 0u)
             return VISE_ERR_NOT_FOUND;
         if (rctx.out_bone_count > 0u && ov->bone >= rctx.out_bone_count)
             return VISE_ERR_NOT_FOUND;
+        if (!self.ensure_installed_locked())
+            return VISE_ERR_UNAVAILABLE;
 
         vise::BoneOverride bone{};
         bone.bone = ov->bone;
@@ -4311,7 +4314,13 @@ struct AnimPoseBridge {
     {
         auto& ctx = *static_cast<BatchApplyUser*>(user);
         auto& self = *ctx.self;
-        if (bones == nullptr || bone_count == 0u || self.hook_state == nullptr)
+        if (bones == nullptr || bone_count == 0u)
+            return vise::PoseStatus::invalid_argument;
+        if (!self.ensure_installed_locked()) {
+            ctx.install_failed = true;
+            return vise::PoseStatus::invalid_argument;
+        }
+        if (self.hook_state == nullptr)
             return vise::PoseStatus::invalid_argument;
         vise::PoseOverrideDesc desc{};
         desc.ped = state_addr;
@@ -4361,8 +4370,10 @@ struct AnimPoseBridge {
             return VISE_ERR_INVALID_ARG;
         auto& self = *static_cast<AnimPoseBridge*>(ctx);
         std::lock_guard<std::mutex> lock(self.mutex);
-        if (!self.ensure_installed_locked())
+        if (!self.ready() ||
+            (self.hook_state != nullptr && self.hook_state->disabled.load(std::memory_order_acquire))) {
             return VISE_ERR_UNAVAILABLE;
+        }
         BatchApplyUser user;
         user.self = &self;
         user.ped_lo = ped_lo;
@@ -4373,6 +4384,8 @@ struct AnimPoseBridge {
             &AnimPoseBridge::batch_existing, &user, &AnimPoseBridge::batch_publish, &user);
         if (prep == vise::PoseBatchPrep::ok)
             return VISE_OK;
+        if (user.install_failed)
+            return VISE_ERR_UNAVAILABLE;
         if (prep == vise::PoseBatchPrep::not_found)
             return VISE_ERR_NOT_FOUND;
         return VISE_ERR_INVALID_ARG;

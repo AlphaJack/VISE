@@ -406,6 +406,47 @@ bool run_tests()
             CHECK(image.fn(kChainARva)(5) == 105);
         }
 
+        // Cooperative multi-module E9 chaining on the same target (e.g. two native ASI pose mods):
+        // mod_a installs stock hook -> mod_b reads live E9 and chains -> both execute -> LIFO unhook restores stock.
+        {
+            const auto mod_first = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x33330000u));
+            const auto mod_second = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x44440000u));
+            g_orig_a = nullptr;
+            g_orig_b = nullptr;
+            const int first_id = hookInstall(mod_first, image.page.bytes + kStockARva,
+                                             hook_test::fn_ptr_to_void(&detour_a),
+                                             reinterpret_cast<void**>(&g_orig_a),
+                                             image.stock_a_bytes.data(), 64);
+            CHECK(first_id >= 1);
+            CHECK(image.fn(kStockARva)(7) == 1008);
+
+            // Second distinct module chains over mod_first's live E9 bytes.
+            std::array<uint8_t, 64> live_e9{};
+            std::memcpy(live_e9.data(), image.page.bytes + kStockARva, live_e9.size());
+            CHECK(live_e9[0] == 0xE9u);
+            const int second_id = hookInstall(mod_second, image.page.bytes + kStockARva,
+                                              hook_test::fn_ptr_to_void(&detour_b),
+                                              reinterpret_cast<void**>(&g_orig_b),
+                                              live_e9.data(), static_cast<int>(live_e9.size()));
+            CHECK(second_id > first_id);
+            CHECK(g_orig_b != nullptr);
+            // Both detours run in chain order: detour_b (+2000) -> detour_a (+1000) -> stock (+1).
+            CHECK(image.fn(kStockARva)(7) == 3008);
+
+            // Same module still cannot double-hook the target even with live E9 bytes.
+            std::array<uint8_t, 64> live_e9_second{};
+            std::memcpy(live_e9_second.data(), image.page.bytes + kStockARva, live_e9_second.size());
+            CHECK(hookInstall(mod_second, image.page.bytes + kStockARva,
+                              hook_test::fn_ptr_to_void(&detour_c), &sentinel,
+                              live_e9_second.data(), static_cast<int>(live_e9_second.size())) == 0);
+
+            CHECK(hookRemove(second_id) == TRUE);
+            CHECK(image.fn(kStockARva)(7) == 1008);
+            CHECK(hookRemove(first_id) == TRUE);
+            CHECK(image.fn(kStockARva)(7) == 8);
+            CHECK(image.untouched());
+        }
+
         // Per-module unload cleanup (before_unload) + bridge shutdown cleanup.
         const auto mod_a = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x11110000u));
         const auto mod_b = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x22220000u));

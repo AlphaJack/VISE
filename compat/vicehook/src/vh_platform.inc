@@ -840,18 +840,27 @@ VH_API int hookInstall(HMODULE module, void* target, void* detour, void** origin
     {
         auto& state = vh_hook_state();
         std::scoped_lock lock(state.mutex);
+        const bool explicit_e9_chain =
+            expectedSize >= static_cast<int>(kVhHookPatchLen) && exp_buf[0] == 0xE9u;
+        const bool target_already_hooked_same_owner =
+            std::ranges::any_of(state.records, [target, owner](const VhHookRecord& r) {
+                return r.target == target && r.owner == owner;
+            });
+        const bool target_already_hooked_any =
+            std::ranges::any_of(state.records, [target](const VhHookRecord& r) {
+                return r.target == target;
+            });
         if (state.records.size() >= kVhHookCapacity ||
             state.next_id <= 0 || state.next_id == (std::numeric_limits<int>::max)()) {
             warn_msg = "[ViceHook] hookInstall refused: hook table full";
-        } else if (std::ranges::any_of(state.records, [target](const VhHookRecord& r) {
-                       return r.target == target;
-                   })) {
+        } else if (target_already_hooked_same_owner ||
+                   (target_already_hooked_any && !explicit_e9_chain)) {
             char buf[128]{};
             std::snprintf(buf, sizeof(buf),
                           "[ViceHook] hookInstall refused at image+0x%llx: already hooked",
                           static_cast<unsigned long long>(rva));
             warn_msg = buf;
-        } else if (expectedSize >= static_cast<int>(kVhHookPatchLen) && exp_buf[0] == 0xE9u) {
+        } else if (explicit_e9_chain) {
             // 5-byte E9 jump chaining path (e.g. hooking a site another mod already patched).
             if (!vh_host_hooks_enabled(host)) {
                 warn_msg = "[ViceHook] hookInstall chain refused: host hooks unavailable";
@@ -1075,8 +1084,11 @@ VH_API void* patternFind(const char* text, int* count)
     int hits = 0; void* first = nullptr;
     for (size_t section = 0; section < nt.FileHeader.NumberOfSections; ++section) {
         IMAGE_SECTION_HEADER sh{}; std::memcpy(&sh, header.data() + sections_at + section * sizeof(sh), sizeof(sh));
-        if (!(sh.Characteristics & IMAGE_SCN_CNT_CODE) || sh.VirtualAddress >= size) continue;
-        const size_t bytes = std::min(static_cast<size_t>(sh.Misc.VirtualSize), size - sh.VirtualAddress);
+        if (!(sh.Characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) ||
+            sh.VirtualAddress >= size) continue;
+        const size_t section_len = sh.Misc.VirtualSize ? static_cast<size_t>(sh.Misc.VirtualSize)
+                                                       : static_cast<size_t>(sh.SizeOfRawData);
+        const size_t bytes = std::min(section_len, size - sh.VirtualAddress);
         if (bytes < length) continue;
         // Bounded windows keep both allocation and bad-memory handling predictable.
         for (size_t at = 0; at + length <= bytes;) {

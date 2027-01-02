@@ -150,6 +150,29 @@ bool test_prologue_match_and_tamper()
     chained[0] = 0xEBu;
     chained[1] = 0x04u;
     CHECK(!vise::pose_fk_prologue_matches_or_chained(chained, sizeof(chained)));
+
+    // Generalized cooperative prologue check for sibling skeleton routines
+    // (e.g. ped_skeleton_of @ 0x04E258A0).
+    constexpr std::uint8_t kPedSkeletonPrologue[16] = {
+        0x56u, 0x48u, 0x83u, 0xECu, 0x20u, 0x48u, 0x89u, 0xCEu,
+        0xE8u, 0x43u, 0x00u, 0x00u, 0x00u, 0x48u, 0x85u, 0xC0u,
+    };
+    CHECK(vise::pose_prologue_matches_or_chained(kPedSkeletonPrologue, 16u, kPedSkeletonPrologue, 16u));
+    CHECK(!vise::pose_prologue_matches_or_chained(kPedSkeletonPrologue, 15u, kPedSkeletonPrologue, 16u));
+    CHECK(!vise::pose_prologue_matches_or_chained(nullptr, 16u, kPedSkeletonPrologue, 16u));
+    CHECK(!vise::pose_prologue_matches_or_chained(kPedSkeletonPrologue, 16u, nullptr, 16u));
+
+    std::memcpy(chained, kPedSkeletonPrologue, sizeof(chained));
+    chained[0] = 0xE9u;
+    chained[1] = 0x20u;
+    chained[2] = 0x00u;
+    chained[3] = 0x00u;
+    chained[4] = 0x00u;
+    CHECK(vise::pose_prologue_matches_or_chained(chained, sizeof(chained), kPedSkeletonPrologue, 16u));
+    chained[5] = 0x90u;
+    CHECK(vise::pose_prologue_matches_or_chained(chained, sizeof(chained), kPedSkeletonPrologue, 16u));
+    chained[15] ^= 0x01u;
+    CHECK(!vise::pose_prologue_matches_or_chained(chained, sizeof(chained), kPedSkeletonPrologue, 16u));
     return true;
 }
 

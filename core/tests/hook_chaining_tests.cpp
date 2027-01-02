@@ -33,6 +33,20 @@ static bool planner()
     CHECK(plan_entry_hook(bytes, 0x1000u, 0x2000u, plan) != nullptr);
     bytes = {0xE9, 0xFC, 0xFF, 0xFF, 0xFF}; // into the patched operand
     CHECK(plan_entry_hook(bytes, 0x1000u, 0x2000u, plan) != nullptr);
+
+    // 12-byte `mov rax, imm64; jmp rax` (48 B8 <u64> FF E0) chaining.
+    bytes.fill(0x90u);
+    bytes[0] = 0x48u;
+    bytes[1] = 0xB8u;
+    destination = 0x123456789ull;
+    std::memcpy(bytes.data() + 2u, &destination, 8u);
+    bytes[10] = 0xFFu;
+    bytes[11] = 0xE0u;
+    CHECK(plan_entry_hook(bytes, 0x1000u, 0x2000u, plan) == nullptr);
+    CHECK(plan.checked_len == 12u && plan.code_len == 14u && !plan.resumes);
+    uint64_t decoded = 0u;
+    std::memcpy(&decoded, plan.code.data() + 6u, 8u);
+    CHECK(decoded == 0x123456789ull);
     return true;
 }
 #ifdef _WIN32
@@ -43,21 +57,34 @@ static int visits = 0;
 static int real_original() { order[static_cast<std::size_t>(visits++)] = 3; return 10; }
 static int prior_hook() { order[static_cast<std::size_t>(visits++)] = 2; return real_original() + 1; }
 static int vise_hook() { order[static_cast<std::size_t>(visits++)] = 1; return original() + 100; }
-static bool live(bool absolute)
+enum class PriorDetourKind { rel32, abs14, mov_rax_jmp12 };
+static bool live(PriorDetourKind kind)
 {
     auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     CHECK(page != nullptr);
     std::memset(page, 0xCC, 4096);
+    // Stock-like 16-byte tail bytes (e.g. pose FK prologue) preserved past the detour.
+    const std::array<uint8_t, 16> stock = {
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28,
+    };
+    std::memcpy(page, stock.data(), stock.size());
     const uint64_t previous = reinterpret_cast<uintptr_t>(&prior_hook);
     page[64] = 0xFF; page[65] = 0x25;
     std::memset(page + 66, 0, 4);
     std::memcpy(page + 70, &previous, 8);
-    if (absolute) {
+    if (kind == PriorDetourKind::abs14) {
         std::memcpy(page, page + 64, 14);
+    } else if (kind == PriorDetourKind::mov_rax_jmp12) {
+        page[0] = 0x48; page[1] = 0xB8;
+        std::memcpy(page + 2, &previous, 8);
+        page[10] = 0xFF; page[11] = 0xE0;
+        page[12] = 0x90; // optional NOP padding before untouched tail
     } else {
         page[0] = 0xE9;
         const int32_t disp = 59;
         std::memcpy(page + 1, &disp, 4);
+        page[5] = 0x90; // optional NOP padding before untouched tail
     }
     std::array<uint8_t, 32> before{};
     std::memcpy(before.data(), page, before.size());
@@ -67,7 +94,13 @@ static bool live(bool absolute)
     EntryHook hook;
     void* trampoline = nullptr;
     const char* reason = nullptr;
-    CHECK(hook.install(page, reinterpret_cast<void*>(&vise_hook), {}, &trampoline, &reason) == EntryHookResult::ok);
+    // Tampered tail byte must still be rejected.
+    auto bad_stock = stock;
+    bad_stock[15] ^= 0x01u;
+    CHECK(hook.install(page, reinterpret_cast<void*>(&vise_hook), bad_stock, &trampoline, &reason) ==
+          EntryHookResult::bytes_differ);
+    // Matching stock prologue chains cleanly over the existing detour + padding!
+    CHECK(hook.install(page, reinterpret_cast<void*>(&vise_hook), stock, &trampoline, &reason) == EntryHookResult::ok);
     original = reinterpret_cast<Fn>(trampoline);
     CHECK(std::memcmp(page + 5, before.data() + 5, before.size() - 5u) == 0);
     visits = 0;
@@ -85,7 +118,9 @@ int main()
 {
     if (!planner()) return 1;
 #ifdef _WIN32
-    if (!live(false) || !live(true)) return 1;
+    if (!live(PriorDetourKind::rel32) || !live(PriorDetourKind::abs14) ||
+        !live(PriorDetourKind::mov_rax_jmp12))
+        return 1;
 #endif
     return 0;
 }

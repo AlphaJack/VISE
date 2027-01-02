@@ -605,12 +605,17 @@ bool pose_fk_prologue_matches(const std::uint8_t* bytes, std::size_t size) noexc
     return std::memcmp(bytes, kPoseFkPrologue, kPoseFkPrologueSize) == 0;
 }
 
-bool pose_fk_prologue_matches_or_chained(const std::uint8_t* bytes, std::size_t size) noexcept
+bool pose_prologue_matches_or_chained(const std::uint8_t* bytes, std::size_t size,
+                                      const std::uint8_t* expected,
+                                      std::size_t expected_size) noexcept
 {
-    if (pose_fk_prologue_matches(bytes, size)) {
+    if (bytes == nullptr || expected == nullptr || expected_size == 0u || size < expected_size) {
+        return false;
+    }
+    if (std::memcmp(bytes, expected, expected_size) == 0) {
         return true;
     }
-    if (bytes == nullptr || size < kPoseFkPrologueSize) {
+    if (expected_size < kPoseFkPrologueSize) {
         return false;
     }
 
@@ -628,10 +633,13 @@ bool pose_fk_prologue_matches_or_chained(const std::uint8_t* bytes, std::size_t 
     }
 
     const std::size_t min_tail = jump_len <= 12u ? 4u : 2u;
+    if (expected_size < jump_len + min_tail) {
+        return false;
+    }
     const std::size_t max_used =
-        jump_len <= 12u ? (kPoseFkPrologueSize - min_tail) : jump_len;
+        jump_len <= 12u ? (expected_size - min_tail) : jump_len;
     for (std::size_t used = jump_len; used <= max_used; ++used) {
-        if (std::memcmp(bytes + used, kPoseFkPrologue + used, kPoseFkPrologueSize - used) == 0) {
+        if (std::memcmp(bytes + used, expected + used, expected_size - used) == 0) {
             return true;
         }
         if (used == max_used || (bytes[used] != 0x90u && bytes[used] != 0xCCu)) {
@@ -639,6 +647,11 @@ bool pose_fk_prologue_matches_or_chained(const std::uint8_t* bytes, std::size_t 
         }
     }
     return false;
+}
+
+bool pose_fk_prologue_matches_or_chained(const std::uint8_t* bytes, std::size_t size) noexcept
+{
+    return pose_prologue_matches_or_chained(bytes, size, kPoseFkPrologue, kPoseFkPrologueSize);
 }
 
 std::uint32_t pose_skeleton_bone_count(const void* state, PoseReadableFn readable) noexcept

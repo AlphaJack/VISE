@@ -57,19 +57,51 @@ void put_abs_jmp(uint8_t* dst, std::uintptr_t address) noexcept
 }
 
 constexpr std::size_t abs_jmp_len = 14u;
+constexpr std::size_t mov_rax_jmp_len = 12u;
 
 #if defined(_WIN32)
 // Bytes a canonical detour already occupies at a target. A caller that still
-// has the unpatched prologue is checked only past this prefix: 5 for E9, 14
-// for FF 25 00 00 00 00. Anything else, including a short jump, is ordinary code.
+// has the unpatched prologue is checked only past this prefix: 5 for E9, 12
+// for `48 B8 <u64> FF E0`, 14 for `FF 25 00 00 00 00 <u64>`. Anything else,
+// including a short jump, is ordinary code.
 std::size_t installed_detour_prefix(std::span<const uint8_t> code) noexcept
 {
     if (code.size() >= EntryPlan::patch_len && code[0] == 0xE9u)
         return EntryPlan::patch_len;
+    if (code.size() >= mov_rax_jmp_len && code[0] == 0x48u && code[1] == 0xB8u &&
+        code[10] == 0xFFu && code[11] == 0xE0u)
+        return mov_rax_jmp_len;
     if (code.size() >= abs_jmp_len && code[0] == 0xFFu && code[1] == 0x25u && code[2] == 0u &&
         code[3] == 0u && code[4] == 0u && code[5] == 0u)
         return abs_jmp_len;
     return 0u;
+}
+
+bool expected_matches_detour_tail(std::span<const uint8_t> snapshot,
+                                  std::span<const uint8_t> expected) noexcept
+{
+    if (expected.empty())
+        return true;
+    if (expected.size() > snapshot.size())
+        return false;
+    if (std::memcmp(snapshot.data(), expected.data(), expected.size()) == 0)
+        return true;
+    const std::size_t prefix = installed_detour_prefix(snapshot);
+    if (prefix == 0u || expected.size() <= prefix)
+        return false;
+    // Allow optional contiguous 0x90/0xCC padding placed by a prior detour
+    // while keeping a non-empty untouched stock tail verified.
+    const std::size_t min_tail = prefix <= mov_rax_jmp_len ? 2u : 1u;
+    const std::size_t max_skip =
+        expected.size() >= prefix + min_tail ? (expected.size() - min_tail) : prefix;
+    for (std::size_t skip = prefix; skip <= max_skip; ++skip) {
+        if (std::memcmp(snapshot.data() + skip, expected.data() + skip,
+                        expected.size() - skip) == 0)
+            return true;
+        if (skip == max_skip || (snapshot[skip] != 0x90u && snapshot[skip] != 0xCCu))
+            return false;
+    }
+    return false;
 }
 #endif
 
@@ -301,6 +333,10 @@ const char* plan_entry_hook(std::span<const uint8_t> code, std::uintptr_t target
         std::memcpy(&displacement, code.data() + 1u, sizeof(displacement));
         previous = target + 5u + static_cast<std::uintptr_t>(displacement);
         detour_length = 5u;
+    } else if (code.size() >= mov_rax_jmp_len && code[0] == 0x48u && code[1] == 0xB8u &&
+               code[10] == 0xFFu && code[11] == 0xE0u) {
+        std::memcpy(&previous, code.data() + 2u, sizeof(previous));
+        detour_length = mov_rax_jmp_len;
     } else if (code.size() >= abs_jmp_len && code[0] == 0xFFu && code[1] == 0x25u &&
                code[2] == 0u && code[3] == 0u && code[4] == 0u && code[5] == 0u) {
         std::memcpy(&previous, code.data() + 6u, sizeof(previous));
@@ -533,14 +569,11 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
         readable >= EntryPlan::patch_len && inspect_native_relay(target, relay, &relay_slot);
     if (chained && relay == reinterpret_cast<std::uintptr_t>(detour))
         return refuse(EntryHookResult::busy, "the hook detour is already the native relay target");
-    // An E9 or FF 25 already at the site hides the stock prologue. A buffer
-    // longer than that prefix still has to match the untouched tail; a shorter
-    // one is compared in full so it cannot skip the check.
-    const std::size_t prefix = installed_detour_prefix(std::span(snapshot).first(readable));
-    const std::size_t skip = (prefix != 0u && expected.size() > prefix) ? prefix : 0u;
-    if (!expected.empty() &&
-        (expected.size() > readable ||
-         std::memcmp(snapshot.data() + skip, expected.data() + skip, expected.size() - skip) != 0))
+    // An E9, 48 B8 <u64> FF E0, or FF 25 00 00 00 00 already at the site hides
+    // the stock prologue. A buffer longer than that prefix still has to match
+    // the untouched tail (past optional 90/CC padding); a shorter one is
+    // compared in full so it cannot skip the check.
+    if (!expected_matches_detour_tail(std::span(snapshot).first(readable), expected))
         return refuse(EntryHookResult::bytes_differ,
                       "the function does not start with the expected bytes");
 
@@ -618,9 +651,7 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
     if (const char* reason = plan_entry_hook(std::span(snapshot).first(readable), address,
                                              reinterpret_cast<std::uintptr_t>(trampoline), plan))
         return refuse(EntryHookResult::unsupported, reason);
-    if (snapshot[0] == 0xE9u ||
-        (readable >= 14u && snapshot[0] == 0xFFu && snapshot[1] == 0x25u &&
-         snapshot[2] == 0u && snapshot[3] == 0u && snapshot[4] == 0u && snapshot[5] == 0u)) {
+    if (installed_detour_prefix(std::span(snapshot).first(readable)) != 0u) {
         std::uintptr_t previous_target = 0u;
         std::memcpy(&previous_target, plan.code.data() + 6u, sizeof(previous_target));
         if (previous_target == reinterpret_cast<std::uintptr_t>(detour) ||
