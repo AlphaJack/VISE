@@ -5128,6 +5128,236 @@ bool test_builtin_subtitle_and_wardrobe_wrappers()
     return true;
 }
 
+bool test_physics_and_prop_control_lease()
+{
+    struct PhysicsMock {
+        bool natives_ok = true;
+        bool exists = true;
+        bool has_physics = true;
+        bool is_static = true;
+        bool is_in_air = false;
+        bool collision_disabled = false;
+        bool collision_loaded = true;
+        bool collided = true;
+        bool return_nan_vel = false;
+        bool fail_exists = false;
+        bool deleted = false;
+        vise::Vec3 pos{10.0f, 20.0f, 30.0f};
+        vise::Vec3 rot{0.1f, 0.2f, 0.3f};
+        vise::Vec3 lin_vel{1.0f, 2.0f, 3.0f};
+        vise::Vec3 ang_vel{0.4f, 0.5f, 0.6f};
+        vise::Vec3 cg{0.0f, 0.0f, -0.25f};
+        vise::Vec3 hit_normal{0.0f, 0.0f, 1.0f};
+        float speed = 3.7416f;
+        float mass = 42.5f;
+        float intensity = 8.25f;
+        std::vector<RecordedCall> calls;
+
+        static vise_status_t VISE_CALL query_cap(void* ctx, vise_str_view_t name, int32_t* out)
+        {
+            auto* self = static_cast<PhysicsMock*>(ctx);
+            const std::string_view sv(name.data, name.len);
+            *out = (sv == "natives" && self->natives_ok) ? 1 : 0;
+            return VISE_OK;
+        }
+
+        static vise_status_t VISE_CALL invoke(void* ctx, uint64_t hash, vise_native_ctx_v1* c)
+        {
+            auto* self = static_cast<PhysicsMock*>(ctx);
+            RecordedCall rec{};
+            rec.hash = hash;
+            rec.arg_count = c->arg_count;
+            for (uint32_t i = 0u; i < c->arg_count && i < VISE_NATIVE_MAX_ARGS; ++i)
+                rec.args[i] = c->args[i];
+            self->calls.push_back(rec);
+
+            using namespace vise::natives;
+            switch (hash) {
+            case ENTITY::DOES_ENTITY_EXIST:
+                if (self->fail_exists)
+                    return VISE_ERR_UNAVAILABLE;
+                write_return_u64(c, self->exists ? 1u : 0u);
+                return VISE_OK;
+            case ENTITY::GET_ENTITY_MODEL:
+                write_return_u64(c, Object::kModelConstructionLift);
+                return VISE_OK;
+            case ENTITY::GET_ENTITY_COORDS:
+                write_return_vec3(c, self->pos);
+                return VISE_OK;
+            case ENTITY::GET_ENTITY_ROTATION:
+                write_return_vec3(c, self->rot);
+                return VISE_OK;
+            case ENTITY::DOES_ENTITY_HAVE_PHYSICS:
+                write_return_u64(c, self->has_physics ? 1u : 0u);
+                return VISE_OK;
+            case ENTITY::GET_ENTITY_VELOCITY:
+                if (self->return_nan_vel) {
+                    write_return_vec3(c, {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f});
+                } else {
+                    write_return_vec3(c, self->lin_vel);
+                }
+                return VISE_OK;
+            case ENTITY::GET_ENTITY_ROTATION_VELOCITY:
+                write_return_vec3(c, self->ang_vel);
+                return VISE_OK;
+            case ENTITY::GET_ENTITY_SPEED:
+                write_return_f32(c, self->speed);
+                return VISE_OK;
+            case ENTITY::_GET_ENTITY_MASS:
+                write_return_f32(c, self->mass);
+                return VISE_OK;
+            case PHYSICS::GET_CGOFFSET:
+                write_return_vec3(c, self->cg);
+                return VISE_OK;
+            case ENTITY::IS_ENTITY_STATIC:
+                write_return_u64(c, self->is_static ? 1u : 0u);
+                return VISE_OK;
+            case ENTITY::IS_ENTITY_IN_AIR:
+                write_return_u64(c, self->is_in_air ? 1u : 0u);
+                return VISE_OK;
+            case ENTITY::GET_ENTITY_COLLISION_DISABLED:
+                write_return_u64(c, self->collision_disabled ? 1u : 0u);
+                return VISE_OK;
+            case ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY:
+                write_return_u64(c, self->collision_loaded ? 1u : 0u);
+                return VISE_OK;
+            case ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING:
+                write_return_u64(c, self->collided ? 1u : 0u);
+                return VISE_OK;
+            case ENTITY::GET_COLLISION_NORMAL_OF_LAST_HIT_FOR_ENTITY:
+                write_return_vec3(c, self->hit_normal);
+                return VISE_OK;
+            case ENTITY::_GET_COLLISION_INTENSITY:
+                write_return_f32(c, self->intensity);
+                return VISE_OK;
+            case OBJECT::DELETE_OBJECT:
+            case ENTITY::DELETE_ENTITY: {
+                const auto ptr_addr = static_cast<std::uintptr_t>(c->args[0]);
+                if (ptr_addr == 0u || (ptr_addr % 16u) != 0u)
+                    return VISE_ERR_INVALID_ARG;
+                auto* h = reinterpret_cast<vise::NativeHandle*>(ptr_addr);
+                *h = {};
+                self->exists = false;
+                self->deleted = true;
+                c->return_count = 0u;
+                return VISE_OK;
+            }
+            default:
+                c->return_count = 0u;
+                return VISE_OK;
+            }
+        }
+    };
+
+    PhysicsMock mock{};
+    vise_host_api_v1 api{};
+    api.size = sizeof(api);
+    api.abi_major = VISE_ABI_MAJOR;
+    api.abi_minor = VISE_ABI_MINOR;
+    api.ctx = &mock;
+    api.query_capability = &PhysicsMock::query_cap;
+    api.invoke_native = &PhysicsMock::invoke;
+
+    const vise::Host host(&api);
+    const Physics phys(host);
+    const vise::NativeHandle prop{0xCAFEBABE11223344ULL, 0x5566778899AABBCCULL};
+
+    // 1. Live physics snapshot
+    const PhysicsSnapshot live = phys.observe(prop, 42u);
+    CHECK(live.ok() && live.exists() && !live.is_absent() && !live.is_unreadable());
+    CHECK(live.tick_sequence == 42u);
+    CHECK(live.model_hash == Object::kModelConstructionLift);
+    CHECK(approx(live.position.x, 10.0f) && approx(live.linear_velocity.z, 3.0f));
+    CHECK(approx(live.angular_velocity.y, 0.5f) && approx(live.mass, 42.5f));
+    CHECK(approx(live.center_of_mass_offset.z, -0.25f));
+    CHECK(live.has_physics && live.is_static && !live.is_in_air && live.collided_anything);
+
+    // 2. Distinguish absent vs no_physics_body vs unreadable
+    CHECK(phys.observe(vise::NativeHandle{}, 1u).is_absent());
+    mock.exists = false;
+    CHECK(phys.observe(prop, 2u).is_absent());
+    mock.exists = true;
+    mock.has_physics = false;
+    const PhysicsSnapshot no_body = phys.observe(prop, 3u);
+    CHECK(no_body.status == PhysicsSnapshotStatus::no_physics_body && no_body.exists());
+    mock.has_physics = true;
+    mock.return_nan_vel = true;
+    CHECK(phys.observe(prop, 4u).is_unreadable());
+    mock.return_nan_vel = false;
+    mock.fail_exists = true;
+    CHECK(phys.observe(prop, 5u).is_unreadable());
+    mock.fail_exists = false;
+    mock.natives_ok = false;
+    CHECK(phys.observe(prop, 6u).is_unreadable());
+    mock.natives_ok = true;
+
+    // 3. Binary-verified force / velocity / body ABI layouts
+    mock.calls.clear();
+    CHECK(phys.apply_force_center_of_mass(prop, PhysicsForceType::MaxForceRot,
+                                          {1.0f, 2.0f, 3.0f}, true, false, true));
+    CHECK(mock.calls.size() == 1u);
+    CHECK(mock.calls[0].hash == vise::natives::ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS);
+    CHECK(mock.calls[0].arg_count == 9u);
+    CHECK(mock.calls[0].args[0] == prop.lo && mock.calls[0].args[1] == prop.hi);
+    CHECK(mock.calls[0].args[2] == static_cast<uint64_t>(PhysicsForceType::MaxForceRot));
+    CHECK(mock.calls[0].args[5] == 0u); // Auto-inserted +0x28 legacy padding slot
+    CHECK(mock.calls[0].args[6] == 1u && mock.calls[0].args[7] == 0u && mock.calls[0].args[8] == 1u);
+
+    mock.calls.clear();
+    CHECK(phys.apply_force(prop, PhysicsForceType::ForceNoRot, {4.0f, 5.0f, 6.0f},
+                           {0.0f, 0.5f, 0.0f}, 2, false, true, true, false, true));
+    CHECK(mock.calls.size() == 1u);
+    CHECK(mock.calls[0].hash == vise::natives::ENTITY::APPLY_FORCE_TO_ENTITY);
+    CHECK(mock.calls[0].arg_count == 13u);
+    CHECK(mock.calls[0].args[7] == 2u); // bone_index
+
+    CHECK(!phys.set_velocity(prop, {std::numeric_limits<float>::infinity(), 0.0f, 0.0f}));
+    CHECK(!phys.set_angular_velocity(prop, {0.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f}));
+    const auto hit_n = phys.try_get_last_collision_normal(prop);
+    CHECK(hit_n.has_value() && approx(hit_n->z, 1.0f));
+    CHECK(approx(phys.get_collision_intensity(prop), 8.25f));
+
+    // 4. Exclusive PropControlLease lifecycle: acquire, conflict, renew, lost-reply expiry, delete + confirm
+    PropControlLease lease;
+    PropLeaseError err = PropLeaseError::none;
+    CHECK(lease.acquire(NativeInvoker(host), prop, 0x111u, 1000u, 2000u, true, &err));
+    CHECK(err == PropLeaseError::none && lease.active() && lease.lease_id() != 0u);
+    // Second owner blocked while lease is active
+    CHECK(!lease.acquire(NativeInvoker(host), prop, 0x222u, 1500u, 2000u, false, &err));
+    CHECK(err == PropLeaseError::already_held);
+    // Wrong token / lease_id rejected on renew
+    CHECK(!lease.renew(0x222u, lease.lease_id(), 1600u, 2000u, &err));
+    CHECK(err == PropLeaseError::lease_mismatch);
+    CHECK(lease.renew(0x111u, lease.lease_id(), 1600u, 2000u, &err));
+    CHECK(err == PropLeaseError::none && lease.expires_ms() == 3600u);
+    // Work tracking + tick watchdog before expiry
+    lease.begin_work();
+    CHECK(lease.has_pending_work());
+    CHECK(!lease.tick(3599u).has_value());
+    // Lost reply -> TTL expiry triggers automatic release, state restoration, and prop deletion!
+    mock.calls.clear();
+    const auto expired_report = lease.tick(3600u);
+    CHECK(expired_report.has_value());
+    CHECK(expired_report->released && expired_report->pending_work_cleared);
+    CHECK(expired_report->state_restored && expired_report->prop_removed && expired_report->verified_absent);
+    CHECK(!lease.active() && !lease.has_pending_work() && mock.deleted);
+    // Idempotent second release
+    const auto dup = lease.release(true);
+    CHECK(!dup.released);
+
+    // 5. RAII unload cleanup automatically restores & deletes prop on scope exit
+    mock.exists = true;
+    mock.deleted = false;
+    mock.is_static = false;
+    {
+        PropControlLease scoped_lease;
+        CHECK(scoped_lease.acquire(NativeInvoker(host), prop, 0x333u, 5000u, 1000u, true, &err));
+        CHECK(scoped_lease.active());
+    }
+    CHECK(mock.deleted && !mock.exists);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -5183,6 +5413,8 @@ int main()
     if (!test_wave12_audioscene_telemetry_ragdoll_wrappers())
         return 1;
     if (!test_builtin_subtitle_and_wardrobe_wrappers())
+        return 1;
+    if (!test_physics_and_prop_control_lease())
         return 1;
 
     std::printf("vise_sdk_game_helpers_tests: all checks passed\n");

@@ -6233,4 +6233,522 @@ private:
     NativeInvoker inv_{};
 };
 
+/* Binary-verified GTA VI 1.0.2.1 Entity & Prop Physics Subsystem (#734).
+ *
+ * Provides:
+ *  - Read-only per-tick `PhysicsSnapshot` observation that explicitly separates
+ *    `ok`, `absent` (handle invalid / entity deleted), `no_physics_body`, and
+ *    `unreadable` (host/natives unavailable, failed call, or non-finite values).
+ *  - Binary-verified 1.0.2.1 force/velocity/body wrappers (including the
+ *    auto-padded skipped `+0x28` cell on APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS).
+ *  - `PropControlLease` for exclusive single-player prop control with TTL
+ *    renewal, automatic release on expiry / lost reply / plugin unload,
+ *    original-state restoration, and verified prop deletion.
+ *
+ * Public C ABI boundary note: VISE never exposes raw internal solver/body
+ * pointers across `vise.h`. All calls operate through script-thread native
+ * handles and return value snapshots. */
+enum class PhysicsForceType : int32_t {
+    MinForce          = 0,
+    MaxForceRot       = 1,
+    MinForce2         = 2,
+    MaxForceRot2      = 3,
+    ForceNoRot        = 4,
+    ForceRotPlusForce = 5,
+};
+
+enum class PhysicsSnapshotStatus : uint8_t {
+    ok              = 0, /* Entity exists, has physics, and all core fields read cleanly */
+    absent          = 1, /* Invalid handle or DOES_ENTITY_EXIST == false */
+    no_physics_body = 2, /* Entity exists, but DOES_ENTITY_HAVE_PHYSICS == false */
+    unreadable      = 3, /* Host/natives unavailable, native call failed, or non-finite data */
+};
+
+struct PhysicsSnapshot {
+    PhysicsSnapshotStatus status = PhysicsSnapshotStatus::unreadable;
+    vise::NativeHandle entity{};
+    uint64_t model_hash = 0u;
+    uint64_t tick_sequence = 0u;
+    vise::Vec3 position{};
+    vise::Vec3 rotation_rad{};
+    vise::Vec3 linear_velocity{};
+    vise::Vec3 angular_velocity{};
+    vise::Vec3 center_of_mass_offset{};
+    float speed = 0.0f;
+    float mass = 0.0f;
+    bool has_physics = false;
+    bool is_static = false;
+    bool is_in_air = false;
+    bool collision_disabled = false;
+    bool collision_loaded = false;
+    bool collided_anything = false;
+
+    [[nodiscard]] constexpr bool ok() const noexcept
+    { return status == PhysicsSnapshotStatus::ok; }
+    [[nodiscard]] constexpr bool is_absent() const noexcept
+    { return status == PhysicsSnapshotStatus::absent; }
+    [[nodiscard]] constexpr bool is_unreadable() const noexcept
+    { return status == PhysicsSnapshotStatus::unreadable; }
+    [[nodiscard]] constexpr bool exists() const noexcept
+    { return status == PhysicsSnapshotStatus::ok || status == PhysicsSnapshotStatus::no_physics_body; }
+};
+
+class Physics {
+public:
+    Physics() noexcept = default;
+    explicit Physics(NativeInvoker inv) noexcept : inv_(inv) {}
+    explicit Physics(vise::Host host) noexcept : inv_(host) {}
+    explicit Physics(const vise_host_api_v1* host) noexcept : inv_(host) {}
+
+    [[nodiscard]] bool ready() const noexcept { return inv_.ready(); }
+
+    /* ENTITY::DOES_ENTITY_HAVE_PHYSICS (0x4D5F4AE35AED4C0E, 2 cells: h -> b). */
+    [[nodiscard]] bool does_entity_have_physics(vise::NativeHandle entity) const noexcept
+    { return entity.valid() && inv_.call<bool>(vise::natives::ENTITY::DOES_ENTITY_HAVE_PHYSICS, entity); }
+
+    /* PHYSICS::ACTIVATE_PHYSICS (0x0F1DF8CF8EFCEE52, 2 cells: h -> void). */
+    bool activate_physics(vise::NativeHandle entity) const noexcept
+    { return entity.valid() && inv_.invoke_void(vise::natives::PHYSICS::ACTIVATE_PHYSICS, entity); }
+
+    /* PHYSICS::_RESET_PHYSICS_FOR_ENTITY (0x86172DA55B3ACE36, 2 cells: h -> void). */
+    bool reset_physics(vise::NativeHandle entity) const noexcept
+    { return entity.valid() && inv_.invoke_void(vise::natives::PHYSICS::_RESET_PHYSICS_FOR_ENTITY, entity); }
+
+    /* ENTITY::SET_ENTITY_DYNAMIC (0x09931CBB0403BB8C, 3 cells: h, b -> void). */
+    bool set_dynamic(vise::NativeHandle entity, bool dynamic) const noexcept
+    { return entity.valid() && inv_.invoke_void(vise::natives::ENTITY::SET_ENTITY_DYNAMIC, entity, dynamic); }
+
+    /* ENTITY::SET_ENTITY_VELOCITY (0x91692E90E3664484, 4 cells: h, v3 -> void). */
+    bool set_velocity(vise::NativeHandle entity, vise::Vec3 velocity) const noexcept
+    {
+        if (!entity.valid() || !is_finite(velocity)) return false;
+        return inv_.invoke_void(vise::natives::ENTITY::SET_ENTITY_VELOCITY, entity, velocity);
+    }
+
+    /* ENTITY::GET_ENTITY_VELOCITY (0x27306B56B7FA2D4E, 3 cells: h, i32 bone -> v3). */
+    [[nodiscard]] std::optional<vise::Vec3> try_get_velocity(vise::NativeHandle entity,
+                                                             int32_t bone_index = -1) const noexcept
+    {
+        if (!entity.valid()) return std::nullopt;
+        const auto v = inv_.try_call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_VELOCITY,
+                                                 entity, bone_index);
+        if (!v.has_value() || !is_finite(*v)) return std::nullopt;
+        return v;
+    }
+
+    /* ENTITY::SET_ENTITY_ANGULAR_VELOCITY (0x6C024422F1CAC1EA, 4 cells: h, v3 -> void). */
+    bool set_angular_velocity(vise::NativeHandle entity, vise::Vec3 omega_rad_s) const noexcept
+    {
+        if (!entity.valid() || !is_finite(omega_rad_s)) return false;
+        return inv_.invoke_void(vise::natives::ENTITY::SET_ENTITY_ANGULAR_VELOCITY, entity, omega_rad_s);
+    }
+
+    /* ENTITY::GET_ENTITY_ROTATION_VELOCITY (0x9749C5EA51F1FB46, 2 cells: h -> v3). */
+    [[nodiscard]] std::optional<vise::Vec3> try_get_angular_velocity(vise::NativeHandle entity) const noexcept
+    {
+        if (!entity.valid()) return std::nullopt;
+        const auto v = inv_.try_call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_ROTATION_VELOCITY, entity);
+        if (!v.has_value() || !is_finite(*v)) return std::nullopt;
+        return v;
+    }
+
+    /* ENTITY::_GET_ENTITY_MASS (0xA558E927B96DD88C, 2 cells: h -> f32). */
+    [[nodiscard]] std::optional<float> try_get_mass(vise::NativeHandle entity) const noexcept
+    {
+        if (!entity.valid()) return std::nullopt;
+        const auto m = inv_.try_call<float>(vise::natives::ENTITY::_GET_ENTITY_MASS, entity);
+        if (!m.has_value() || !std::isfinite(*m) || *m < 0.0f) return std::nullopt;
+        return m;
+    }
+
+    /* PHYSICS::GET_CGOFFSET (0x585CC9ED7DEB5B4A, 2 cells: h -> v3). */
+    [[nodiscard]] std::optional<vise::Vec3> try_get_cg_offset(vise::NativeHandle entity) const noexcept
+    {
+        if (!entity.valid()) return std::nullopt;
+        const auto cg = inv_.try_call<vise::Vec3>(vise::natives::PHYSICS::GET_CGOFFSET, entity);
+        if (!cg.has_value() || !is_finite(*cg)) return std::nullopt;
+        return cg;
+    }
+
+    [[nodiscard]] bool is_static(vise::NativeHandle entity) const noexcept
+    { return entity.valid() && inv_.call<bool>(vise::natives::ENTITY::IS_ENTITY_STATIC, entity); }
+
+    [[nodiscard]] bool is_in_air(vise::NativeHandle entity) const noexcept
+    { return entity.valid() && inv_.call<bool>(vise::natives::ENTITY::IS_ENTITY_IN_AIR, entity); }
+
+    [[nodiscard]] bool is_collision_disabled(vise::NativeHandle entity) const noexcept
+    { return entity.valid() && inv_.call<bool>(vise::natives::ENTITY::GET_ENTITY_COLLISION_DISABLED, entity); }
+
+    [[nodiscard]] bool has_collision_loaded(vise::NativeHandle entity) const noexcept
+    { return entity.valid() && inv_.call<bool>(vise::natives::ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY, entity); }
+
+    [[nodiscard]] bool has_collided_with_anything(vise::NativeHandle entity) const noexcept
+    { return entity.valid() && inv_.call<bool>(vise::natives::ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING, entity); }
+
+    /* ENTITY::GET_COLLISION_NORMAL_OF_LAST_HIT_FOR_ENTITY (0xC4BEC4FE44FB40C6, h -> v3). */
+    [[nodiscard]] std::optional<vise::Vec3> try_get_last_collision_normal(vise::NativeHandle entity) const noexcept
+    {
+        if (!entity.valid()) return std::nullopt;
+        const auto n = inv_.try_call<vise::Vec3>(
+            vise::natives::ENTITY::GET_COLLISION_NORMAL_OF_LAST_HIT_FOR_ENTITY, entity);
+        if (!n.has_value() || !is_finite(*n)) return std::nullopt;
+        return n;
+    }
+
+    /* ENTITY::_GET_COLLISION_INTENSITY (0x9DDC7D7B92A7E980, h -> f32). */
+    [[nodiscard]] float get_collision_intensity(vise::NativeHandle entity) const noexcept
+    {
+        if (!entity.valid()) return 0.0f;
+        const auto v = inv_.try_call<float>(vise::natives::ENTITY::_GET_COLLISION_INTENSITY, entity);
+        return (v.has_value() && std::isfinite(*v)) ? *v : 0.0f;
+    }
+
+    bool set_disable_breaking(vise::NativeHandle entity, bool disable) const noexcept
+    { return entity.valid() && inv_.invoke_void(vise::natives::PHYSICS::SET_DISABLE_BREAKING, entity, disable); }
+
+    bool set_disable_frag_damage(vise::NativeHandle entity, bool disable) const noexcept
+    { return entity.valid() && inv_.invoke_void(vise::natives::PHYSICS::SET_DISABLE_FRAG_DAMAGE, entity, disable); }
+
+    /* ENTITY::APPLY_FORCE_TO_ENTITY (0xCCC0F63B0EA170A2, 13 cells):
+     *   +0x00 h, +0x10 i32 forceType, +0x18 v3 force, +0x28 v3 offset,
+     *   +0x38 i32 boneIndex, +0x40 b isDirectionRel, +0x48 b ignoreUpVec,
+     *   +0x50 b isForceRel, +0x58 b p8, +0x60 b p9. */
+    bool apply_force(vise::NativeHandle entity, PhysicsForceType force_type,
+                     vise::Vec3 force, vise::Vec3 offset = {},
+                     int32_t bone_index = 0, bool is_direction_rel = false,
+                     bool ignore_up_vec = true, bool is_force_rel = true,
+                     bool p8 = false, bool p9 = true) const noexcept
+    {
+        if (!entity.valid() || !is_finite(force) || !is_finite(offset)) return false;
+        return inv_.invoke_void(vise::natives::ENTITY::APPLY_FORCE_TO_ENTITY,
+                                entity, static_cast<int32_t>(force_type),
+                                force, offset, bone_index,
+                                is_direction_rel, ignore_up_vec, is_force_rel, p8, p9);
+    }
+
+    /* ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS (0xACCB24C8CE258313, 9 cells):
+     *   +0x00 h, +0x10 i32 forceType, +0x18 v3 force,
+     *   +0x28 u64(0) UNREAD LEGACY GAP (auto-inserted!),
+     *   +0x30 b isDirectionRel, +0x38 b isForceRel, +0x40 b highForce. */
+    bool apply_force_center_of_mass(vise::NativeHandle entity, PhysicsForceType force_type,
+                                    vise::Vec3 force, bool is_direction_rel = false,
+                                    bool is_force_rel = true, bool high_force = true) const noexcept
+    {
+        if (!entity.valid() || !is_finite(force)) return false;
+        return inv_.invoke_void(vise::natives::ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS,
+                                entity, static_cast<int32_t>(force_type),
+                                force, uint64_t{0u},
+                                is_direction_rel, is_force_rel, high_force);
+    }
+
+    /* Read-only per-tick physics snapshot. Explicitly separates:
+     *  - `absent`: handle invalid or DOES_ENTITY_EXIST == false
+     *  - `no_physics_body`: entity exists, DOES_ENTITY_HAVE_PHYSICS == false
+     *  - `unreadable`: host/natives unavailable, a required native failed, or
+     *    transform/velocity came back non-finite
+     *  - `ok`: entity exists with a live physics body and finite kinematics. */
+    [[nodiscard]] PhysicsSnapshot observe(vise::NativeHandle entity,
+                                          uint64_t tick_sequence = 0u) const noexcept
+    {
+        PhysicsSnapshot snap{};
+        snap.entity = entity;
+        snap.tick_sequence = tick_sequence;
+        if (!inv_.ready()) {
+            snap.status = PhysicsSnapshotStatus::unreadable;
+            return snap;
+        }
+        if (!entity.valid()) {
+            snap.status = PhysicsSnapshotStatus::absent;
+            return snap;
+        }
+        const auto exists = inv_.try_call<bool>(vise::natives::ENTITY::DOES_ENTITY_EXIST, entity);
+        if (!exists.has_value()) {
+            snap.status = PhysicsSnapshotStatus::unreadable;
+            return snap;
+        }
+        if (!*exists) {
+            snap.status = PhysicsSnapshotStatus::absent;
+            return snap;
+        }
+
+        const auto model = inv_.try_call<uint64_t>(vise::natives::ENTITY::GET_ENTITY_MODEL, entity);
+        if (model.has_value())
+            snap.model_hash = *model;
+
+        const auto pos = inv_.try_call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_COORDS, entity, true);
+        const auto rot = inv_.try_call<vise::Vec3>(vise::natives::ENTITY::GET_ENTITY_ROTATION, entity, int32_t{2});
+        if (!pos.has_value() || !rot.has_value() || !is_finite(*pos) || !is_finite(*rot)) {
+            snap.status = PhysicsSnapshotStatus::unreadable;
+            return snap;
+        }
+        snap.position = *pos;
+        snap.rotation_rad = *rot;
+
+        const auto has_phys = inv_.try_call<bool>(vise::natives::ENTITY::DOES_ENTITY_HAVE_PHYSICS, entity);
+        if (!has_phys.has_value()) {
+            snap.status = PhysicsSnapshotStatus::unreadable;
+            return snap;
+        }
+        snap.has_physics = *has_phys;
+        if (!*has_phys) {
+            snap.status = PhysicsSnapshotStatus::no_physics_body;
+            return snap;
+        }
+
+        const auto lin_vel = try_get_velocity(entity, -1);
+        const auto ang_vel = try_get_angular_velocity(entity);
+        const auto spd = inv_.try_call<float>(vise::natives::ENTITY::GET_ENTITY_SPEED, entity);
+        if (!lin_vel.has_value() || !ang_vel.has_value() || !spd.has_value() || !std::isfinite(*spd)) {
+            snap.status = PhysicsSnapshotStatus::unreadable;
+            return snap;
+        }
+        snap.linear_velocity = *lin_vel;
+        snap.angular_velocity = *ang_vel;
+        snap.speed = *spd;
+
+        if (const auto mass = try_get_mass(entity); mass.has_value())
+            snap.mass = *mass;
+        if (const auto cg = try_get_cg_offset(entity); cg.has_value())
+            snap.center_of_mass_offset = *cg;
+        if (const auto st = inv_.try_call<bool>(vise::natives::ENTITY::IS_ENTITY_STATIC, entity); st.has_value())
+            snap.is_static = *st;
+        if (const auto air = inv_.try_call<bool>(vise::natives::ENTITY::IS_ENTITY_IN_AIR, entity); air.has_value())
+            snap.is_in_air = *air;
+        if (const auto col_dis = inv_.try_call<bool>(vise::natives::ENTITY::GET_ENTITY_COLLISION_DISABLED, entity);
+            col_dis.has_value())
+            snap.collision_disabled = *col_dis;
+        if (const auto col_ld = inv_.try_call<bool>(vise::natives::ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY, entity);
+            col_ld.has_value())
+            snap.collision_loaded = *col_ld;
+        if (const auto hit = inv_.try_call<bool>(vise::natives::ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING, entity);
+            hit.has_value())
+            snap.collided_anything = *hit;
+
+        snap.status = PhysicsSnapshotStatus::ok;
+        return snap;
+    }
+
+private:
+    NativeInvoker inv_{};
+};
+
+enum class PropLeaseError : uint8_t {
+    none            = 0,
+    invalid_arg     = 1,
+    already_held    = 2,
+    entity_absent   = 3,
+    no_physics_body = 4,
+    unreadable      = 5,
+    lease_mismatch  = 6,
+    expired         = 7,
+};
+
+struct PropReleaseReport {
+    bool released = false;
+    bool pending_work_cleared = false;
+    bool state_restored = false;
+    bool prop_removed = false;
+    bool verified_absent = false;
+};
+
+/* Exclusive single-player prop control lease with TTL renewal, lost-reply
+ * expiry, original physics-state restoration, and RAII unload cleanup (#734).
+ *
+ * Typical flow on the script tick thread:
+ *   1. Spawn prop via Object::create_object(...) -> handle.
+ *   2. lease.acquire(inv, handle, owner_token, now_ms, ttl_ms, delete_on_release).
+ *   3. Each tick: lease.tick(now_ms), lease.renew(...), lease.observe(tick_seq),
+ *      Physics(inv).set_velocity(...) / apply_force_center_of_mass(...).
+ *   4. Release cleanly via lease.release(delete_prop) and inspect PropReleaseReport
+ *      (or let ~PropControlLease() restore & clean up automatically on unload). */
+class PropControlLease {
+public:
+    static constexpr uint64_t kDefaultTtlMs = 2000u;
+    static constexpr uint64_t kMaxTtlMs     = 60000u;
+
+    PropControlLease() noexcept = default;
+    ~PropControlLease() noexcept
+    {
+        if (active_)
+            (void)release(delete_on_release_, nullptr);
+    }
+
+    PropControlLease(const PropControlLease&) = delete;
+    PropControlLease& operator=(const PropControlLease&) = delete;
+
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    [[nodiscard]] uint64_t lease_id() const noexcept { return lease_id_; }
+    [[nodiscard]] uint64_t owner_token() const noexcept { return owner_token_; }
+    [[nodiscard]] uint64_t expires_ms() const noexcept { return expires_ms_; }
+    [[nodiscard]] vise::NativeHandle entity() const noexcept { return entity_; }
+    [[nodiscard]] bool has_pending_work() const noexcept { return pending_work_ > 0u; }
+
+    void begin_work() noexcept { if (active_) ++pending_work_; }
+    void finish_work() noexcept { if (pending_work_ > 0u) --pending_work_; }
+
+    bool acquire(NativeInvoker inv, vise::NativeHandle entity, uint64_t owner_token,
+                 uint64_t now_ms, uint64_t ttl_ms = kDefaultTtlMs,
+                 bool delete_on_release = false, PropLeaseError* out_error = nullptr) noexcept
+    {
+        const auto fail = [out_error](PropLeaseError e) noexcept {
+            if (out_error) *out_error = e;
+            return false;
+        };
+        if (out_error) *out_error = PropLeaseError::none;
+        if (!entity.valid() || owner_token == 0u || ttl_ms == 0u || ttl_ms > kMaxTtlMs)
+            return fail(PropLeaseError::invalid_arg);
+
+        // If a prior lease expired, release it cleanly before evaluating exclusivity.
+        if (active_ && now_ms >= expires_ms_)
+            (void)release(delete_on_release_, nullptr);
+        if (active_)
+            return fail(PropLeaseError::already_held);
+
+        const Physics phys(inv);
+        const PhysicsSnapshot before = phys.observe(entity, 0u);
+        if (before.status == PhysicsSnapshotStatus::absent)
+            return fail(PropLeaseError::entity_absent);
+        if (before.status == PhysicsSnapshotStatus::no_physics_body)
+            return fail(PropLeaseError::no_physics_body);
+        if (before.status != PhysicsSnapshotStatus::ok)
+            return fail(PropLeaseError::unreadable);
+
+        // Claim script ownership and wake physics body for exclusive control.
+        (void)inv.invoke_void(vise::natives::ENTITY::SET_ENTITY_AS_MISSION_ENTITY, entity, true, true);
+        (void)phys.activate_physics(entity);
+        (void)phys.set_dynamic(entity, true);
+
+        inv_ = inv;
+        entity_ = entity;
+        owner_token_ = owner_token;
+        lease_id_ = ++next_lease_id_;
+        if (lease_id_ == 0u)
+            lease_id_ = ++next_lease_id_;
+        expires_ms_ = (now_ms <= UINT64_MAX - ttl_ms) ? (now_ms + ttl_ms) : UINT64_MAX;
+        delete_on_release_ = delete_on_release;
+        saved_static_ = before.is_static;
+        saved_collision_disabled_ = before.collision_disabled;
+        pending_work_ = 0u;
+        active_ = true;
+        return true;
+    }
+
+    bool renew(uint64_t owner_token, uint64_t lease_id, uint64_t now_ms,
+               uint64_t ttl_ms = kDefaultTtlMs, PropLeaseError* out_error = nullptr) noexcept
+    {
+        const auto fail = [out_error](PropLeaseError e) noexcept {
+            if (out_error) *out_error = e;
+            return false;
+        };
+        if (out_error) *out_error = PropLeaseError::none;
+        if (!active_ || owner_token == 0u || ttl_ms == 0u || ttl_ms > kMaxTtlMs)
+            return fail(PropLeaseError::invalid_arg);
+        if (owner_token != owner_token_ || lease_id != lease_id_)
+            return fail(PropLeaseError::lease_mismatch);
+        if (now_ms >= expires_ms_) {
+            (void)release(delete_on_release_, nullptr);
+            return fail(PropLeaseError::expired);
+        }
+        expires_ms_ = (now_ms <= UINT64_MAX - ttl_ms) ? (now_ms + ttl_ms) : UINT64_MAX;
+        return true;
+    }
+
+    [[nodiscard]] PhysicsSnapshot observe(uint64_t tick_sequence = 0u) const noexcept
+    {
+        if (!active_) {
+            PhysicsSnapshot snap{};
+            snap.status = PhysicsSnapshotStatus::absent;
+            snap.tick_sequence = tick_sequence;
+            return snap;
+        }
+        return Physics(inv_).observe(entity_, tick_sequence);
+    }
+
+    /* Call once per script tick. Automatically releases & restores if the lease
+     * TTL elapsed (lost reply / stalled owner) or the controlled prop vanished. */
+    [[nodiscard]] std::optional<PropReleaseReport> tick(uint64_t now_ms) noexcept
+    {
+        if (!active_)
+            return std::nullopt;
+        if (now_ms >= expires_ms_)
+            return release(delete_on_release_, nullptr);
+        const auto exists = inv_.try_call<bool>(vise::natives::ENTITY::DOES_ENTITY_EXIST, entity_);
+        if (exists.has_value() && !*exists)
+            return release(false, nullptr);
+        return std::nullopt;
+    }
+
+    /* Idempotent release: drains pending work flag, zeroes residual velocity,
+     * restores saved static/collision state, optionally removes the prop via
+     * 16-byte aligned deletion, and confirms absence. */
+    PropReleaseReport release(bool delete_prop, PropLeaseError* out_error = nullptr) noexcept
+    {
+        if (out_error) *out_error = PropLeaseError::none;
+        PropReleaseReport report{};
+        if (!active_)
+            return report;
+
+        const vise::NativeHandle target = entity_;
+        const NativeInvoker inv = inv_;
+        const bool restore_static = saved_static_;
+        const bool restore_collision_disabled = saved_collision_disabled_;
+
+        // Clear ownership state first so re-entrant or duplicate calls stay idempotent.
+        active_ = false;
+        pending_work_ = 0u;
+        owner_token_ = 0u;
+        expires_ms_ = 0u;
+        entity_ = {};
+        report.released = true;
+        report.pending_work_cleared = true;
+
+        if (!inv.ready() || !target.valid())
+            return report;
+
+        const auto exists_before = inv.try_call<bool>(vise::natives::ENTITY::DOES_ENTITY_EXIST, target);
+        if (exists_before.has_value() && !*exists_before) {
+            report.state_restored = true;
+            report.verified_absent = true;
+            return report;
+        }
+
+        const Physics phys(inv);
+        const Entity ent(inv, target);
+        bool restored = true;
+        restored = phys.set_velocity(target, {0.0f, 0.0f, 0.0f}) && restored;
+        restored = phys.set_angular_velocity(target, {0.0f, 0.0f, 0.0f}) && restored;
+        restored = ent.set_entity_collision(!restore_collision_disabled, true, false) && restored;
+        restored = ent.set_has_gravity(true) && restored;
+        restored = phys.set_dynamic(target, !restore_static) && restored;
+        restored = ent.freeze_entity_position(restore_static) && restored;
+        report.state_restored = restored;
+
+        if (delete_prop) {
+            vise::NativeHandle handle_copy = target;
+            bool deleted = Object(inv).delete_object(handle_copy);
+            if (!deleted || handle_copy.valid()) {
+                handle_copy = target;
+                deleted = ent.delete_entity_safe(handle_copy, true) || deleted;
+            }
+            report.prop_removed = deleted;
+            const auto exists_after = inv.try_call<bool>(vise::natives::ENTITY::DOES_ENTITY_EXIST, target);
+            report.verified_absent = exists_after.has_value() ? !*exists_after : deleted;
+        }
+        return report;
+    }
+
+private:
+    NativeInvoker inv_{};
+    vise::NativeHandle entity_{};
+    uint64_t owner_token_ = 0u;
+    uint64_t lease_id_ = 0u;
+    uint64_t next_lease_id_ = 0u;
+    uint64_t expires_ms_ = 0u;
+    uint32_t pending_work_ = 0u;
+    bool active_ = false;
+    bool delete_on_release_ = false;
+    bool saved_static_ = false;
+    bool saved_collision_disabled_ = false;
+};
+
 } /* namespace vise::game */

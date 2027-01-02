@@ -1,4 +1,5 @@
 #include <vise.hpp>
+#include <vise_game.hpp>
 #include <vise_story.hpp>
 #include <vise/anim_pose.hpp>
 #include <vise/clothing_inventory.hpp>
@@ -2756,6 +2757,7 @@ public:
         release_owned_canvases();
         release_anim_resources();
         release_pose_overrides();
+        release_physics_leases();
         release_shop_entries();
         release_modshop_entries();
         release_durability_entries();
@@ -2830,6 +2832,7 @@ public:
     void release_owned_subtitles(bool teardown) noexcept;
     void release_anim_resources() noexcept;
     void release_pose_overrides() noexcept;
+    void release_physics_leases() noexcept;
     void release_shop_entries() noexcept;
     void release_modshop_entries() noexcept;
     void release_durability_entries() noexcept;
@@ -3321,6 +3324,18 @@ private:
     static int gameui_radio_station_add(lua_State*);
     static int gameui_radio_station_remove(lua_State*);
     static int gameui_radio_tile_set(lua_State*);
+    static int physics_snapshot(lua_State*);
+    static int physics_activate(lua_State*);
+    static int physics_reset(lua_State*);
+    static int physics_set_dynamic(lua_State*);
+    static int physics_set_velocity(lua_State*);
+    static int physics_set_angular_velocity(lua_State*);
+    static int physics_apply_force(lua_State*);
+    static int physics_apply_force_com(lua_State*);
+    static int physics_lease_acquire(lua_State*);
+    static int physics_lease_renew(lua_State*);
+    static int physics_lease_release(lua_State*);
+    static int physics_lease_status(lua_State*);
     static int gameui_picture_load(lua_State*);
     static int screen_png(lua_State*, bool from_rgba);
     static int capture_png(lua_State* vm) { return screen_png(vm, false); }
@@ -4976,6 +4991,34 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "clear");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "spawn");
+
+    lua_createtable(vm, 0, 12);
+    lua_pushcfunction(vm, physics_snapshot, "vise.physics.snapshot");
+    lua_setfield(vm, -2, "snapshot");
+    lua_pushcfunction(vm, physics_activate, "vise.physics.activate");
+    lua_setfield(vm, -2, "activate");
+    lua_pushcfunction(vm, physics_reset, "vise.physics.reset");
+    lua_setfield(vm, -2, "reset");
+    lua_pushcfunction(vm, physics_set_dynamic, "vise.physics.set_dynamic");
+    lua_setfield(vm, -2, "set_dynamic");
+    lua_pushcfunction(vm, physics_set_velocity, "vise.physics.set_velocity");
+    lua_setfield(vm, -2, "set_velocity");
+    lua_pushcfunction(vm, physics_set_angular_velocity, "vise.physics.set_angular_velocity");
+    lua_setfield(vm, -2, "set_angular_velocity");
+    lua_pushcfunction(vm, physics_apply_force, "vise.physics.apply_force");
+    lua_setfield(vm, -2, "apply_force");
+    lua_pushcfunction(vm, physics_apply_force_com, "vise.physics.apply_force_com");
+    lua_setfield(vm, -2, "apply_force_com");
+    lua_pushcfunction(vm, physics_lease_acquire, "vise.physics.lease_acquire");
+    lua_setfield(vm, -2, "lease_acquire");
+    lua_pushcfunction(vm, physics_lease_renew, "vise.physics.lease_renew");
+    lua_setfield(vm, -2, "lease_renew");
+    lua_pushcfunction(vm, physics_lease_release, "vise.physics.lease_release");
+    lua_setfield(vm, -2, "lease_release");
+    lua_pushcfunction(vm, physics_lease_status, "vise.physics.lease_status");
+    lua_setfield(vm, -2, "lease_status");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "physics");
 
     // A package's identity is fixed for the life of every version of its entry:
     // reading it from the manifest is the script's only view of the folder.
@@ -9957,6 +10000,7 @@ void Script::unload(UnloadReason reason)
     release_owned_canvases();
     release_anim_resources();
     release_pose_overrides();
+    release_physics_leases();
     release_shop_entries();
     release_modshop_entries();
     release_durability_entries();
@@ -10291,6 +10335,7 @@ struct Runtime {
     {
         const auto tick_start = std::chrono::steady_clock::now();
         ++ticks;
+        sweep_expired_physics_leases(tick_start);
         try {
             if (directory) {
                 poll_directory(dt);
@@ -11730,6 +11775,32 @@ struct Runtime {
     // script may both hold the same ID. Access is serialized by runtime_mutex.
     using StationOwner = std::pair<const Script*, uint32_t>;
     mutable std::vector<StationOwner> station_owners;
+    struct PhysicsLeaseEntry {
+        uint64_t id = 0u;
+        const Script* owner = nullptr;
+        uint64_t owner_token = 0u;
+        std::unique_ptr<vise::game::PropControlLease> lease;
+    };
+    mutable std::vector<PhysicsLeaseEntry> physics_leases;
+    uint64_t next_physics_lease_id = 1u;
+
+    uint64_t runtime_now_ms(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const noexcept
+    {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
+        return elapsed > 0 ? static_cast<uint64_t>(elapsed) : 1u;
+    }
+
+    void sweep_expired_physics_leases(std::chrono::steady_clock::time_point now) noexcept
+    {
+        const uint64_t now_ms = runtime_now_ms(now);
+        for (auto it = physics_leases.begin(); it != physics_leases.end();) {
+            if (!it->lease || !it->lease->active() || it->lease->tick(now_ms).has_value()) {
+                it = physics_leases.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     // Last text_set writer of each hash (Script::text_owner_id_). Unload calls
     // text_clear only for hashes this script still owns. Same lock as above.
     std::map<uint32_t, uint64_t> text_set_owners;
@@ -17262,6 +17333,429 @@ void Script::release_pose_overrides() noexcept
     if (!pose_api_usable(api) || pose_owner_id_ == 0u)
         return;
     (void)api->clear_owner(api->ctx, pose_owner_id_);
+}
+
+namespace {
+
+const char* physics_status_name(vise::game::PhysicsSnapshotStatus st) noexcept
+{
+    switch (st) {
+    case vise::game::PhysicsSnapshotStatus::ok:              return "ok";
+    case vise::game::PhysicsSnapshotStatus::absent:          return "absent";
+    case vise::game::PhysicsSnapshotStatus::no_physics_body: return "no_physics_body";
+    case vise::game::PhysicsSnapshotStatus::unreadable:      return "unreadable";
+    }
+    return "unreadable";
+}
+
+const char* prop_lease_error_name(vise::game::PropLeaseError err) noexcept
+{
+    switch (err) {
+    case vise::game::PropLeaseError::none:            return "ok";
+    case vise::game::PropLeaseError::invalid_arg:     return "invalid_arg";
+    case vise::game::PropLeaseError::already_held:    return "already_held";
+    case vise::game::PropLeaseError::entity_absent:   return "absent";
+    case vise::game::PropLeaseError::no_physics_body: return "no_physics_body";
+    case vise::game::PropLeaseError::unreadable:      return "unreadable";
+    case vise::game::PropLeaseError::lease_mismatch:  return "lease_mismatch";
+    case vise::game::PropLeaseError::expired:         return "expired";
+    }
+    return "error";
+}
+
+void push_vec3_table(lua_State* vm, vise::Vec3 v)
+{
+    lua_createtable(vm, 0, 3);
+    lua_pushnumber(vm, v.x);
+    lua_setfield(vm, -2, "x");
+    lua_pushnumber(vm, v.y);
+    lua_setfield(vm, -2, "y");
+    lua_pushnumber(vm, v.z);
+    lua_setfield(vm, -2, "z");
+}
+
+void push_prop_release_report(lua_State* vm, const vise::game::PropReleaseReport& r)
+{
+    lua_createtable(vm, 0, 5);
+    lua_pushboolean(vm, r.released ? 1 : 0);
+    lua_setfield(vm, -2, "released");
+    lua_pushboolean(vm, r.pending_work_cleared ? 1 : 0);
+    lua_setfield(vm, -2, "pending_work_cleared");
+    lua_pushboolean(vm, r.state_restored ? 1 : 0);
+    lua_setfield(vm, -2, "state_restored");
+    lua_pushboolean(vm, r.prop_removed ? 1 : 0);
+    lua_setfield(vm, -2, "prop_removed");
+    lua_pushboolean(vm, r.verified_absent ? 1 : 0);
+    lua_setfield(vm, -2, "verified_absent");
+}
+
+} // namespace
+
+void Script::release_physics_leases() noexcept
+{
+    if (!runtime_)
+        return;
+    auto& leases = runtime_->physics_leases;
+    for (auto it = leases.begin(); it != leases.end();) {
+        if (it->owner == this) {
+            it = leases.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+int Script::physics_snapshot(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    const uint64_t tick_seq = self.runtime_ ? self.runtime_->ticks : 0u;
+    const vise::game::Physics phys(self.host_);
+    const vise::game::PhysicsSnapshot snap =
+        self.outside_tick() ? vise::game::PhysicsSnapshot{vise::game::PhysicsSnapshotStatus::unreadable, entity, 0u, tick_seq}
+                            : phys.observe(entity, tick_seq);
+
+    lua_createtable(vm, 0, 16);
+    lua_pushstring(vm, physics_status_name(snap.status));
+    lua_setfield(vm, -2, "status");
+    lua_pushboolean(vm, snap.exists() ? 1 : 0);
+    lua_setfield(vm, -2, "exists");
+    lua_pushboolean(vm, snap.has_physics ? 1 : 0);
+    lua_setfield(vm, -2, "has_physics");
+    lua_pushnumber(vm, static_cast<double>(snap.tick_sequence));
+    lua_setfield(vm, -2, "tick");
+    push_vec3_table(vm, snap.position);
+    lua_setfield(vm, -2, "pos");
+    push_vec3_table(vm, snap.rotation_rad);
+    lua_setfield(vm, -2, "rot");
+    push_vec3_table(vm, snap.linear_velocity);
+    lua_setfield(vm, -2, "velocity");
+    push_vec3_table(vm, snap.angular_velocity);
+    lua_setfield(vm, -2, "angular_velocity");
+    push_vec3_table(vm, snap.center_of_mass_offset);
+    lua_setfield(vm, -2, "cg_offset");
+    lua_pushnumber(vm, snap.speed);
+    lua_setfield(vm, -2, "speed");
+    lua_pushnumber(vm, snap.mass);
+    lua_setfield(vm, -2, "mass");
+    lua_pushboolean(vm, snap.is_static ? 1 : 0);
+    lua_setfield(vm, -2, "is_static");
+    lua_pushboolean(vm, snap.is_in_air ? 1 : 0);
+    lua_setfield(vm, -2, "is_in_air");
+    lua_pushboolean(vm, snap.collision_disabled ? 1 : 0);
+    lua_setfield(vm, -2, "collision_disabled");
+    lua_pushboolean(vm, snap.collision_loaded ? 1 : 0);
+    lua_setfield(vm, -2, "collision_loaded");
+    lua_pushboolean(vm, snap.collided_anything ? 1 : 0);
+    lua_setfield(vm, -2, "collided");
+    return 1;
+}
+
+int Script::physics_activate(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::game::Physics(self.host_).activate_physics(entity) ? 1 : 0);
+    return 1;
+}
+
+int Script::physics_reset(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::game::Physics(self.host_).reset_physics(entity) ? 1 : 0);
+    return 1;
+}
+
+int Script::physics_set_dynamic(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    const bool enabled = lua_toboolean(vm, 2) != 0;
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::game::Physics(self.host_).set_dynamic(entity, enabled) ? 1 : 0);
+    return 1;
+}
+
+int Script::physics_set_velocity(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    const vise::Vec3 v{
+        static_cast<float>(luaL_checknumber(vm, 2)),
+        static_cast<float>(luaL_checknumber(vm, 3)),
+        static_cast<float>(luaL_checknumber(vm, 4)),
+    };
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::game::Physics(self.host_).set_velocity(entity, v) ? 1 : 0);
+    return 1;
+}
+
+int Script::physics_set_angular_velocity(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    const vise::Vec3 w{
+        static_cast<float>(luaL_checknumber(vm, 2)),
+        static_cast<float>(luaL_checknumber(vm, 3)),
+        static_cast<float>(luaL_checknumber(vm, 4)),
+    };
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::game::Physics(self.host_).set_angular_velocity(entity, w) ? 1 : 0);
+    return 1;
+}
+
+int Script::physics_apply_force(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    const auto force_type = static_cast<vise::game::PhysicsForceType>(luaL_checkinteger(vm, 2));
+    const vise::Vec3 force{
+        static_cast<float>(luaL_checknumber(vm, 3)),
+        static_cast<float>(luaL_checknumber(vm, 4)),
+        static_cast<float>(luaL_checknumber(vm, 5)),
+    };
+    const vise::Vec3 offset{
+        static_cast<float>(luaL_optnumber(vm, 6, 0.0)),
+        static_cast<float>(luaL_optnumber(vm, 7, 0.0)),
+        static_cast<float>(luaL_optnumber(vm, 8, 0.0)),
+    };
+    const int32_t bone = static_cast<int32_t>(luaL_optinteger(vm, 9, 0));
+    const bool dir_rel = !lua_isnoneornil(vm, 10) && lua_toboolean(vm, 10) != 0;
+    const bool ignore_up = lua_isnoneornil(vm, 11) ? true : (lua_toboolean(vm, 11) != 0);
+    const bool force_rel = lua_isnoneornil(vm, 12) ? true : (lua_toboolean(vm, 12) != 0);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::game::Physics(self.host_).apply_force(
+                            entity, force_type, force, offset, bone, dir_rel, ignore_up, force_rel)
+                            ? 1
+                            : 0);
+    return 1;
+}
+
+int Script::physics_apply_force_com(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    const auto force_type = static_cast<vise::game::PhysicsForceType>(luaL_checkinteger(vm, 2));
+    const vise::Vec3 force{
+        static_cast<float>(luaL_checknumber(vm, 3)),
+        static_cast<float>(luaL_checknumber(vm, 4)),
+        static_cast<float>(luaL_checknumber(vm, 5)),
+    };
+    const bool dir_rel = !lua_isnoneornil(vm, 6) && lua_toboolean(vm, 6) != 0;
+    const bool force_rel = lua_isnoneornil(vm, 7) ? true : (lua_toboolean(vm, 7) != 0);
+    const bool high_force = lua_isnoneornil(vm, 8) ? true : (lua_toboolean(vm, 8) != 0);
+    if (self.outside_tick()) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, vise::game::Physics(self.host_).apply_force_center_of_mass(
+                            entity, force_type, force, dir_rel, force_rel, high_force)
+                            ? 1
+                            : 0);
+    return 1;
+}
+
+int Script::physics_lease_acquire(lua_State* vm)
+{
+    auto& self = script(vm);
+    vise::NativeHandle entity{};
+    (void)read_entity_arg(vm, 1, entity);
+    const double ttl_num = luaL_optnumber(vm, 2, static_cast<double>(vise::game::PropControlLease::kDefaultTtlMs));
+    const bool delete_on_release = !lua_isnoneornil(vm, 3) && lua_toboolean(vm, 3) != 0;
+    if (self.outside_tick() || !self.runtime_) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "unavailable");
+        return 2;
+    }
+    if (!std::isfinite(ttl_num) || ttl_num < 1.0 ||
+        ttl_num > static_cast<double>(vise::game::PropControlLease::kMaxTtlMs)) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "invalid_arg");
+        return 2;
+    }
+    const auto ttl_ms = static_cast<uint64_t>(ttl_num);
+    const uint64_t now_ms = self.runtime_->runtime_now_ms();
+    self.runtime_->sweep_expired_physics_leases(std::chrono::steady_clock::now());
+
+    // Cross-script exclusivity check on the same 16-byte entity handle.
+    for (const auto& entry : self.runtime_->physics_leases) {
+        if (entry.lease && entry.lease->active() &&
+            vise::game::handles_equal(entry.lease->entity(), entity)) {
+            lua_pushnil(vm);
+            lua_pushliteral(vm, "already_held");
+            return 2;
+        }
+    }
+    if (self.runtime_->physics_leases.size() >= 64u) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "limit_reached");
+        return 2;
+    }
+
+    auto lease = std::make_unique<vise::game::PropControlLease>();
+    const uint64_t owner_token = self.pose_owner_id_ ? self.pose_owner_id_ : 1u;
+    vise::game::PropLeaseError err = vise::game::PropLeaseError::none;
+    if (!lease->acquire(vise::game::NativeInvoker(self.host_), entity, owner_token,
+                        now_ms, ttl_ms, delete_on_release, &err)) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, prop_lease_error_name(err));
+        return 2;
+    }
+    uint64_t id = self.runtime_->next_physics_lease_id++;
+    if (id == 0u)
+        id = self.runtime_->next_physics_lease_id++;
+    self.runtime_->physics_leases.push_back(
+        Runtime::PhysicsLeaseEntry{id, &self, owner_token, std::move(lease)});
+    lua_pushnumber(vm, static_cast<double>(id));
+    return 1;
+}
+
+int Script::physics_lease_renew(lua_State* vm)
+{
+    auto& self = script(vm);
+    const double id_num = luaL_checknumber(vm, 1);
+    const double ttl_num = luaL_optnumber(vm, 2, static_cast<double>(vise::game::PropControlLease::kDefaultTtlMs));
+    if (self.outside_tick() || !self.runtime_ || !std::isfinite(id_num) || id_num < 1.0 ||
+        !std::isfinite(ttl_num) || ttl_num < 1.0 ||
+        ttl_num > static_cast<double>(vise::game::PropControlLease::kMaxTtlMs)) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "invalid_arg");
+        return 2;
+    }
+    const auto id = static_cast<uint64_t>(id_num);
+    const auto ttl_ms = static_cast<uint64_t>(ttl_num);
+    const uint64_t now_ms = self.runtime_->runtime_now_ms();
+    auto& leases = self.runtime_->physics_leases;
+    for (auto it = leases.begin(); it != leases.end(); ++it) {
+        if (it->id != id)
+            continue;
+        if (it->owner != &self) {
+            lua_pushboolean(vm, 0);
+            lua_pushliteral(vm, "lease_mismatch");
+            return 2;
+        }
+        vise::game::PropLeaseError err = vise::game::PropLeaseError::none;
+        if (!it->lease->renew(it->owner_token, it->lease->lease_id(), now_ms, ttl_ms, &err)) {
+            if (!it->lease->active())
+                leases.erase(it);
+            lua_pushboolean(vm, 0);
+            lua_pushstring(vm, prop_lease_error_name(err));
+            return 2;
+        }
+        lua_pushboolean(vm, 1);
+        return 1;
+    }
+    lua_pushboolean(vm, 0);
+    lua_pushliteral(vm, "not_found");
+    return 2;
+}
+
+int Script::physics_lease_release(lua_State* vm)
+{
+    auto& self = script(vm);
+    const double id_num = luaL_checknumber(vm, 1);
+    const bool delete_prop = !lua_isnoneornil(vm, 2) && lua_toboolean(vm, 2) != 0;
+    if (self.outside_tick() || !self.runtime_ || !std::isfinite(id_num) || id_num < 1.0) {
+        lua_pushnil(vm);
+        lua_pushliteral(vm, "invalid_arg");
+        return 2;
+    }
+    const auto id = static_cast<uint64_t>(id_num);
+    auto& leases = self.runtime_->physics_leases;
+    for (auto it = leases.begin(); it != leases.end(); ++it) {
+        if (it->id != id)
+            continue;
+        if (it->owner != &self) {
+            lua_pushnil(vm);
+            lua_pushliteral(vm, "lease_mismatch");
+            return 2;
+        }
+        const vise::game::PropReleaseReport report = it->lease->release(delete_prop);
+        leases.erase(it);
+        push_prop_release_report(vm, report);
+        return 1;
+    }
+    lua_pushnil(vm);
+    lua_pushliteral(vm, "not_found");
+    return 2;
+}
+
+int Script::physics_lease_status(lua_State* vm)
+{
+    auto& self = script(vm);
+    if (!self.runtime_) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const uint64_t now_ms = self.runtime_->runtime_now_ms();
+    const Runtime::PhysicsLeaseEntry* found = nullptr;
+    if (lua_type(vm, 1) == LUA_TNUMBER) {
+        const double id_num = lua_tonumber(vm, 1);
+        if (std::isfinite(id_num) && id_num >= 1.0) {
+            const auto id = static_cast<uint64_t>(id_num);
+            for (const auto& entry : self.runtime_->physics_leases) {
+                if (entry.id == id && entry.lease && entry.lease->active()) {
+                    found = &entry;
+                    break;
+                }
+            }
+        }
+    } else if (lua_type(vm, 1) == LUA_TSTRING) {
+        vise::NativeHandle entity{};
+        (void)read_entity_arg(vm, 1, entity);
+        for (const auto& entry : self.runtime_->physics_leases) {
+            if (entry.lease && entry.lease->active() &&
+                vise::game::handles_equal(entry.lease->entity(), entity)) {
+                found = &entry;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_createtable(vm, 0, 4);
+    lua_pushboolean(vm, 1);
+    lua_setfield(vm, -2, "active");
+    lua_pushnumber(vm, static_cast<double>(found->id));
+    lua_setfield(vm, -2, "lease_id");
+    lua_pushboolean(vm, found->owner == &self ? 1 : 0);
+    lua_setfield(vm, -2, "owned_by_self");
+    const uint64_t exp = found->lease->expires_ms();
+    const uint64_t rem = exp > now_ms ? (exp - now_ms) : 0u;
+    lua_pushnumber(vm, static_cast<double>(rem));
+    lua_setfield(vm, -2, "remaining_ms");
+    return 1;
 }
 
 const vise_shop_catalog_api_v1* Script::shop_api(lua_State* vm)

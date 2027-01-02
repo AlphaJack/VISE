@@ -9,6 +9,7 @@
 #include <vise/offline_core.hpp>
 #include <vise/text_labels.hpp>
 #include <vise.hpp>
+#include <vise_game.hpp>
 #include <vise_luau.h>
 #include <vise_story.hpp>
 
@@ -23239,6 +23240,320 @@ bool vehicle_boot_and_audio_tests()
     return true;
 }
 
+bool physics_tests()
+{
+    struct MockPhysicsWorld {
+        bool exists = true;
+        bool has_physics = true;
+        bool is_static = false;
+        bool is_in_air = false;
+        bool collision_disabled = false;
+        bool collision_loaded = true;
+        bool collided = false;
+        float pos[3] = {10.0f, 20.0f, 30.0f};
+        float rot[3] = {0.1f, 0.2f, 0.3f};
+        float vel[3] = {1.5f, -2.5f, 3.5f};
+        float ang[3] = {0.25f, -0.5f, 0.75f};
+        float cg[3] = {0.0f, 0.0f, 0.4f};
+        float mass = 18.0f;
+        uint32_t activate_calls = 0u;
+        uint32_t reset_calls = 0u;
+        uint32_t dynamic_calls = 0u;
+        uint32_t force_com_calls = 0u;
+        uint64_t last_force_com_pad = 0xDEADBEEFULL;
+        uint32_t delete_calls = 0u;
+        bool last_dynamic = true;
+    };
+
+    MockPhysicsWorld world{};
+    vise::core::NativeRegistry reg;
+
+    auto does_exist = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        const uint64_t lo = ctx.arg_u64(0u);
+        ctx.set_return_u64((w->exists && lo == 42u) ? 1u : 0u, 0u);
+        return VISE_OK;
+    };
+    auto has_phys = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        const uint64_t lo = ctx.arg_u64(0u);
+        ctx.set_return_u64((w->exists && w->has_physics && lo == 42u) ? 1u : 0u, 0u);
+        return VISE_OK;
+    };
+    auto get_coords = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        const uint32_t bx = std::bit_cast<uint32_t>(w->pos[0]);
+        const uint32_t by = std::bit_cast<uint32_t>(w->pos[1]);
+        const uint32_t bz = std::bit_cast<uint32_t>(w->pos[2]);
+        ctx.set_return_u64(static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u), 0u);
+        ctx.set_return_u64(static_cast<uint64_t>(bz), 1u);
+        return VISE_OK;
+    };
+    auto get_rot = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        const uint32_t bx = std::bit_cast<uint32_t>(w->rot[0]);
+        const uint32_t by = std::bit_cast<uint32_t>(w->rot[1]);
+        const uint32_t bz = std::bit_cast<uint32_t>(w->rot[2]);
+        ctx.set_return_u64(static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u), 0u);
+        ctx.set_return_u64(static_cast<uint64_t>(bz), 1u);
+        return VISE_OK;
+    };
+    auto get_vel = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        const uint32_t bx = std::bit_cast<uint32_t>(w->vel[0]);
+        const uint32_t by = std::bit_cast<uint32_t>(w->vel[1]);
+        const uint32_t bz = std::bit_cast<uint32_t>(w->vel[2]);
+        ctx.set_return_u64(static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u), 0u);
+        ctx.set_return_u64(static_cast<uint64_t>(bz), 1u);
+        return VISE_OK;
+    };
+    auto get_ang = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        const uint32_t bx = std::bit_cast<uint32_t>(w->ang[0]);
+        const uint32_t by = std::bit_cast<uint32_t>(w->ang[1]);
+        const uint32_t bz = std::bit_cast<uint32_t>(w->ang[2]);
+        ctx.set_return_u64(static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u), 0u);
+        ctx.set_return_u64(static_cast<uint64_t>(bz), 1u);
+        return VISE_OK;
+    };
+    auto get_cg = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        const uint32_t bx = std::bit_cast<uint32_t>(w->cg[0]);
+        const uint32_t by = std::bit_cast<uint32_t>(w->cg[1]);
+        const uint32_t bz = std::bit_cast<uint32_t>(w->cg[2]);
+        ctx.set_return_u64(static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u), 0u);
+        ctx.set_return_u64(static_cast<uint64_t>(bz), 1u);
+        return VISE_OK;
+    };
+    auto get_speed = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        const float s = std::sqrt(w->vel[0] * w->vel[0] + w->vel[1] * w->vel[1] + w->vel[2] * w->vel[2]);
+        ctx.set_return_f32(s, 0u);
+        return VISE_OK;
+    };
+    auto get_mass = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        const auto* w = static_cast<const MockPhysicsWorld*>(ud);
+        ctx.set_return_f32(w->mass, 0u);
+        return VISE_OK;
+    };
+    auto is_static = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockPhysicsWorld*>(ud)->is_static ? 1u : 0u, 0u);
+        return VISE_OK;
+    };
+    auto is_in_air = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockPhysicsWorld*>(ud)->is_in_air ? 1u : 0u, 0u);
+        return VISE_OK;
+    };
+    auto col_disabled = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockPhysicsWorld*>(ud)->collision_disabled ? 1u : 0u, 0u);
+        return VISE_OK;
+    };
+    auto col_loaded = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockPhysicsWorld*>(ud)->collision_loaded ? 1u : 0u, 0u);
+        return VISE_OK;
+    };
+    auto collided = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        ctx.set_return_u64(static_cast<const MockPhysicsWorld*>(ud)->collided ? 1u : 0u, 0u);
+        return VISE_OK;
+    };
+    auto activate = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockPhysicsWorld*>(ud)->activate_calls;
+        return VISE_OK;
+    };
+    auto reset_phys = [](void* ud, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        ++static_cast<MockPhysicsWorld*>(ud)->reset_calls;
+        return VISE_OK;
+    };
+    auto set_dynamic = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockPhysicsWorld*>(ud);
+        ++w->dynamic_calls;
+        w->last_dynamic = (ctx.arg_u64(2u) != 0u);
+        w->is_static = !w->last_dynamic;
+        return VISE_OK;
+    };
+    auto set_vel = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockPhysicsWorld*>(ud);
+        const uint64_t lo = ctx.arg_u64(2u);
+        const uint64_t hi = ctx.arg_u64(3u);
+        w->vel[0] = std::bit_cast<float>(static_cast<uint32_t>(lo & 0xFFFFFFFFu));
+        w->vel[1] = std::bit_cast<float>(static_cast<uint32_t>(lo >> 32u));
+        w->vel[2] = std::bit_cast<float>(static_cast<uint32_t>(hi & 0xFFFFFFFFu));
+        return VISE_OK;
+    };
+    auto set_ang = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockPhysicsWorld*>(ud);
+        const uint64_t lo = ctx.arg_u64(2u);
+        const uint64_t hi = ctx.arg_u64(3u);
+        w->ang[0] = std::bit_cast<float>(static_cast<uint32_t>(lo & 0xFFFFFFFFu));
+        w->ang[1] = std::bit_cast<float>(static_cast<uint32_t>(lo >> 32u));
+        w->ang[2] = std::bit_cast<float>(static_cast<uint32_t>(hi & 0xFFFFFFFFu));
+        return VISE_OK;
+    };
+    auto force_com = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockPhysicsWorld*>(ud);
+        ++w->force_com_calls;
+        w->last_force_com_pad = ctx.arg_u64(5u);
+        return VISE_OK;
+    };
+    auto set_collision = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockPhysicsWorld*>(ud);
+        w->collision_disabled = (ctx.arg_u64(2u) == 0u);
+        return VISE_OK;
+    };
+    auto freeze = [](void*, vise::core::NativeCallContext&) noexcept -> vise_status_t {
+        return VISE_OK;
+    };
+    auto delete_ent = [](void* ud, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+        auto* w = static_cast<MockPhysicsWorld*>(ud);
+        ++w->delete_calls;
+        const uint64_t ptr_val = ctx.arg_u64(0u);
+        if (ptr_val != 0u) {
+            auto* handle_ptr = reinterpret_cast<vise::NativeHandle*>(static_cast<uintptr_t>(ptr_val));
+            if (handle_ptr->lo == 42u) {
+                *handle_ptr = vise::NativeHandle{};
+                w->exists = false;
+            }
+        }
+        return VISE_OK;
+    };
+    using namespace vise::natives;
+    CHECK(reg.register_native(ENTITY::DOES_ENTITY_EXIST, does_exist, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::DOES_ENTITY_HAVE_PHYSICS, has_phys, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::GET_ENTITY_COORDS, get_coords, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::GET_ENTITY_ROTATION, get_rot, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::GET_ENTITY_VELOCITY, get_vel, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::GET_ENTITY_ROTATION_VELOCITY, get_ang, &world) == VISE_OK);
+    CHECK(reg.register_native(PHYSICS::GET_CGOFFSET, get_cg, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::GET_ENTITY_SPEED, get_speed, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::_GET_ENTITY_MASS, get_mass, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::IS_ENTITY_STATIC, is_static, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::IS_ENTITY_IN_AIR, is_in_air, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::GET_ENTITY_COLLISION_DISABLED, col_disabled, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY, col_loaded, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING, collided, &world) == VISE_OK);
+    CHECK(reg.register_native(PHYSICS::ACTIVATE_PHYSICS, activate, &world) == VISE_OK);
+    CHECK(reg.register_native(PHYSICS::_RESET_PHYSICS_FOR_ENTITY, reset_phys, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::SET_ENTITY_DYNAMIC, set_dynamic, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::SET_ENTITY_VELOCITY, set_vel, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::SET_ENTITY_ANGULAR_VELOCITY, set_ang, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS, force_com, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::SET_ENTITY_COLLISION, set_collision, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::FREEZE_ENTITY_POSITION, freeze, &world) == VISE_OK);
+    CHECK(reg.register_native(ENTITY::DELETE_ENTITY, delete_ent, &world) == VISE_OK);
+
+    TempDir dir("physics");
+    CHECK(!dir.path.empty());
+    CHECK(dir.write("owner.luau", R"(
+        local H = string.char(42,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0)
+        local GONE = string.char(99,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0)
+        local lease_id = nil
+        local step = 0
+        vise.on_tick(function()
+            step += 1
+            if step == 1 then
+                local snap = vise.physics.snapshot(H)
+                assert(snap.status == "ok" and snap.exists == true and snap.has_physics == true)
+                assert(math.abs(snap.pos.x - 10.0) < 1e-3)
+                assert(math.abs(snap.velocity.y - (-2.5)) < 1e-3)
+                assert(math.abs(snap.mass - 18.0) < 1e-3)
+
+                local gone = vise.physics.snapshot(GONE)
+                assert(gone.status == "absent" and gone.exists == false)
+
+                assert(vise.physics.apply_force_com(H, 1, 0, 5, 0, false, true, true) == true)
+                assert(vise.physics.set_velocity(H, 3, 4, 0) == true)
+
+                local id, err = vise.physics.lease_acquire(H, 5000, false)
+                assert(id ~= nil and err == nil)
+                lease_id = id
+                local st = vise.physics.lease_status(id)
+                assert(st ~= nil and st.active == true and st.owned_by_self == true)
+                vise.log("owner_acquired")
+            elseif step == 3 then
+                assert(vise.physics.lease_renew(lease_id, 5000) == true)
+                local report, err = vise.physics.lease_release(lease_id, true)
+                assert(report ~= nil and err == nil)
+                assert(report.released == true and report.prop_removed == true and report.verified_absent == true)
+                assert(vise.physics.lease_status(lease_id) == nil)
+                vise.log("owner_released")
+            end
+        end)
+    )"));
+    CHECK(dir.write("contender.luau", R"(
+        local H = string.char(42,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0)
+        local step = 0
+        vise.on_tick(function()
+            step += 1
+            if step == 2 then
+                local id, err = vise.physics.lease_acquire(H, 2000, false)
+                assert(id == nil and err == "already_held")
+                vise.log("contender_blocked")
+            end
+        end)
+    )"));
+
+    Host host;
+    host.core.set_native_registry(&reg);
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    // Two polls at 0.25s confirm initial directory snapshot and run tick 1.
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    // Subsequent ticks run steps 2 and 3.
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+    CHECK(host.core.dispatch(0.016) == VISE_OK);
+
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    bool saw_acq = false, saw_blk = false, saw_rel = false;
+    for (const auto& msg : host.logs.infos) {
+        if (msg == "owner_acquired") saw_acq = true;
+        if (msg == "contender_blocked") saw_blk = true;
+        if (msg == "owner_released") saw_rel = true;
+    }
+    CHECK(saw_acq && saw_blk && saw_rel);
+    CHECK(world.force_com_calls == 1u && world.last_force_com_pad == 0u);
+    CHECK(world.delete_calls == 1u && !world.exists);
+    host.plugin.stop();
+
+    // Verify automatic lease release + delete_on_release cleanup when a script unloads on tick.
+    world.exists = true;
+    world.delete_calls = 0u;
+    {
+        TempDir unload_dir("physics-unload");
+        CHECK(!unload_dir.path.empty());
+        CHECK(unload_dir.write("ephemeral.luau", R"(
+            local H = string.char(42,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0)
+            local held = false
+            vise.on_tick(function()
+                if not held then
+                    local id, err = vise.physics.lease_acquire(H, 5000, true)
+                    assert(id ~= nil and err == nil)
+                    held = true
+                    vise.log("unload_lease_held")
+                end
+            end)
+        )"));
+        Host unload_host;
+        unload_host.core.set_native_registry(&reg);
+        CHECK(unload_host.start());
+        CHECK(unload_host.watch(unload_dir.path) == VISE_OK);
+        CHECK(unload_host.core.dispatch(0.0) == VISE_OK);
+        CHECK(unload_host.core.dispatch(0.25) == VISE_OK);
+        CHECK(unload_host.logs.last_info() == "unload_lease_held");
+        CHECK(world.exists);
+        // Remove the script and poll twice so the watcher unloads it on the script tick thread.
+        std::error_code ec;
+        std::filesystem::remove(unload_dir.path / "ephemeral.luau", ec);
+        CHECK(!ec);
+        CHECK(unload_host.core.dispatch(0.25) == VISE_OK);
+        CHECK(unload_host.core.dispatch(0.25) == VISE_OK);
+        CHECK(world.delete_calls == 1u && !world.exists);
+        unload_host.plugin.stop();
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -23368,6 +23683,8 @@ int main(int argc, char** argv)
         return story_script_tests() ? 0 : 1;
     if (scenario == "vehicle_boot_and_audio")
         return vehicle_boot_and_audio_tests() ? 0 : 1;
+    if (scenario == "physics")
+        return physics_tests() ? 0 : 1;
     std::fputs(
         "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, modshop_and_durability, timecycle_weapon_tuning, story_script, or vehicle_boot_and_audio\n",
         stderr);
