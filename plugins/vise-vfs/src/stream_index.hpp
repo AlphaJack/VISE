@@ -403,6 +403,11 @@ struct StreamScanStats {
     std::vector<std::string> needs_sidecars;
     // `<file>.like` sidecars (stream_like.hpp), sorted. Not stream files.
     std::vector<std::string> like_sidecars;
+    // Loose `.awc` audio banks discovered in `mods/stream/` / `packages/*/stream/`.
+    // GTA VI 1.0.2.1 loads `.awc` banks through `fiDevice::GetDevice` -> `pgStreamer::Open`
+    // (RVA 0x02A89670) rather than `strPackfileManager::RegisterStreamingFile`, so these
+    // are routed to Layer 1 VFS instead of failing with streaming file type ID 0xFF.
+    std::unordered_map<std::string, std::string> awc_bank_overrides;
 };
 
 // The stock asset a new model takes its external texture list from (`<file>.like`).
@@ -1071,10 +1076,33 @@ public:
             });
 
             std::unordered_map<std::string, std::size_t> winners;
+            std::unordered_map<std::string, std::string> awc_winners;
             next_entries.reserve(scanned.size());
             winners.reserve(scanned.size());
             for (auto& row : scanned) {
                 auto& item = row.entry;
+                if (item.ext == "awc") {
+                    std::string leaf = item.stem;
+                    leaf.append(".awc");
+                    const auto existing = awc_winners.find(leaf);
+                    if (existing != awc_winners.end()) {
+                        ++stats.skipped_stem_collisions;
+                        if (stats.stem_collisions.size() < 32u) {
+                            std::string note;
+                            note.reserve(leaf.size() + existing->second.size() + item.local_utf8_path.size() + 24u);
+                            note.append(leaf);
+                            note.append(" kept '");
+                            note.append(existing->second);
+                            note.append("' skipped '");
+                            note.append(item.local_utf8_path);
+                            note.push_back('\'');
+                            stats.stem_collisions.push_back(std::move(note));
+                        }
+                        continue;
+                    }
+                    awc_winners.emplace(std::move(leaf), std::move(item.local_utf8_path));
+                    continue;
+                }
                 std::string ident = asset_of(item);
                 const auto found = winners.find(ident);
                 if (found != winners.end()) {
@@ -1100,6 +1128,7 @@ public:
                 stream_detail::add_bytes_saturating(stats.total_bytes, item.file_size);
                 next_entries.push_back(std::move(item));
             }
+            stats.awc_bank_overrides = std::move(awc_winners);
         }
 
         // Keep `entries_` sorted by `local_utf8_path` so pending map-types

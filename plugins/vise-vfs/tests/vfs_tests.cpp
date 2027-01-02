@@ -4910,6 +4910,178 @@ void test_audio_bank_stream_overrides_and_addons() {
           "addon/v10_custom.dat151 registered via localIdx==0x3FFFFF addon path");
 }
 
+void test_nested_speech_awc_loose_overrides_issue741() {
+    using namespace vise_vfs;
+
+    // 1. Nested .rpf directory segment normalization preserves leaf .rpf files.
+    std::string stripped;
+    std::string mount;
+    check(strip_nested_rpf_dir_segments(
+              "audio:/sfx/core.speech.player.rpf/w0140_walla_gps_01_ai_main_gi.awc", stripped, &mount) &&
+              stripped == "audio:/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc" &&
+              mount == "audio",
+          "strip_nested_rpf_dir_segments normalizes nested speech .rpf directory");
+    check(strip_nested_rpf_dir_segments(
+              "audio.rpf:/sfx/core.speech.player.rpf/w0140_walla_gps_01_ai_main_gi.awc", stripped, &mount) &&
+              stripped == "audio:/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc" &&
+              mount == "audio",
+          "strip_nested_rpf_dir_segments normalizes both audio.rpf mount and nested .rpf folder");
+    check(!strip_nested_rpf_dir_segments("g:/common.rpf", stripped, &mount),
+          "strip_nested_rpf_dir_segments does not touch whole-archive leaf .rpf overrides");
+    check(!strip_nested_rpf_dir_segments("audio:/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc",
+                                         stripped, &mount),
+          "strip_nested_rpf_dir_segments returns false when no .rpf directory segment is present");
+
+    // 2. virtual_awc_leaf matches virtual RAGE mounts only, rejecting single-letter drives.
+    check(virtual_awc_leaf("audio:/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc") ==
+              "w0140_walla_gps_01_ai_main_gi.awc",
+          "virtual_awc_leaf extracts lowercase bank leaf for audio:/ mount");
+    check(virtual_awc_leaf("dlc_mp:/sfx/custom/engine.awc") == "engine.awc",
+          "virtual_awc_leaf supports multi-char dlc virtual mounts");
+    check(virtual_awc_leaf("c:/mods/stream/w0140_walla_gps_01_ai_main_gi.awc").empty() &&
+              virtual_awc_leaf("g:/audio/w0140_walla_gps_01_ai_main_gi.awc").empty(),
+          "virtual_awc_leaf rejects single-letter Windows/Xbox drive paths");
+    check(virtual_awc_leaf("audio:/config/sounds.dat54.rel").empty(),
+          "virtual_awc_leaf ignores non-.awc files");
+
+    // 3. Filesystem scan: nested .rpf folder mirror + explicit precedence + stream .awc routing.
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "vise_vfs_issue741_nested_awc_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    const std::filesystem::path mods = root / "mods";
+    const std::filesystem::path stream = mods / "stream";
+    const std::filesystem::path pkg_overrides = root / "packages" / "gps_loc" / "overrides";
+    const std::filesystem::path pkg_stream = root / "packages" / "gps_loc" / "stream";
+
+    auto write_dummy = [](const std::filesystem::path& p, const char* bytes) {
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(bytes, static_cast<std::streamsize>(std::strlen(bytes)));
+    };
+
+    // Case A: mirrored nested .rpf folder in mods/ + whole-archive g/common.rpf.
+    const std::filesystem::path rpf_mirror_awc =
+        mods / "audio" / "sfx" / "core.speech.player.rpf" / "w0140_walla_gps_01_ai_main_gi.awc";
+    const std::filesystem::path common_rpf = mods / "g" / "common.rpf";
+    write_dummy(rpf_mirror_awc, "ADAT_MIRROR");
+    write_dummy(common_rpf, "9FPR_TEST");
+
+    // Case B: loose .awc placed in mods/stream/ (exact #741 user workflow) + a regular .zdr stream file.
+    const std::filesystem::path stream_gps_awc = stream / "w0140_walla_gps_02_ai_main_gi.awc";
+    const std::filesystem::path stream_dup_awc = stream / "w0140_walla_gps_01_ai_main_gi.awc";
+    const std::filesystem::path pkg_stream_awc = pkg_stream / "w0140_walla_gps_02_ai_main_gi.awc";
+    const std::filesystem::path pkg_stream_only_awc = pkg_stream / "w0140_walla_gps_03_ai_main_gi.awc";
+    const std::filesystem::path stream_zdr = stream / "custom_prop.zdr";
+    write_dummy(stream_gps_awc, "ADAT_STREAM_LOOSE");
+    write_dummy(stream_dup_awc, "ADAT_STREAM_DUP");
+    write_dummy(pkg_stream_awc, "ADAT_STREAM_PKG_LOSER");
+    write_dummy(pkg_stream_only_awc, "ADAT_STREAM_PKG_ONLY");
+    write_dummy(stream_zdr, "RSC8_FAKE");
+
+    VfsIndex vfs;
+    const auto l1 = vfs.scan(mods, 65536u, true, {pkg_overrides});
+    check(l1.file_count == 2u, "L1 scan indexed mirrored nested .rpf awc and g/common.rpf");
+
+    std::string resolved;
+    check(vfs.resolve("AUDIO:\\Sfx\\CORE.SPEECH.PLAYER\\W0140_WALLA_GPS_01_AI_MAIN_GI.AWC", resolved) &&
+              resolved.find("core.speech.player.rpf") != std::string::npos,
+          "nested .rpf folder mirror resolves live audio:/sfx/<pack>/<bank>.awc path");
+    check(vfs.resolve("g:/common.rpf", resolved) && resolved.ends_with("common.rpf"),
+          "whole-archive g:/common.rpf override remains intact");
+
+    // Explicit non-.rpf folder beats .rpf folder mirror in the same root.
+    const std::filesystem::path explicit_awc =
+        mods / "audio" / "sfx" / "core.speech.player" / "w0140_walla_gps_01_ai_main_gi.awc";
+    write_dummy(explicit_awc, "ADAT_EXPLICIT");
+    (void)vfs.scan(mods, 65536u, true, {pkg_overrides});
+    check(vfs.resolve("audio:/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc", resolved) &&
+              resolved.find("core.speech.player.rpf") == std::string::npos,
+          "explicit non-.rpf audio folder wins over .rpf folder mirror");
+
+    // StreamIndex::scan routes .awc files out of Layer 2 streaming entries into awc_bank_overrides.
+    StreamIndex stream_idx;
+    const auto s_stats = stream_idx.scan(stream, 65536u, {pkg_stream});
+    check(s_stats.file_count == 1u,
+          "StreamIndex::scan keeps non-.awc streaming files and does not emit .awc to Layer 2 RawStreamer");
+    check(s_stats.awc_bank_overrides.size() == 3u,
+          "StreamIndex::scan routes 3 deduplicated loose .awc banks from mods/stream and packages/*/stream");
+    check(s_stats.skipped_stem_collisions == 1u,
+          "StreamIndex::scan deduplicates colliding .awc bank between mods/stream and package stream");
+    check(s_stats.awc_bank_overrides.at("w0140_walla_gps_02_ai_main_gi.awc").find("packages") == std::string::npos,
+          "loose mods/stream .awc wins over package stream .awc");
+
+    vfs.set_awc_bank_overrides(s_stats.awc_bank_overrides);
+    check(vfs.awc_bank_count() == 3u && vfs.has_active_overrides(),
+          "VfsIndex publishes routed stream .awc bank overrides");
+
+    // Exact Layer 1 path (explicit_awc) still wins over mods/stream/ basename match (stream_dup_awc).
+    check(vfs.resolve("audio:/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc", resolved) &&
+              resolved.find("stream") == std::string::npos,
+          "exact Layer 1 audio override wins over mods/stream/ basename .awc");
+
+    // Basename .awc from mods/stream/ resolves live audio:/sfx/core.speech.player/... lookup!
+    check(vfs.has_override("audio:/sfx/core.speech.player/w0140_walla_gps_02_ai_main_gi.awc", true) &&
+              vfs.resolve("AUDIO:/SFX/CORE.SPEECH.PLAYER/W0140_WALLA_GPS_02_AI_MAIN_GI.AWC", resolved) &&
+              resolved.find("w0140_walla_gps_02_ai_main_gi.awc") != std::string::npos,
+          "mods/stream/ loose .awc resolves nested speech bank via Layer 1 fiDevice::GetDevice");
+    check(vfs.resolve("audio:/sfx/core.speech.player/w0140_walla_gps_03_ai_main_gi.awc", resolved) &&
+              resolved.find("gps_loc") != std::string::npos,
+          "packages/<id>/stream/ loose .awc resolves nested speech bank via Layer 1");
+    check(!vfs.has_override("C:/mods/stream/w0140_walla_gps_02_ai_main_gi.awc", false),
+          "routed .awc basename fallback never matches single-letter drive paths");
+
+    // Toggling stream overrides off pauses routed mods/stream/*.awc while keeping Layer 1 mods/audio/* active.
+    vfs.set_awc_overrides_enabled(false);
+    check(!vfs.has_override("audio:/sfx/core.speech.player/w0140_walla_gps_02_ai_main_gi.awc", false),
+          "disabling stream overrides pauses routed mods/stream/*.awc");
+    check(vfs.has_override("audio:/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc", false),
+          "disabling stream overrides keeps explicit Layer 1 mods/audio/* overrides active");
+    vfs.set_awc_overrides_enabled(true);
+
+    // 4. Verify LooseFileDevice rewrites OpenBulk / GetAttributes / FixRelativeName for nested speech AWC.
+    g_mock = {};
+    std::array<void*, kFiDeviceVtableSlotCount> local_vt{};
+    local_vt.fill(reinterpret_cast<void*>(&mock_stub_slot));
+    local_vt[fi_slot::kOpenEx]          = reinterpret_cast<void*>(&mock_open_ex);
+    local_vt[fi_slot::kOpenBulk]        = reinterpret_cast<void*>(&mock_open_bulk);
+    local_vt[fi_slot::kGetFileSize]     = reinterpret_cast<void*>(&mock_get_file_size);
+    local_vt[fi_slot::kFixRelativeName] = reinterpret_cast<void*>(&mock_fix_relative_name);
+    local_vt[fi_slot::kGetAttributes]   = reinterpret_cast<void*>(&mock_get_attributes);
+    local_vt[fi_slot::kGetDebugName]    = reinterpret_cast<void*>(&mock_debug_name);
+
+    FiDeviceObject mock_local{local_vt.data()};
+    LooseFileDevice loose;
+    check(loose.bind(&mock_local, &vfs), "bind LooseFileDevice for nested AWC test");
+    FiDeviceObject* dev = loose.as_device();
+    using GetAttrFn = uint32_t (*)(FiDeviceObject*, const char*);
+    using OpenBulkFn = uint64_t (*)(FiDeviceObject*, const char*, uint64_t*);
+    using FixRelFn = const char* (*)(FiDeviceObject*, char*, int32_t, const char*);
+    auto fn_attr = reinterpret_cast<GetAttrFn>(dev->vtable[fi_slot::kGetAttributes]);
+    auto fn_open_bulk = reinterpret_cast<OpenBulkFn>(dev->vtable[fi_slot::kOpenBulk]);
+    auto fn_fix_rel = reinterpret_cast<FixRelFn>(dev->vtable[fi_slot::kFixRelativeName]);
+
+    const char* speech_vfs = "audio:/sfx/core.speech.player/w0140_walla_gps_02_ai_main_gi.awc";
+    check(fn_attr(dev, speech_vfs) == 0x20u &&
+              g_mock.last_attr_path.find("w0140_walla_gps_02_ai_main_gi.awc") != std::string::npos &&
+              g_mock.last_attr_path.find("audio:") == std::string::npos,
+          "LooseFileDevice::GetAttributes rewrites nested speech AWC to loose disk path");
+    uint64_t out_ptr = 99u;
+    check(fn_open_bulk(dev, speech_vfs, &out_ptr) == 0x5678u &&
+              g_mock.last_bulk_path.find("w0140_walla_gps_02_ai_main_gi.awc") != std::string::npos,
+          "LooseFileDevice::OpenBulk rewrites nested speech AWC to loose disk path");
+    char fixed_buf[260]{};
+    const char* fixed = fn_fix_rel(dev, fixed_buf, static_cast<int32_t>(sizeof(fixed_buf)), speech_vfs);
+    check(fixed == fixed_buf &&
+              std::string_view(fixed_buf).find("w0140_walla_gps_02_ai_main_gi.awc") != std::string_view::npos &&
+              std::string_view(fixed_buf).find("audio:") == std::string_view::npos,
+          "LooseFileDevice::FixRelativeName rewrites nested speech AWC for RawStreamer::GetEntryIndex");
+    check(loose.unbind(), "unbind LooseFileDevice cleanly after nested AWC test");
+
+    std::filesystem::remove_all(root, ec);
+}
+
 } // namespace
 
 #if defined(_WIN32)
@@ -5914,6 +6086,7 @@ int main() {
     test_stream_path_and_map_guardrails();
     test_streaming_pool_headroom();
     test_audio_bank_stream_overrides_and_addons();
+    test_nested_speech_awc_loose_overrides_issue741();
     test_attach_retry();
     test_scarlett_loader_module_preference();
 #if defined(_WIN32)

@@ -238,10 +238,23 @@ int main(int argc, char** argv) {
         GetProcAddress(mod, "vise_plugin_init"));
     auto shutdown = reinterpret_cast<vise_plugin_shutdown_fn>(
         GetProcAddress(mod, "vise_plugin_shutdown"));
+    auto start_early = reinterpret_cast<vise_plugin_start_early_fn>(
+        GetProcAddress(mod, "vise_plugin_start_early"));
     if (entry == nullptr || shutdown == nullptr) {
         FreeLibrary(mod);
         return fail("missing vise_plugin_init or vise_plugin_shutdown export");
     }
+    if (start_early == nullptr) {
+        FreeLibrary(mod);
+        return fail("missing vise_plugin_start_early export (#779)");
+    }
+
+    // Exercise vise_plugin_start_early safely before vise_plugin_init (null and zero-base
+    // inputs must no-op cleanly and leave startup ABI in VISE_VFS_NO_RUNTIME).
+    start_early(nullptr);
+    vise_target_image_info_v1 dummy_image{};
+    dummy_image.size = sizeof(dummy_image);
+    start_early(&dummy_image);
 
     auto ready = reinterpret_cast<vise_vfs_filesystem_ready_fn>(
         GetProcAddress(mod, "vise_vfs_on_filesystem_ready_v1"));

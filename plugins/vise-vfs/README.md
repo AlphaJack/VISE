@@ -12,11 +12,27 @@ Place loose data/config/archive override files under `mods/<mount>/<subpath>` ne
 | :--- | :--- |
 | `mods/common/data/handling.meta` | `common:/data/handling.meta` |
 | `mods/common/data/levels/americas/dlclist.xml` | `common:/data/levels/americas/dlclist.xml` |
+| `mods/audio/config/sounds.dat54.rel` | `audio:/config/sounds.dat54.rel` (hooked early via `vise_plugin_start_early`) |
+| `mods/audio/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc` | `audio:/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc` (nested speech AWC bank) |
 | `mods/platform/data/events.ymt` | `platform:/data/events.ymt` |
 | `mods/update/x64/dlcpacks/...` | `update:/x64/dlcpacks/...` |
 | `mods/g/common.rpf` | `g:/common.rpf` |
 
 Lookups are case-insensitive and slash-agnostic (`/` and `\` are equivalent). Files placed directly at `mods/<file>` (such as `mods/README.txt`) are ignored. Symlinks and `..` traversal segments are rejected for safety.
+
+#### Nested Audio Banks (`.awc`) & Early Startup Overrides (`audio:/config/*.rel`)
+
+GTA VI `1.0.2.1` mounts `audio.rpf` at `audio:/`, reads `audio:/config/packlist_rel.txt` at startup, and mounts each nested `audio:/sfx/<pack>.rpf` archive at `audio:/sfx/<pack>/` (without the `.rpf` suffix). Audio banks (`.awc`) are opened through `fiDevice::GetDevice` -> `pgStreamer::Open` (`RVA 0x02A89670`) rather than `strPackfileManager::RegisterStreamingFile`, so they are served by Layer 1 VFS instead of Layer 2 streaming type IDs.
+
+You can override any nested `.awc` bank (such as `audio.rpf/sfx/core.speech.player.rpf/w0140_walla_gps_01_ai_main_gi.awc`) without rebuilding `audio.rpf` in any of three ways:
+1. **Canonical Layer 1 virtual path (recommended, highest precedence):**
+   `mods/audio/sfx/core.speech.player/w0140_walla_gps_01_ai_main_gi.awc` (or `packages/<id>/overrides/audio/sfx/core.speech.player/...`)
+2. **Archive-mirrored nested `.rpf` folder path:**
+   `mods/audio/sfx/core.speech.player.rpf/w0140_walla_gps_01_ai_main_gi.awc` (or `mods/audio.rpf/sfx/core.speech.player.rpf/...`) — trailing `.rpf` suffixes on mount and directory segments are automatically normalized to the live virtual mount path while keeping whole-archive file overrides like `mods/g/common.rpf` untouched.
+3. **Basename drop-in under `mods/stream/` (or `packages/<id>/stream/`):**
+   `mods/stream/w0140_walla_gps_01_ai_main_gi.awc` — `.awc` files scanned from `mods/stream/` and package `stream/` folders are automatically routed to Layer 1 VFS and matched by lowercase bank filename on virtual mounts (such as `audio:/sfx/...`), avoiding `unknown RAGE streaming file type ID (0xFF)` errors. Exact Layer 1 paths always win over basename drop-ins.
+
+`vise-vfs.asi` also exports `vise_plugin_start_early` so the Layer 1 `overrides/` index and `fiDevice::GetDevice` hook go in as soon as VISE matches the game image (before `vise_plugin_init`), ensuring very early reads such as `audio:/config/*.rel` see loose overrides even on runners without the filesystem-ready barrier.
 
 ### Layer 2: Single-File Streaming Overrides & Add-Ons (`mods/stream/`)
 
@@ -398,6 +414,7 @@ When `vise-menu.asi` is loaded, `vise-vfs.asi` automatically registers a **VFS L
 ## How It Works (Zero Static Patching)
 
 - **Layer 1 (`fiDevice` VFS):**
+  - Exports `vise_plugin_start_early` so Layer 1 overrides (`mods/` and `packages/<id>/overrides/`) are indexed and the `fiDevice::GetDevice` hook installs before the game reads early startup files (such as `audio:/config/*.rel`), handing off the live runtime seamlessly to `vise_plugin_init`.
   - Validates the GTA VI `1.0.2.1` (`game_scarlett_master.exe`) PE64 image fingerprint, `rage::fiDevice::GetDevice` thunk prologue (`RVA 0x00968480`), and `rage::fiDeviceLocal::sm_Instance` (`RVA 0x078F5EB0`).
   - Pre-indexes `mods/` into an `O(1)` thread-safe hash map so non-overridden files incur zero disk I/O.
   - Clones `fiDeviceLocal`'s 81-slot vtable (`RVA 0x062FDAE0`), overriding the 17 path-taking methods (`OpenEx`, `OpenBulk`, `CreateBulk`, `CreateEx`, `Delete`, `Rename`, `MakeDirectory`, `UnmakeDirectory`, `GetDiskFreeSpace`, `GetFileSize`, `GetFileTime`, `SetFileTime`, `FindFileBeginEx`, `FindFileBegin`, `FixRelativeName`, `GetAttributes`, `SetAttributes`) plus `GetDebugName`, while inheriting all 63 handle/async/DirectStorage methods verbatim.

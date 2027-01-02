@@ -99,6 +99,7 @@ struct ScanStats {
     std::size_t skipped_invalid_paths = 0u;
     std::size_t skipped_rpf_files = 0u;
     std::size_t skipped_case_collisions = 0u;
+    std::size_t awc_bank_count = 0u;
     std::uintmax_t total_bytes = 0u;
     bool root_exists = false;
     bool hit_file_limit = false;
@@ -326,6 +327,103 @@ inline bool is_rpf_extension(std::string_view vfs_key) noexcept {
            vfs_detail::to_lower_ascii_char(vfs_key[n - 1u]) == 'f';
 }
 
+inline bool is_awc_extension(std::string_view vfs_key) noexcept {
+    if (vfs_key.size() < 5u) {
+        return false;
+    }
+    const std::size_t n = vfs_key.size();
+    return vfs_key[n - 4u] == '.' &&
+           vfs_detail::to_lower_ascii_char(vfs_key[n - 3u]) == 'a' &&
+           vfs_detail::to_lower_ascii_char(vfs_key[n - 2u]) == 'w' &&
+           vfs_detail::to_lower_ascii_char(vfs_key[n - 1u]) == 'c';
+}
+
+// Strips trailing ".rpf" suffixes from directory/mount segments of a normalized
+// VFS key (e.g. "audio.rpf:/sfx/core.speech.player.rpf/bank.awc" ->
+// "audio:/sfx/core.speech.player/bank.awc") while leaving the leaf filename
+// untouched (so "g:/common.rpf" is not modified). Returns true only if at least
+// one directory or mount segment was stripped.
+inline bool strip_nested_rpf_dir_segments(std::string_view normalized_key,
+                                          std::string& out_stripped,
+                                          std::string* out_mount = nullptr) {
+    out_stripped.clear();
+    if (out_mount != nullptr) {
+        out_mount->clear();
+    }
+    const std::size_t colon = normalized_key.find(":/");
+    if (colon == std::string_view::npos || colon == 0u || colon + 2u >= normalized_key.size()) {
+        return false;
+    }
+    std::string_view mount = normalized_key.substr(0u, colon);
+    bool changed = false;
+    if (mount.size() > 4u && is_rpf_extension(mount)) {
+        mount.remove_suffix(4u);
+        changed = true;
+    }
+
+    const std::string_view rest = normalized_key.substr(colon + 2u);
+    const std::size_t last_slash = rest.rfind('/');
+    if (last_slash == std::string_view::npos) {
+        if (!changed) {
+            return false;
+        }
+        out_stripped.reserve(mount.size() + 2u + rest.size());
+        out_stripped.append(mount);
+        out_stripped.append(":/");
+        out_stripped.append(rest);
+        if (out_mount != nullptr) {
+            out_mount->assign(mount);
+        }
+        return true;
+    }
+
+    out_stripped.reserve(normalized_key.size());
+    out_stripped.append(mount);
+    out_stripped.append(":/");
+
+    std::size_t pos = 0u;
+    while (pos < last_slash) {
+        std::size_t next = rest.find('/', pos);
+        if (next == std::string_view::npos || next > last_slash) {
+            next = last_slash;
+        }
+        std::string_view seg = rest.substr(pos, next - pos);
+        if (seg.size() > 4u && is_rpf_extension(seg)) {
+            seg.remove_suffix(4u);
+            changed = true;
+        }
+        out_stripped.append(seg);
+        out_stripped.push_back('/');
+        pos = next + 1u;
+    }
+    out_stripped.append(rest.substr(last_slash + 1u));
+    if (!changed) {
+        out_stripped.clear();
+        return false;
+    }
+    if (out_mount != nullptr) {
+        out_mount->assign(mount);
+    }
+    return true;
+}
+
+// Returns the lowercase leaf filename (e.g. "w0140_walla_gps_01_ai_main_gi.awc")
+// when `normalized_key` is a virtual RAGE mount lookup (multi-character mount
+// prefix so single-letter Windows/Xbox drives like c:/ or g:/ never match)
+// targeting an `.awc` audio bank.
+[[nodiscard]] inline std::string_view virtual_awc_leaf(std::string_view normalized_key) noexcept {
+    const std::size_t colon = normalized_key.find(":/");
+    if (colon == std::string_view::npos || colon < 2u || !is_awc_extension(normalized_key)) {
+        return {};
+    }
+    const std::size_t slash = normalized_key.rfind('/');
+    if (slash == std::string_view::npos || slash + 1u >= normalized_key.size()) {
+        return {};
+    }
+    const std::string_view leaf = normalized_key.substr(slash + 1u);
+    return leaf.size() > 4u ? leaf : std::string_view{};
+}
+
 class VfsIndex {
 public:
     VfsIndex() = default;
@@ -371,6 +469,7 @@ public:
             std::string utf8_local;
             std::uintmax_t file_size = 0u;
             std::size_t root_order = 0u;
+            bool nested_rpf_alias = false;
         };
         std::vector<ScannedFile> candidates;
         std::unordered_map<std::string, std::string> next_map;
@@ -490,12 +589,21 @@ public:
                     const auto fsize = entry.file_size(size_ec);
                     const std::uintmax_t valid_size = size_ec ? 0u : fsize;
 
+                    std::string stripped_key;
+                    std::string stripped_mount;
+                    const bool has_rpf_dir = strip_nested_rpf_dir_segments(key, stripped_key, &stripped_mount);
+                    if (has_rpf_dir) {
+                        key = std::move(stripped_key);
+                        mount = std::move(stripped_mount);
+                    }
+
                     candidates.push_back(ScannedFile{
                         std::move(key),
                         std::move(mount),
                         std::move(utf8_local),
                         valid_size,
                         root_order,
+                        has_rpf_dir,
                     });
                 }
 
@@ -516,18 +624,23 @@ public:
             std::unique_lock lock(mutex_);
             overrides_.clear();
             loose_bases_.clear();
-            has_overrides_.store(false, std::memory_order_release);
+            stats.awc_bank_count = awc_overrides_.size();
+            has_overrides_.store(!awc_overrides_.empty(), std::memory_order_release);
             last_stats_ = stats;
             mods_root_ = primary_root;
             return stats;
         }
 
         // Deterministic ordering: loose `mods/` wins over packages, earlier packages
-        // win over later packages, and lexicographically first path breaks ties inside a root.
+        // win over later packages, explicit virtual paths win over `.rpf`-folder
+        // mirrors at the same precedence level, and lexicographically first path breaks ties.
         std::sort(candidates.begin(), candidates.end(),
                   [](const ScannedFile& a, const ScannedFile& b) {
                       if (a.root_order != b.root_order) {
                           return a.root_order < b.root_order;
+                      }
+                      if (a.nested_rpf_alias != b.nested_rpf_alias) {
+                          return !a.nested_rpf_alias;
                       }
                       return a.utf8_local < b.utf8_local;
                   });
@@ -570,11 +683,52 @@ public:
             std::unique_lock lock(mutex_);
             overrides_ = std::move(next_map);
             loose_bases_ = std::move(loose_next);
-            has_overrides_.store(!overrides_.empty(), std::memory_order_release);
+            stats.awc_bank_count = awc_overrides_.size();
+            has_overrides_.store(!overrides_.empty() || !awc_overrides_.empty(), std::memory_order_release);
             last_stats_ = stats;
             mods_root_ = primary_root;
         }
         return stats;
+    }
+
+    // Publishes loose `.awc` audio bank basename overrides discovered in
+    // `mods/stream/` and `packages/<id>/stream/` (keyed by lowercase `<stem>.awc`).
+    // Exact Layer 1 virtual path overrides in `overrides_` always take precedence.
+    void set_awc_bank_overrides(std::unordered_map<std::string, std::string> banks) {
+        std::unordered_map<std::string, std::string> cleaned;
+        cleaned.reserve(banks.size());
+        for (auto& [raw_leaf, local_path] : banks) {
+            if (raw_leaf.size() <= 4u || raw_leaf.find_first_of("/\\:") != std::string::npos ||
+                !is_awc_extension(raw_leaf) || local_path.empty() ||
+                local_path.size() > kRageLocalMaxPathBytes ||
+                vfs_detail::has_control_chars(local_path) ||
+                vfs_detail::has_parent_traversal_segment(local_path)) {
+                continue;
+            }
+            std::string lower_leaf;
+            lower_leaf.reserve(raw_leaf.size());
+            for (const char ch : raw_leaf) {
+                lower_leaf.push_back(vfs_detail::to_lower_ascii_char(ch));
+            }
+            cleaned.emplace(std::move(lower_leaf), std::move(local_path));
+        }
+        std::unique_lock lock(mutex_);
+        awc_overrides_ = std::move(cleaned);
+        last_stats_.awc_bank_count = awc_overrides_.size();
+        has_overrides_.store(!overrides_.empty() || !awc_overrides_.empty(), std::memory_order_release);
+    }
+
+    void set_awc_overrides_enabled(bool enabled) noexcept {
+        awc_enabled_.store(enabled, std::memory_order_release);
+    }
+
+    [[nodiscard]] bool awc_overrides_enabled() const noexcept {
+        return awc_enabled_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::size_t awc_bank_count() const {
+        std::shared_lock lock(mutex_);
+        return awc_overrides_.size();
     }
 
     // Registers a single synthetic mapping (useful for unit tests and tools).
@@ -647,10 +801,15 @@ public:
             return false;
         }
         std::shared_lock lock(mutex_);
-        if (overrides_.empty()) {
-            return false;
+        bool found = !overrides_.empty() && (overrides_.find(scratch_key) != overrides_.end());
+        if (!found && !awc_overrides_.empty() && awc_enabled_.load(std::memory_order_acquire)) {
+            const std::string_view leaf = virtual_awc_leaf(scratch_key);
+            if (!leaf.empty()) {
+                thread_local std::string awc_key;
+                awc_key.assign(leaf.data(), leaf.size());
+                found = (awc_overrides_.find(awc_key) != awc_overrides_.end());
+            }
         }
-        const bool found = (overrides_.find(scratch_key) != overrides_.end());
         if (found && count_lookup) {
             redirect_hits_.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -670,11 +829,23 @@ public:
         }
         std::shared_lock lock(mutex_);
         const auto it = overrides_.find(scratch_key);
-        if (it == overrides_.end()) {
-            return false;
+        if (it != overrides_.end()) {
+            out_local_path = it->second;
+            return true;
         }
-        out_local_path = it->second;
-        return true;
+        if (!awc_overrides_.empty() && awc_enabled_.load(std::memory_order_acquire)) {
+            const std::string_view leaf = virtual_awc_leaf(scratch_key);
+            if (!leaf.empty()) {
+                thread_local std::string awc_key;
+                awc_key.assign(leaf.data(), leaf.size());
+                const auto awc_it = awc_overrides_.find(awc_key);
+                if (awc_it != awc_overrides_.end()) {
+                    out_local_path = awc_it->second;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] ScanStats stats() const {
@@ -689,16 +860,18 @@ public:
 
     [[nodiscard]] std::size_t size() const {
         std::shared_lock lock(mutex_);
-        return overrides_.size();
+        return overrides_.size() + awc_overrides_.size();
     }
 
 private:
     mutable std::shared_mutex mutex_{};
     std::unordered_map<std::string, std::string> overrides_{};
     std::unordered_map<std::string, std::string> loose_bases_{};
+    std::unordered_map<std::string, std::string> awc_overrides_{};
     ScanStats last_stats_{};
     std::filesystem::path mods_root_{};
     std::atomic<bool> enabled_{true};
+    std::atomic<bool> awc_enabled_{true};
     std::atomic<bool> has_overrides_{false};
     mutable std::atomic<uint64_t> lookups_total_{0u};
     mutable std::atomic<uint64_t> redirect_hits_{0u};
