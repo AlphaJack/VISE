@@ -1889,6 +1889,23 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string
     return e < it->second.fields.size() && it->second.fields[e][2] == kTypeStruct && it->second.fields[e][3] == element;
 }
 
+// `type` has exactly one field at `offset` of the type word `kind` (offset 0 too, unlike field_at).
+[[nodiscard]] inline bool has_scalar(const Schemas& s, std::uint32_t type, std::size_t offset, std::uint32_t kind) {
+    const auto it = s.find(type);
+    if (it == s.end()) {
+        return false;
+    }
+    std::size_t at = 0u;
+    std::size_t of_kind = 0u;
+    for (const auto& f : it->second.fields) {
+        if (f[0] != 0x100u && f[1] == offset) {
+            ++at;
+            of_kind += f[2] == kind ? 1u : 0u;
+        }
+    }
+    return at == 1u && of_kind == 1u;
+}
+
 // The register has the rows and fields an own body copies and rewrites, where it does.
 inline void check_body_layout(const Schemas& s) {
     const auto sized = [&s](std::uint32_t type, std::size_t size) {
@@ -1902,7 +1919,8 @@ inline void check_body_layout(const Schemas& s) {
                     has_fields(s, kGroup, {{kGroupParts, kTypeArray}}) &&
                     has_fields(s, kAppearance, {{kAppearanceParts, kTypeArray}}) &&
                     has_struct_array(s, kPreset, kPresetChoices, kChoice) &&
-                    has_struct_array(s, kChoice, kChoiceWeights, kWeight);
+                    has_struct_array(s, kChoice, kChoiceWeights, kWeight) && has_scalar(s, kChoice, 0u, kTypeHash) &&
+                    has_scalar(s, kWeight, 0u, kTypeHash) && has_scalar(s, kWeight, 4u, kTypeF32);
     ensure(ok, "the register's body rows are laid out otherwise (another game version?)");
 }
 
@@ -2231,11 +2249,14 @@ struct BodyPlan {
         taken.insert(u32(d, p + kPresetFamily));
     }
     if (body) {
-        const auto add_keys = [&taken](View x, const std::vector<Row>& xr, const Schemas& xs) {
+        // The keys of every visual and part are taken; a visual drawing `as` refuses the body.
+        const auto add_keys = [&taken, as_id](View x, const std::vector<Row>& xr, const Schemas& xs) {
             for (const std::uint32_t type : {kVisual, kPart}) {
                 if (xs.contains(type)) {
                     for (const std::size_t row : rows_of(x, xr, xs, type)) {
                         taken.insert(u32(x, row + kKey));
+                        ensure(type != kVisual || u64(x, row + kVisualModel) != as_id,
+                               "the register has a body visual of that name already");
                     }
                 }
             }

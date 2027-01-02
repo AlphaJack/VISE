@@ -1090,41 +1090,53 @@ void test_register_clone_body() {
     const auto pick = [](std::uint32_t part_key, std::uint32_t weight) {
         return std::vector<std::pair<std::uint32_t, std::uint32_t>>{{part_key, weight}};
     };
-    std::size_t bodies = 0u;
+    // The copies of B1 (three choices), B3 (the body only) and B2 (the roof only).
+    std::optional<std::uint32_t> b1;
+    std::optional<std::uint32_t> b2;
+    std::optional<std::uint32_t> b3;
     for (const auto& [k, p] : presets) {
-        const std::uint32_t n = get32(merged, p + 52u);
-        if (n == 3u) {
-            ++bodies;
-            check(get32(merged, p + 124u) == k, "B1's copy is its own parent");
-            check(weights_of(merged, p, 0u) == pick(*part, full), "B1's body choice names the new part");
-            check(weights_of(merged, p, 1u) == pick(null, full), "B1's roof choice (only cleared parts) is nothing");
-            check(weights_of(merged, p, 2u) == pick(null, full), "B1's plate choice (a cleared slot) is nothing");
+        if (get32(merged, p + 52u) == 3u) {
+            b1 = k;
         } else if (weights_of(merged, p, 0u) == pick(*part, full)) {
-            ++bodies;
-            check(presets.count(get32(merged, p + 124u)) == 1u && get32(merged, p + 124u) != k,
-                  "B3's copy names B2's copy as its parent");
-        } else {
-            check(weights_of(merged, p, 0u) == pick(kP2, full), "B2's copy, kept as B3's parent, unchanged");
+            b3 = k;
+        } else if (weights_of(merged, p, 0u) == pick(kP2, full)) {
+            b2 = k;
         }
     }
-    check(bodies == 2u, "two presets choose the new body part");
-    // The donor is left as it was.
-    for (const std::size_t p : rows_of(merged, tmg::reg::kPreset, 240u)) {
-        if (get32(merged, p + 8u) == 0xB0000001u) {
-            check(weights_of(merged, p, 0u) == pick(kP1, full) && weights_of(merged, p, 2u) == pick(kP3, full),
-                  "the donor's preset still chooses its own body part and plate");
-        }
+    check(b1 && b2 && b3, "the copies of B1, B2 (unchanged) and B3");
+    if (!b1 || !b2 || !b3) {
+        return;
     }
-    for (const std::size_t a : rows_of(merged, tmg::reg::kAppearance, 144u)) {
-        if (get32(merged, a + 8u) == 0xA0000001u) {
-            check(keys_at(merged, a + 32u) == std::vector<std::uint32_t>{kP1, kP3}, "the donor's appearance unchanged");
+    const std::size_t p1 = presets[*b1];
+    check(get32(merged, p1 + 124u) == *b1, "B1's copy is its own parent");
+    check(weights_of(merged, p1, 0u) == pick(*part, full), "B1's body choice names the new part");
+    check(weights_of(merged, p1, 1u) == pick(null, full), "B1's roof choice (only cleared parts) is nothing");
+    check(weights_of(merged, p1, 2u) == pick(null, full), "B1's plate choice (a cleared slot) is nothing");
+    check(get32(merged, presets[*b3] + 124u) == *b2, "B3's copy names B2's copy as its parent");
+    check(get32(merged, presets[*b2] + 124u) == *b2, "B2's copy is its own parent");
+    // The donor is left as it was: each of its rows once, as it was.
+    const auto once = [&merged](std::uint32_t type, std::size_t size, std::uint32_t key) -> std::optional<std::size_t> {
+        std::vector<std::size_t> found;
+        for (const std::size_t row : rows_of(merged, type, size)) {
+            if (get32(merged, row + 8u) == key) {
+                found.push_back(row);
+            }
         }
-    }
-    for (const std::size_t p : rows_of(merged, tmg::reg::kPart, 72u)) {
-        if (get32(merged, p + 8u) == kP1) {
-            check(keys_at(merged, p + 32u) == std::vector<std::uint32_t>{kV1, kV2}, "the donor's body part unchanged");
-        }
-    }
+        check(found.size() == 1u, "a donor row is there once");
+        return found.size() == 1u ? std::optional<std::size_t>(found.front()) : std::nullopt;
+    };
+    const auto donor_preset = once(tmg::reg::kPreset, 240u, 0xB0000001u);
+    check(donor_preset && weights_of(merged, *donor_preset, 0u) == pick(kP1, full) &&
+              weights_of(merged, *donor_preset, 2u) == pick(kP3, full),
+          "the donor's preset still chooses its own body part and plate");
+    const auto donor_app = once(tmg::reg::kAppearance, 144u, 0xA0000001u);
+    check(donor_app && keys_at(merged, *donor_app + 32u) == std::vector<std::uint32_t>{kP1, kP3},
+          "the donor's appearance unchanged");
+    const auto donor_part = once(tmg::reg::kPart, 72u, kP1);
+    check(donor_part && keys_at(merged, *donor_part + 32u) == std::vector<std::uint32_t>{kV1, kV2},
+          "the donor's body part unchanged");
+    const auto donor_visual = once(tmg::reg::kVisual, 48u, kV1);
+    check(donor_visual && get64(merged, *donor_visual + 32u) == key64("akane"), "the donor's body visual unchanged");
 
     // Refusals.
     const auto refused = [](const Bytes& d, const tmg::CloneSpec& s, const char* msg) {
@@ -1158,6 +1170,24 @@ void test_register_clone_body() {
     check(!throws([&] { plain_frag = tmg::reg::clone_fragment(reg, plain, r); }) &&
               tmg::reg::fragment(plain_frag).types.size() == 6u,
           "a clone without a body adds no body rows");
+    // A package's own fragment with a visual drawing mycar: the name is taken.
+    Bytes visual_frag = text("S21REG01");
+    put32(visual_frag, 8u, 1u);   // blocks
+    put32(visual_frag, 12u, 1u);  // records
+    put32(visual_frag, 16u, 0u);  // fixups
+    put32(visual_frag, 20u, 0u);
+    put32(visual_frag, 24u, tmg::reg::kVisual);
+    put32(visual_frag, 28u, 48u);
+    Bytes visual_row(48u, 0u);
+    put32(visual_row, 8u, 0xC00000FFu);
+    put64(visual_row, 32u, key64("mycar"));
+    visual_frag.insert(visual_frag.end(), visual_row.begin(), visual_row.end());
+    put64(visual_frag, visual_frag.size(), 0u);  // record: block 0, offset 0
+    Bytes with_visual;
+    check(!throws([&] { with_visual = tmg::reg::merge(reg, {visual_frag}); }), "a fragment with a visual merges");
+    r.clear();
+    check(throws([&] { (void)tmg::reg::clone_fragment(reg, spec, r, with_visual); }) && r.empty(),
+          "a body visual of that name in a package's own fragment is refused");
     Bytes old = make_vehicle_register();
     r.clear();
     const tmg::CloneSpec on_old{"akane", "mycar", {}, {}, tmg::BodySpec{}};
