@@ -1033,8 +1033,8 @@ void test_register_clone_body() {
     if (merged.size() != 65536u) {
         return;
     }
-    check(tmg::reg::count(merged) == 28u,
-          "seven records added: a group, one appearance, three presets, a model, a body visual, a body part");
+    check(tmg::reg::count(merged) == 29u,
+          "eight records added: a group, one appearance, three presets, a model, a body visual, a body part");
     check(reserved.size() == 7u, "seven new keys: family, appearance, three presets, visual, part");
     const std::uint32_t null = jo("null");
     const std::uint32_t full = f32_bits(100.0f);
