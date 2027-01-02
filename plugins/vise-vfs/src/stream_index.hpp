@@ -38,6 +38,9 @@ inline constexpr std::string_view kNeedsSidecarExt = "needs";
 // `<stream file>.like`: the stock model a new model takes its texture list from
 // (stream_like.hpp).
 inline constexpr std::string_view kLikeSidecarExt = "like";
+// `<stream file>.textures`: extra 64-bit texture keys added to a model's external
+// texture list (stream_textures.hpp).
+inline constexpr std::string_view kTexturesSidecarExt = "textures";
 
 // Verified RAGE9 1.0.2.1 sentinel constants for RawStreamer / strPackfileManager.
 inline constexpr uint16_t kInvalidRawEntryIndex = 0xFFFFu;
@@ -403,6 +406,8 @@ struct StreamScanStats {
     std::vector<std::string> needs_sidecars;
     // `<file>.like` sidecars (stream_like.hpp), sorted. Not stream files.
     std::vector<std::string> like_sidecars;
+    // `<file>.textures` sidecars (stream_textures.hpp), sorted. Not stream files.
+    std::vector<std::string> textures_sidecars;
     // Loose `.awc` audio banks discovered in `mods/stream/` / `packages/*/stream/`.
     // GTA VI 1.0.2.1 loads `.awc` banks through `fiDevice::GetDevice` -> `pgStreamer::Open`
     // (RVA 0x02A89670) rather than `strPackfileManager::RegisterStreamingFile`, so these
@@ -416,6 +421,12 @@ struct TextureDonor {
     uint32_t hash32 = 0u;     // 0 when the donor is given by number
     uint64_t hash64 = 0u;
     std::string label;        // as the sidecar gives it, for the log
+};
+
+// Extra 64-bit texture keys added to a model's TOC external texture list (`<file>.textures`).
+struct TextureAdditions {
+    std::string stream_path;  // the stream file's StreamEntry::local_utf8_path
+    std::vector<uint64_t> keys;
 };
 
 // A new model registered before its donor's archive mounted: the list is taken at a
@@ -983,6 +994,13 @@ public:
                         it.increment(ec);
                         continue;
                     }
+                    if (ext == kTexturesSidecarExt) {
+                        if (stats.textures_sidecars.size() < max_files) {
+                            stats.textures_sidecars.push_back(std::move(utf8_local));
+                        }
+                        it.increment(ec);
+                        continue;
+                    }
 
                     if (utf8_local.empty() ||
                         stream_detail::has_control_chars(utf8_local) ||
@@ -1141,6 +1159,7 @@ public:
         stats.file_count = next_entries.size();
         std::sort(stats.needs_sidecars.begin(), stats.needs_sidecars.end());
         std::sort(stats.like_sidecars.begin(), stats.like_sidecars.end());
+        std::sort(stats.textures_sidecars.begin(), stats.textures_sidecars.end());
 
         {
             std::unique_lock lock(mutex_);
@@ -1448,6 +1467,28 @@ public:
         return it->second;
     }
 
+    // The `.textures` extra key lists of the last scan (stream_textures.hpp), by stream path.
+    void set_texture_additions(std::vector<TextureAdditions> lists) {
+        std::unordered_map<std::string, std::vector<uint64_t>> next;
+        for (auto& list : lists) {
+            if (!list.keys.empty()) {
+                std::string key = list.stream_path;
+                next.insert_or_assign(std::move(key), std::move(list.keys));
+            }
+        }
+        std::unique_lock lock(mutex_);
+        texture_additions_ = std::move(next);
+    }
+
+    [[nodiscard]] std::optional<std::vector<uint64_t>> texture_additions(const std::string& stream_path) const {
+        std::shared_lock lock(mutex_);
+        const auto it = texture_additions_.find(stream_path);
+        if (it == texture_additions_.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
     // How many times the stream file's donor was cancelled: a new DeferredDonor takes it.
     [[nodiscard]] uint64_t texture_donor_cancels(const std::string& stream_path) const {
         std::lock_guard lock(donor_mutex_);
@@ -1687,6 +1728,7 @@ private:
     std::unordered_map<StreamHash32Key, std::size_t, StreamHash32KeyHash> hash32_map_{};
     std::unordered_map<StreamHash64Key, std::size_t, StreamHash64KeyHash> hash64_map_{};
     std::unordered_map<std::string, TextureDonor> donors_{};
+    std::unordered_map<std::string, std::vector<uint64_t>> texture_additions_{};
     // Donor retries and cancels, apart from mutex_: never held across a game call, never
     // with mutex_.
     mutable std::mutex donor_mutex_{};
@@ -2050,6 +2092,22 @@ public:
                                              uint32_t /*stock_handle*/,
                                              void* /*collection*/) {}
 
+    // Reads the 64-bit external texture keys from a stock/donor collection (TOC column
+    // 0x97C27D974803FFEC, section 4). Returns false when unreadable or empty.
+    virtual bool read_stock_texture_keys(uint32_t /*stock_handle*/,
+                                         void* /*collection*/,
+                                         std::vector<uint64_t>& /*out_keys*/) {
+        return false;
+    }
+
+    // Registers a synthetic external texture list (merged stock/donor + `.textures` keys)
+    // for `str_index` / `raw_entry_idx`. Returns false when unsupported.
+    virtual bool register_custom_texture_list(uint32_t /*str_index*/,
+                                              uint16_t /*raw_entry_idx*/,
+                                              const std::vector<uint64_t>& /*keys*/) {
+        return false;
+    }
+
     // Whether the streaming module for `file_type_id` looks its assets up by hash64
     // (module vtable +0xC8). Returns false while the module is not ready.
     virtual bool module_uses_hash64(uint32_t /*file_type_id*/, bool& out_uses_hash64) {
@@ -2287,8 +2345,9 @@ public:
             if (ok && valid_stream_index(out_str_index)) {
                 // Before the stock list is saved: a donor retry in flight cannot commit after it.
                 index_->cancel_texture_donor(matched_path);
-                if (has_stock_texture_list(matched_type_id) && stock_collection != nullptr) {
-                    backend_->preserve_stock_texture_list(out_str_index, handle, stock_collection);
+                if (has_stock_texture_list(matched_type_id)) {
+                    attach_replacement_texture_list(matched_path, static_cast<uint16_t>(effective_handle),
+                                                    out_str_index, handle, stock_collection);
                 }
                 index_->mark_entry_state_if_generation(
                     matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, out_str_index);
@@ -2450,8 +2509,9 @@ public:
                     plan.str_index,
                     static_cast<uint32_t>(entry.raw_entry_idx),
                     entry.is_resource);
-                if (stock_collection != nullptr) {
-                    backend_->preserve_stock_texture_list(plan.str_index, stock_handle, stock_collection);
+                if (has_stock_texture_list(entry.file_type_id)) {
+                    attach_replacement_texture_list(entry.local_utf8_path, entry.raw_entry_idx,
+                                                    plan.str_index, stock_handle, stock_collection);
                 }
                 index_->mark_entry_state_if_generation(
                     gen, i, StreamEntryState::ReplacedLate, plan.str_index);
@@ -2494,16 +2554,86 @@ public:
     }
 
 private:
-    // A new model with a `.like` donor takes the donor's external texture list, as a
-    // replacement keeps the stock entry's. Without a donor, nothing changes. A donor
-    // not registered yet is tried again at later syncs (DeferredDonor).
+    static std::vector<uint64_t> combine_texture_keys(const std::vector<uint64_t>& base,
+                                                      const std::vector<uint64_t>& extra) {
+        constexpr std::size_t kMaxKeys = 4096u;
+        std::vector<uint64_t> out;
+        out.reserve(std::min(base.size() + extra.size(), kMaxKeys));
+        std::unordered_set<uint64_t> seen;
+        seen.reserve(std::min(base.size() + extra.size(), kMaxKeys));
+        const auto append_span = [&](const std::vector<uint64_t>& src) {
+            for (const uint64_t k : src) {
+                if (k == 0u || !seen.insert(k).second) {
+                    continue;
+                }
+                if (out.size() >= kMaxKeys) {
+                    return;
+                }
+                out.push_back(k);
+            }
+        };
+        append_span(base);
+        append_span(extra);
+        return out;
+    }
+
+    void attach_replacement_texture_list(const std::string& stream_path,
+                                         uint16_t raw_entry_idx,
+                                         uint32_t str_index,
+                                         uint32_t stock_handle,
+                                         void* stock_collection) {
+        const auto extra = index_->texture_additions(stream_path);
+        if (extra && !extra->empty()) {
+            std::vector<uint64_t> base;
+            if (stock_collection != nullptr) {
+                (void)backend_->read_stock_texture_keys(stock_handle, stock_collection, base);
+            }
+            const auto merged = combine_texture_keys(base, *extra);
+            if (!merged.empty() &&
+                backend_->register_custom_texture_list(str_index, raw_entry_idx, merged)) {
+                const std::string detail =
+                    "merged " + std::to_string(extra->size()) + " .textures key(s) onto stock list (" +
+                    std::to_string(merged.size()) + " total)";
+                emit_log(StreamEventKind::TextureList, stream_path.c_str(), detail.c_str());
+                return;
+            }
+        }
+        if (stock_collection != nullptr) {
+            backend_->preserve_stock_texture_list(str_index, stock_handle, stock_collection);
+        }
+    }
+
+    // A new model with a `.like` donor and/or `.textures` sidecar gets its external
+    // texture list, as a replacement keeps the stock entry's. A donor not registered yet
+    // is tried again at later syncs (DeferredDonor).
     DonorOutcome give_donor_texture_list(const DeferredDonor& d) {
         if (!has_stock_texture_list(d.file_type_id)) {
             return DonorOutcome::None;
         }
         const auto donor = index_->texture_donor(d.stream_path);
+        const auto extra = index_->texture_additions(d.stream_path);
+        const bool has_extra = extra && !extra->empty();
         if (!donor) {
-            return DonorOutcome::None;
+            if (!has_extra) {
+                return DonorOutcome::None;
+            }
+            const auto merged = combine_texture_keys({}, *extra);
+            if (merged.empty()) {
+                return DonorOutcome::None;
+            }
+            bool registered = false;
+            if (!index_->commit_texture_donor(d, [&] {
+                    registered = backend_->register_custom_texture_list(d.str_index, d.raw_entry_idx, merged);
+                })) {
+                return DonorOutcome::None;
+            }
+            if (!registered) {
+                return DonorOutcome::Failed;
+            }
+            const std::string detail =
+                "registered " + std::to_string(merged.size()) + " texture key(s) from .textures";
+            emit_log(StreamEventKind::TextureList, d.stream_path.c_str(), detail.c_str());
+            return DonorOutcome::Taken;
         }
         uint32_t local = kInvalidLocalSlot;
         uint32_t slot = kInvalidStrIndex;
@@ -2527,7 +2657,37 @@ private:
         if (why != nullptr) {
             const std::string detail = "texture list of '" + donor->label + "' not taken: " + why;
             emit_log(StreamEventKind::SyncError, d.stream_path.c_str(), detail.c_str());
+            if (has_extra) {
+                const auto merged = combine_texture_keys({}, *extra);
+                bool registered = false;
+                if (!merged.empty() && index_->commit_texture_donor(d, [&] {
+                        registered = backend_->register_custom_texture_list(d.str_index, d.raw_entry_idx, merged);
+                    }) && registered) {
+                    const std::string extra_detail =
+                        "registered " + std::to_string(merged.size()) + " texture key(s) from .textures alone";
+                    emit_log(StreamEventKind::TextureList, d.stream_path.c_str(), extra_detail.c_str());
+                    return DonorOutcome::Taken;
+                }
+            }
             return DonorOutcome::Failed;
+        }
+        if (has_extra) {
+            std::vector<uint64_t> base;
+            (void)backend_->read_stock_texture_keys(handle, collection, base);
+            const auto merged = combine_texture_keys(base, *extra);
+            bool registered = false;
+            if (!index_->commit_texture_donor(d, [&] {
+                    registered = backend_->register_custom_texture_list(d.str_index, d.raw_entry_idx, merged);
+                })) {
+                return DonorOutcome::None;
+            }
+            if (registered) {
+                const std::string detail = "took the texture list of '" + donor->label + "' plus " +
+                                           std::to_string(extra->size()) + " .textures key(s) (" +
+                                           std::to_string(merged.size()) + " total)";
+                emit_log(StreamEventKind::TextureList, d.stream_path.c_str(), detail.c_str());
+                return DonorOutcome::Taken;
+            }
         }
         // A replacement that cancelled the request since keeps its stock list.
         if (!index_->commit_texture_donor(

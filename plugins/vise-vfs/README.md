@@ -175,6 +175,30 @@ blista
 [vise-vfs] [stream:texture_list] ...\my_car\my_car.zft (took the texture list of 'blista' (strIdx=..., donor handle=0x...))
 ```
 
+### Extra texture keys for a model (`<file>.textures`)
+
+A model's stock or `<file>.like` texture list only names textures that already belong to the stock entry or donor. When a replacement or add-on `.zft`, `.zdr` or `.zdd` references brand-new `.dgtex` textures (such as custom badges, decals or liveries served by `vise-textures`), list their 64-bit keys in a `<file>.textures` sidecar beside the model (or in `entries/entries.json` via `"textures"`):
+
+```text
+mods/stream/my_car/my_car.zft
+mods/stream/my_car/my_car.zft.textures
+```
+
+```text
+# my_car.zft.textures: one 64-bit texture key per line, with or without 0x
+0xFFFAAF03D8994415   # custom badge
+24f99b4113561b3f     # livery detail
+```
+
+- At registration, `vise-vfs` reads the stock or donor model's external texture list (TOC column `0x97C27D974803FFEC`, section 4), appends the unique keys from `<file>.textures` (capped at 4,096 keys total), and serves the merged list through a synthetic `fiCollection` view when the game loads the model's dependencies. Unlike `<file>.needs` (which holds tier-0 base mips on the title thread), keys in `<file>.textures` participate in the game's full model dependency streaming (all mip levels).
+- Works for mount-time replacements, late replacements, add-ons with `<file>.like`, and add-ons with `<file>.textures` alone (without a donor). If a `.like` donor fails to resolve, the `.textures` keys are still registered on their own.
+- Rules: up to 16 hex digits per key (non-zero, with or without `0x`), `#` comments and blank lines allowed, at most 4,096 keys and 256 KiB; duplicates are collapsed. Only valid beside a used `.zft`, `.zdr` or `.zdd`. Sidecars are never stream files themselves.
+
+```text
+[vise-vfs] [textures] 1 of 1 .textures list(s) used, 2 texture key(s)
+[vise-vfs] [stream:texture_list] ...\my_car\my_car.zft (took the texture list of 'blista' (18 base) plus 2 .textures key(s) (20 total, strIdx=...))
+```
+
 ### Shared tables (`packages/<id>/tables/`)
 
 An add-on vehicle needs rows in tables that every vehicle shares: the vehicle register (`lights_and_vehicleinfo`), the content list (`vehiclecontent`), and the models, walk, rig, rims and handling lists. These are binary (`RSC8`, `PSIN`, `RBF0`), so `.vpatch.json` patches skip them, and a whole copy in `stream/` lets only one package win. A package can instead ship its own rows, and `vise-vfs` merges every active package's rows into one copy of each table and serves it in place of the stock entry.
@@ -347,6 +371,7 @@ packages/<id>/entries/
 | `file` | The title archive holding it, relative to the game folder (`.rpf`). |
 | `archive` | The key of the nested archive inside `file` holding it, when it is in one. |
 | `like` | Optional, for a `.zft`, `.zdr` or `.zdd` only. The model whose texture list the entry takes: an asset name or `0x` and 16 hex digits, as in a [`<file>.like`](#the-texture-list-of-a-new-model-filelike) sidecar, or `false` for none. Without it a model takes `from`'s list. Refused on other types. |
+| `textures` | Optional, for a `.zft`, `.zdr` or `.zdd` only. Array of 1 to 4,096 extra 64-bit texture keys (`"0x"` and 16 hex digits, non-zero) written as a [`<file>.textures`](#extra-texture-keys-for-a-model-filetextures) sidecar so the model requests added `.dgtex` textures (badges, liveries) alongside its donor's list. Refused on other types. |
 | `diff` | Optional. A `S21DIFF1` file (as in [`diffs`](#shared-tables-packagesidtables)), relative to `entries/`: the stock entry's size and FNV-1a, then the byte changes. It is applied to the stock entry (a resource's system page, the RSC8 header kept) before it is served. A diff for other stock bytes (another game version) skips the entry. |
 
 At most 256 entries per manifest, a manifest of at most 1 MiB, and 512 MiB of entries in all. The stock entries are read as [shared tables](#shared-tables-packagesidtables) read theirs, by the companion `vise_table_merge.dll` (`vise_table_merge_run_v2`; a helper without that export serves none, with one log line), written to `mods/.vise_cache/entries/addon/0x<key>.<ext>` or `<name>.<ext>` and served as new assets, after the merged tables and before the packages' `stream/` folders. A key or name two packages give stays the earlier package's (`(load_order, id)`); an entry that cannot be read, is of another type than `ext`, or whose diff is missing or for other stock bytes is skipped with one log line. Live Rescan rebuilds the folder and removes every file there it no longer serves. `enable_stock_entries = false` turns it off.

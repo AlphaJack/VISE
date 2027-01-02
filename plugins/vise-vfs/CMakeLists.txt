@@ -200,6 +200,24 @@ if(BUILD_TESTING)
         COMMAND vise_vfs_stream_needs_tests
     )
 
+    add_executable(vise_vfs_stream_textures_tests
+        tests/stream_textures_tests.cpp
+    )
+    target_include_directories(vise_vfs_stream_textures_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/core/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_compile_features(vise_vfs_stream_textures_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_vfs_stream_textures_tests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(vise_vfs_stream_textures_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(
+        NAME vise.offline.vfs_stream_textures
+        COMMAND vise_vfs_stream_textures_tests
+    )
+
     add_executable(vise_vfs_table_merge_tests
         tests/table_merge_tests.cpp
     )

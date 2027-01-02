@@ -8,6 +8,9 @@
 | :--- | :--- |
 | `plugins/vise-textures.asi` | The plugin (built from `plugins/vise-textures/`). |
 | `mods/textures/**/*.dgtex` | Texture add/replace files (scanned recursively at start-up, sorted by path). |
+| `packages/<id>/textures/**/*.dgtex` | Package-scoped texture add/replace files (scanned in `(load_order, id)` order before loose `mods/textures/`). |
+
+For add-on or replacement models (`.zft`, `.zdr`, `.zdd`) that reference newly added `.dgtex` keys (such as badges or liveries), pair the `.dgtex` files with a sibling `<model>.textures` sidecar or `"textures": ["0x..."]` in `packages/<id>/entries/entries.json` so `vise-vfs` appends those keys to the model's external texture list (`0x97C27D974803FFEC`) and the game streams all mips natively from `vise-textures`.
 
 No `.ini` is required. Delete the `.dgtex` files to undo; the plugin never writes to the game folder.
 

@@ -3635,7 +3635,8 @@ struct BuiltEntry {
     std::string ext;
     Bytes bytes;
     std::string served;  // the table's TableInfo::served, or a stock entry's new name; empty: by its number
-    std::string like;    // a stock entry model's `<file>.like` sidecar text (its donor); empty: none
+    std::string like;      // a stock entry model's `<file>.like` sidecar text (its donor); empty: none
+    std::string textures;  // a stock entry model's `<file>.textures` sidecar text (extra keys); empty: none
 
     // Where it goes, relative to its cache folder (`/` separated).
     [[nodiscard]] std::string file_name() const {
@@ -4394,6 +4395,9 @@ namespace detail {
         if (!b.like.empty()) {
             keep.insert(b.file_name() + ".like");
         }
+        if (!b.textures.empty()) {
+            keep.insert(b.file_name() + ".textures");
+        }
     }
     // A folder between `out_dir` and `file` that is a link: nothing is written or removed
     // through it.
@@ -4476,6 +4480,13 @@ namespace detail {
         if (!b.like.empty()) {
             const std::string sidecar = b.file_name() + ".like";
             const Bytes text(b.like.begin(), b.like.end());
+            if (!write_atomic(out_dir, out_dir / utf8_path(sidecar), sidecar, text, error)) {
+                return false;
+            }
+        }
+        if (!b.textures.empty()) {
+            const std::string sidecar = b.file_name() + ".textures";
+            const Bytes text(b.textures.begin(), b.textures.end());
             if (!write_atomic(out_dir, out_dir / utf8_path(sidecar), sidecar, text, error)) {
                 return false;
             }

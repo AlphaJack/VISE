@@ -8,9 +8,11 @@
 // (`addon/0x<16 hex>.<ext>`) or name (`addon/<name>.<ext>`, see plugin_entry.cpp). A vehicle
 // that reuses a stock model or sheet under its own key needs no copy of the title's bytes.
 // A model (`.zft`, `.zdr`, `.zdd`) is served with a `<file>.like` sidecar (stream_like.hpp)
-// naming `from`, or the entry's `like`, so it takes that model's texture list as a new asset.
+// naming `from`, or the entry's `like`, so it takes that model's texture list as a new asset,
+// and an optional `<file>.textures` sidecar (stream_textures.hpp) listing extra 64-bit keys.
 
 #include "stream_like.hpp"
+#include "stream_textures.hpp"
 #include "table_merge.hpp"
 
 #include <algorithm>
@@ -19,6 +21,7 @@
 #include <exception>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -62,6 +65,7 @@ struct EntryDecl {
     std::uint64_t nested = 0u;  // nested archive inside `file`, 0 for none
     std::string diff;           // S21DIFF1 over the stock entry, relative to entries/; empty: none
     std::string like;           // a model's texture list donor (`.like` line); empty: no list
+    std::vector<std::uint64_t> textures;  // extra 64-bit texture keys (`.textures` sidecar)
     std::size_t index = 0u;
 
     // `addon/` file name of the served entry.
@@ -148,7 +152,7 @@ struct ParseResult {
             return fail(where + "must be an object");
         }
         if (!table_merge::detail::only_keys(
-                item, {"key", "name", "ext", "from", "file", "archive", "diff", "like", "note"}, bad)) {
+                item, {"key", "name", "ext", "from", "file", "archive", "diff", "like", "textures", "note"}, bad)) {
             return fail(where + "unknown key '" + bad + "'");
         }
         EntryDecl decl;
@@ -219,6 +223,29 @@ struct ParseResult {
             }
         } else if (takes_texture_list(decl.ext)) {
             decl.like = "0x" + table_merge::detail::hex64(decl.from);
+        }
+        if (const JsonValue* textures = table_merge::detail::field(item, "textures"); textures != nullptr) {
+            if (!takes_texture_list(decl.ext)) {
+                return fail(where + "textures: only a .zft, .zdr or .zdd entry takes a texture list");
+            }
+            if (textures->type != JsonValue::Type::Array || textures->array.empty() ||
+                textures->array.size() > kTexturesMaxKeys) {
+                return fail(where + "textures: must be an array of 1 to 4096 texture keys");
+            }
+            std::set<std::uint64_t> seen_tex;
+            decl.textures.reserve(textures->array.size());
+            for (std::size_t ti = 0u; ti < textures->array.size(); ++ti) {
+                const JsonValue& tv = textures->array[ti];
+                std::uint64_t tkey = 0u;
+                if (tv.type != JsonValue::Type::String ||
+                    !table_merge::parse_entry_number(tv.text, tkey) || tkey == 0u) {
+                    return fail(where + "textures[" + std::to_string(ti) +
+                                "]: must be \"0x\" and 16 hex digits (non-zero)");
+                }
+                if (seen_tex.insert(tkey).second) {
+                    decl.textures.push_back(tkey);
+                }
+            }
         }
         if (const JsonValue* note = table_merge::detail::field(item, "note");
             note != nullptr && note->type != JsonValue::Type::String) {
@@ -339,6 +366,11 @@ struct LoadReport {
             }
             if (!e.like.empty()) {
                 b.like = e.like + "\n";
+            }
+            if (!e.textures.empty()) {
+                for (const std::uint64_t tkey : e.textures) {
+                    b.textures += "0x" + table_merge::detail::hex64(tkey) + "\n";
+                }
             }
             built.push_back(std::move(b));
             ++report.added;

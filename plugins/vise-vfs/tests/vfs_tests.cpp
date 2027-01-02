@@ -650,9 +650,16 @@ public:
         uint32_t stock_handle = 0u;
         void* collection = nullptr;
     };
+    struct CustomTextureList {
+        uint32_t str_index = 0u;
+        uint16_t raw_entry_idx = 0u;
+        std::vector<uint64_t> keys;
+    };
     std::unordered_map<uint32_t, void*> texture_lists{};
+    std::unordered_map<uint32_t, std::vector<uint64_t>> stock_texture_keys{};
     std::unordered_map<uint32_t, uint32_t> handles_by_slot{};
     std::vector<PreservedTextureList> preserved_texture_lists{};
+    std::vector<CustomTextureList> custom_texture_lists{};
     uint32_t next_str_index = 5000u;
     bool fail_next_register = false;
     // Numbered add-ons: what the modules answer for UsesHash64 (a missing type is not
@@ -822,6 +829,27 @@ public:
                                      uint32_t stock_handle,
                                      void* collection) override {
         preserved_texture_lists.push_back(PreservedTextureList{str_index, stock_handle, collection});
+    }
+
+    bool read_stock_texture_keys(uint32_t stock_handle,
+                                 void* /*collection*/,
+                                 std::vector<uint64_t>& out_keys) override {
+        const auto it = stock_texture_keys.find(stock_handle);
+        if (it == stock_texture_keys.end() || it->second.empty()) {
+            return false;
+        }
+        out_keys = it->second;
+        return true;
+    }
+
+    bool register_custom_texture_list(uint32_t str_index,
+                                      uint16_t raw_entry_idx,
+                                      const std::vector<uint64_t>& keys) override {
+        if (keys.empty()) {
+            return false;
+        }
+        custom_texture_lists.push_back(CustomTextureList{str_index, raw_entry_idx, keys});
+        return true;
     }
 };
 
@@ -1288,6 +1316,139 @@ void test_like_donor_texture_list() {
                                          l.detail.find("not an archive entry") != std::string::npos;
                               }),
               "a donor that is not an archive entry is refused");
+    }
+}
+
+// `<file>.textures` (#784): extra 64-bit texture keys merged into the model's TOC list.
+void test_extra_textures_sidecar() {
+    using namespace vise_vfs;
+    constexpr uint64_t kStockKey1 = 0x1000000000000001ull;
+    constexpr uint64_t kStockKey2 = 0x1000000000000002ull;
+    constexpr uint64_t kBadgeKey  = 0xFFFAAF03D8994415ull;
+    constexpr uint64_t kLiveryKey = 0x24F99B4113561B3Full;
+
+    // 1. Mount-time replacement merges stock TOC keys + `.textures` keys (deduped).
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        constexpr auto path = "F:/mods/stream/car.zft";
+        constexpr uint16_t raw = 41u;
+        constexpr uint32_t stock = 0x00040021u;
+        int col_tok = 0;
+        check(index.add_entry(path, "car", "zft"), "index mount-replace car");
+        const StreamAssetMeta meta{kFragmentType, 0xA1u, 0xA2ull, true, 0x2Fu};
+        backend.raw_files[path] = {raw, meta};
+        backend.rpf_assets[stock] = meta;
+        backend.rpf_assets[raw] = meta;
+        backend.texture_lists[stock] = &col_tok;
+        backend.stock_texture_keys[stock] = {kStockKey1, kStockKey2};
+        index.set_texture_additions({TextureAdditions{path, {kStockKey2, kBadgeKey, kLiveryKey}}});
+        StreamRouter router(&index, &backend);
+        uint32_t slot = kInvalidStrIndex;
+        check(router.bind_pending() == 1u && router.on_register_streaming_file(stock, slot),
+              "mount intercept with .textures succeeds");
+        check(backend.preserved_texture_lists.empty() && backend.custom_texture_lists.size() == 1u &&
+                  backend.custom_texture_lists[0].str_index == slot &&
+                  backend.custom_texture_lists[0].raw_entry_idx == raw &&
+                  backend.custom_texture_lists[0].keys ==
+                      std::vector<uint64_t>{kStockKey1, kStockKey2, kBadgeKey, kLiveryKey},
+              "mount intercept registers merged stock + .textures keys");
+    }
+
+    // 2. Late replacement merges stock TOC keys + `.textures` keys.
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        constexpr auto path = "F:/mods/stream/latecar.zft";
+        constexpr uint16_t raw = 42u;
+        constexpr uint32_t stock = 0x00040022u;
+        int col_tok = 0;
+        check(index.add_entry(path, "latecar", "zft"), "index late-replace car");
+        const StreamAssetMeta meta{kFragmentType, 0xB1u, 0xB2ull, true, 0x2Fu};
+        backend.raw_files[path] = {raw, meta};
+        backend.rpf_assets[raw] = meta;
+        backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, 0xB1u)] = {true, 5u, 650u, false};
+        backend.handles_by_slot[650u] = stock;
+        backend.texture_lists[stock] = &col_tok;
+        backend.stock_texture_keys[stock] = {kStockKey1};
+        index.set_texture_additions({TextureAdditions{path, {kBadgeKey}}});
+        StreamRouter router(&index, &backend);
+        const auto sync = router.sync_pending();
+        check(sync.late_replacements == 1u && backend.custom_texture_lists.size() == 1u &&
+                  backend.custom_texture_lists[0].str_index == 650u &&
+                  backend.custom_texture_lists[0].keys == std::vector<uint64_t>{kStockKey1, kBadgeKey},
+              "late replacement registers merged stock + .textures keys");
+    }
+
+    // 3. Brand-new add-on with `.textures` alone (no `.like` donor).
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        constexpr auto path = "F:/mods/stream/addon/newcar.zft";
+        constexpr uint16_t raw = 43u;
+        check(index.add_entry(path, "newcar", "zft"), "index addon car");
+        const StreamAssetMeta meta{kFragmentType, 0xC1u, 0xC2ull, true, 0x2Fu};
+        backend.raw_files[path] = {raw, meta};
+        backend.rpf_assets[raw] = meta;
+        index.set_texture_additions({TextureAdditions{path, {kBadgeKey, kLiveryKey}}});
+        StreamRouter router(&index, &backend);
+        const auto sync = router.sync_pending();
+        check(sync.addons_registered == 1u && backend.preserved_texture_lists.empty() &&
+                  backend.custom_texture_lists.size() == 1u &&
+                  backend.custom_texture_lists[0].keys == std::vector<uint64_t>{kBadgeKey, kLiveryKey},
+              "add-on with .textures alone registers its extra keys");
+    }
+
+    // 4. Add-on with deferred `.like` donor + `.textures` merges both once donor mounts.
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        constexpr auto path = "F:/mods/stream/addon/likedcar.zft";
+        constexpr uint16_t raw = 44u;
+        constexpr uint32_t donor_handle = 0x00040099u;
+        int donor_tok = 0;
+        check(index.add_entry(path, "likedcar", "zft"), "index donor+textures addon");
+        const StreamAssetMeta meta{kFragmentType, 0xD1u, 0xD2ull, true, 0x2Fu};
+        backend.raw_files[path] = {raw, meta};
+        backend.rpf_assets[raw] = meta;
+        backend.texture_lists[donor_handle] = &donor_tok;
+        backend.stock_texture_keys[donor_handle] = {kStockKey1, kStockKey2};
+        index.set_texture_donors({TextureDonor{path, like_joaat("blista"), stem_hash64("blista"), "blista"}});
+        index.set_texture_additions({TextureAdditions{path, {kBadgeKey}}});
+        StreamRouter router(&index, &backend);
+        check(router.sync_pending().addons_registered == 1u && backend.custom_texture_lists.empty() &&
+                  index.has_deferred_donors(),
+              "deferred donor waits before merging .textures");
+        backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, like_joaat("blista"))] = {true, 9u, 701u,
+                                                                                                  false};
+        backend.handles_by_slot[701u] = donor_handle;
+        (void)router.sync_pending();
+        check(!index.has_deferred_donors() && backend.custom_texture_lists.size() == 1u &&
+                  backend.custom_texture_lists[0].keys ==
+                      std::vector<uint64_t>{kStockKey1, kStockKey2, kBadgeKey},
+              "once donor mounts, donor keys + .textures keys merge");
+    }
+
+    // 5. Add-on with failing `.like` donor + `.textures` falls back to `.textures` alone.
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        constexpr auto path = "F:/mods/stream/addon/fallbackcar.zft";
+        constexpr uint16_t raw = 45u;
+        check(index.add_entry(path, "fallbackcar", "zft"), "index fallback addon");
+        const StreamAssetMeta meta{kFragmentType, 0xE1u, 0xE2ull, true, 0x2Fu};
+        backend.raw_files[path] = {raw, meta};
+        backend.rpf_assets[raw] = meta;
+        backend.existing_slots[MockStreamBackend::slot_key(kFragmentType, like_joaat("blista"))] = {true, 9u, 702u,
+                                                                                                  false};
+        backend.handles_by_slot[702u] = 12u;  // replaced by loose file -> donor fails
+        index.set_texture_donors({TextureDonor{path, like_joaat("blista"), stem_hash64("blista"), "blista"}});
+        index.set_texture_additions({TextureAdditions{path, {kBadgeKey}}});
+        StreamRouter router(&index, &backend);
+        (void)router.sync_pending();
+        check(backend.custom_texture_lists.size() == 1u &&
+                  backend.custom_texture_lists[0].keys == std::vector<uint64_t>{kBadgeKey},
+              "when .like donor fails, .textures keys still register alone");
     }
 }
 
@@ -6045,6 +6206,7 @@ int main() {
     test_raw_meta_bind();
     test_stock_texture_list_preserved();
     test_like_donor_texture_list();
+    test_extra_textures_sidecar();
     test_stream_router_scenarios();
     test_numbered_stream_overrides();
     test_missing_entry_number();

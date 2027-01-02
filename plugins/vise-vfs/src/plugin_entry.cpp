@@ -8,6 +8,7 @@
 #include "stream_hook.hpp"
 #include "stream_index.hpp"
 #include "stream_like.hpp"
+#include "stream_textures.hpp"
 #include "vfs_config.hpp"
 #include "vfs_index.hpp"
 #include "xml_patch_store.hpp"
@@ -664,6 +665,27 @@ void load_stream_like(VfsRuntime& rt, const vise_vfs::StreamScanStats& st) {
                     std::to_string(st.like_sidecars.size()) + " .like donor(s) used");
     }
     rt.stream_index.set_texture_donors(std::move(donors));
+}
+
+// Reads the `.textures` sidecars of a stream scan: extra 64-bit texture keys appended
+// to a model's external texture list when it is registered.
+void load_stream_textures(VfsRuntime& rt, const vise_vfs::StreamScanStats& st) {
+    std::vector<std::string> messages;
+    auto lists = vise_vfs::load_textures(st.textures_sidecars, rt.stream_index.snapshot_entries(), messages);
+    for (std::size_t i = 0u; i < messages.size() && i < 64u; ++i) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] [textures] " + messages[i]);
+    }
+    if (!st.textures_sidecars.empty()) {
+        std::size_t keys = 0u;
+        for (const auto& list : lists) {
+            keys += list.keys.size();
+        }
+        log_msg(rt.host, VISE_LOG_INFO,
+                "[vise-vfs] [textures] " + std::to_string(lists.size()) + " of " +
+                    std::to_string(st.textures_sidecars.size()) + " .textures list(s) used, " +
+                    std::to_string(keys) + " texture key(s)");
+    }
+    rt.stream_index.set_texture_additions(std::move(lists));
 }
 
 void load_stream_needs(VfsRuntime& rt, const vise_vfs::StreamScanStats& st) {
@@ -2535,6 +2557,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             publish_stream_awc_overrides(*rt, stream_st);
             load_stream_needs(*rt, stream_st);
             load_stream_like(*rt, stream_st);
+            load_stream_textures(*rt, stream_st);
             if (device_hook_wanted(*rt) && !rt->hook.installed() &&
                 !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
                 !rt->attach_watcher_active.load(std::memory_order_acquire)) {
@@ -2874,6 +2897,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         publish_stream_awc_overrides(*rt, stream_stats);
         load_stream_needs(*rt, stream_stats);
         load_stream_like(*rt, stream_stats);
+        load_stream_textures(*rt, stream_stats);
         if (rt->config.enable_stream_overrides && stream_stats.file_count > 0u) {
             rt->stream_index.check_ahead(stream_check_helpers());
         }

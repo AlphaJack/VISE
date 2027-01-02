@@ -1,5 +1,6 @@
 #include "stream_hook.hpp"
 #include "stream_prologue.hpp"
+#include "stream_textures.hpp"
 #include "../../scarlett_image.hpp"
 #include "../../vise-textures/src/residency.hpp"
 
@@ -27,6 +28,8 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <thread>
 
@@ -221,17 +224,43 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
 // overrides (1.0.2.1): RawStreamer returns -1 for collection virtual +0x1D8 (type 9),
 // so RegisterStreamingFile skips marking dependency bits and later dependency lookup
 // at 0x0528F310 reads the RawStreamer handle instead of the stock RPF handle.
-constexpr uintptr_t kRvaDependencyReadCall = 0x0528F310u;
-constexpr uintptr_t kRvaRegisterDependencies = 0x0518C3E0u;
+// For models declaring extra `.textures` keys (#784), 0x0528F332 resolves our tagged
+// synthetic handle (0xFFFF0000 | raw_idx) to an immutable CustomTextureView whose
+// column 0x97C27D974803FFEC / section 4 holds the merged key list.
+constexpr uintptr_t kRvaDependencyReadCall          = 0x0528F310u;
+constexpr uintptr_t kRvaDependencyGetCollectionCall = 0x0528F332u;
+constexpr uintptr_t kRvaRegisterDependencies        = 0x0518C3E0u;
+constexpr uintptr_t kRvaGetExternalTextureCount     = 0x0518C4C0u;
+constexpr uintptr_t kRvaExpandExternalTextures      = 0x004657A0u;
 
-using GetHandleFn = void (*)(uint32_t*, uint32_t);
-using RegisterDependenciesFn = void (*)(uint32_t, uint32_t, void*);
+struct ExternalTextureKeyList {
+    uint32_t capacity = 0u;
+    uint32_t size = 0u;
+    uint64_t* data = nullptr;
+};
+static_assert(sizeof(ExternalTextureKeyList) == 16u, "ExternalTextureKeyList ABI");
+static_assert(offsetof(ExternalTextureKeyList, size) == 4u);
+static_assert(offsetof(ExternalTextureKeyList, data) == 8u);
+
+using GetHandleFn              = void (*)(uint32_t*, uint32_t);
+using RegisterDependenciesFn   = void (*)(uint32_t, uint32_t, void*);
+using GetExternalTexCountFn    = uint32_t (*)(void* collection, uint32_t handle);
+using ExpandExternalTexturesFn = void (*)(void* collection, uint32_t handle, ExternalTextureKeyList* out);
 
 vise::core::CallHook g_dependency_hook;
 std::atomic<void*> g_original_get_handle{nullptr};
 
-// Indexed by matched_raw_idx (< 0xFFFF): high 32 bits = assigned_str_idx, low 32 bits = stock RPF handle.
+vise::core::CallHook g_dependency_collection_hook;
+std::atomic<void*> g_original_dep_get_collection{nullptr};
+
+// Indexed by matched_raw_idx (< 0xFFFF): high 32 bits = assigned_str_idx,
+// low 32 bits = stock RPF handle OR synthetic custom handle (0xFFFF0000 | raw_idx).
 std::array<std::atomic<uint64_t>, 0xFFFFu> g_stock_handles{};
+// Per-entry immutable CustomTextureView* served at kRvaDependencyGetCollectionCall.
+std::array<std::atomic<const void*>, 0xFFFFu> g_custom_texture_views{};
+std::mutex g_custom_views_mutex{};
+// Retained for process lifetime so concurrent streaming threads never UAF a view.
+std::vector<std::unique_ptr<CustomTextureView>> g_retained_texture_views{};
 
 void dependency_get_handle_detour(uint32_t* out, uint32_t slot) noexcept {
     auto original = addr_to_fn<GetHandleFn>(
@@ -248,6 +277,96 @@ void dependency_get_handle_detour(uint32_t* out, uint32_t slot) noexcept {
     if (static_cast<uint32_t>(saved >> 32u) == slot && (static_cast<uint32_t>(saved) >> 16u) != 0u) {
         *out = static_cast<uint32_t>(saved);
     }
+}
+
+void* dependency_get_collection_detour(void* registry, uint32_t handle) noexcept {
+    if (is_custom_texture_handle(handle)) {
+        const StreamCall call;
+        if (!call) {
+            return nullptr;
+        }
+        const uint32_t idx = handle & 0xFFFFu;
+        if (idx >= g_custom_texture_views.size()) {
+            return nullptr;
+        }
+        return const_cast<void*>(g_custom_texture_views[idx].load(std::memory_order_acquire));
+    }
+    auto original = addr_to_fn<GetCollectionFn>(
+        reinterpret_cast<uintptr_t>(g_original_dep_get_collection.load(std::memory_order_acquire)));
+    return original != nullptr ? original(registry, handle) : nullptr;
+}
+
+bool seh_read_stock_texture_keys_raw(uintptr_t game_base,
+                                     void* collection,
+                                     uint32_t handle,
+                                     uint64_t* out_buf,
+                                     uint32_t cap,
+                                     uint32_t* out_count) noexcept {
+    if (out_count != nullptr) {
+        *out_count = 0u;
+    }
+    if (game_base == 0u || collection == nullptr || out_buf == nullptr || cap == 0u || out_count == nullptr) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        const auto get_count = addr_to_fn<GetExternalTexCountFn>(game_base + kRvaGetExternalTextureCount);
+        const uint32_t count = get_count(collection, handle);
+        if (count == 0u || count > cap) {
+            return false;
+        }
+        ExternalTextureKeyList list{cap, 0u, out_buf};
+        const auto expand = addr_to_fn<ExpandExternalTexturesFn>(game_base + kRvaExpandExternalTextures);
+        expand(collection, handle, &list);
+        *out_count = list.size <= cap ? list.size : cap;
+        return *out_count > 0u;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_count = 0u;
+        return false;
+    }
+#endif
+}
+
+bool read_stock_texture_keys_live(uintptr_t game_base,
+                                  void* collection,
+                                  uint32_t handle,
+                                  std::vector<uint64_t>& out_keys) {
+    out_keys.clear();
+    if (game_base == 0u || collection == nullptr) {
+        return false;
+    }
+    std::vector<uint64_t> buf(kTexturesMaxCombinedKeys, 0u);
+    uint32_t count = 0u;
+    if (!seh_read_stock_texture_keys_raw(game_base, collection, handle, buf.data(),
+                                         static_cast<uint32_t>(buf.size()), &count)) {
+        return false;
+    }
+    buf.resize(count);
+    out_keys = std::move(buf);
+    return true;
+}
+
+bool custom_texture_hooks_active() noexcept {
+    return g_dependency_hook.installed() && g_dependency_collection_hook.installed();
+}
+
+void* publish_custom_texture_view(uint16_t raw_entry_idx, std::span<const uint64_t> keys) {
+    if (!custom_texture_hooks_active() || raw_entry_idx >= g_custom_texture_views.size() || keys.empty()) {
+        return nullptr;
+    }
+    auto view = CustomTextureView::create(keys);
+    if (!view) {
+        return nullptr;
+    }
+    void* const col_ptr = view->collection_ptr();
+    {
+        std::lock_guard<std::mutex> lock(g_custom_views_mutex);
+        g_retained_texture_views.push_back(std::move(view));
+    }
+    g_custom_texture_views[raw_entry_idx].store(col_ptr, std::memory_order_release);
+    return col_ptr;
 }
 
 bool seh_read_object_handle(uint32_t str_index, uint32_t* out_handle) noexcept {
@@ -912,10 +1031,56 @@ void emit_stream_log(StreamLogFn log_fn,
     }
 }
 
-// A new model with a `.like` donor (stream_like.hpp) takes the donor's external texture
-// list, as a replacement keeps the stock entry's: the donor's archive handle is
-// remembered for the new slot and its dependencies are registered from it. A donor not
-// registered yet is tried again at later syncs (DeferredDonor).
+// Preserves stock external texture dependencies for a replacement model, merging any
+// extra keys declared in `<file>.textures` into a CustomTextureView when present.
+void attach_replacement_texture_list_live(StreamIndex& index,
+                                          uintptr_t game_base,
+                                          const std::string& stream_path,
+                                          uint16_t raw_entry_idx,
+                                          uint32_t str_index,
+                                          uint32_t stock_handle,
+                                          void* stock_collection,
+                                          StreamLogFn log_fn,
+                                          void* log_user) noexcept {
+    try {
+        if (raw_entry_idx >= g_stock_handles.size()) {
+            return;
+        }
+        const auto extra = index.texture_additions(stream_path);
+        if (extra && !extra->empty() && custom_texture_hooks_active()) {
+            std::vector<uint64_t> base;
+            if (stock_collection != nullptr) {
+                (void)read_stock_texture_keys_live(game_base, stock_collection, stock_handle, base);
+            }
+            std::size_t added_count = 0u;
+            bool truncated = false;
+            const auto merged = merge_texture_keys(base, *extra, kTexturesMaxCombinedKeys, &added_count, &truncated);
+            if (void* const custom_col = publish_custom_texture_view(raw_entry_idx, merged); custom_col != nullptr) {
+                const uint32_t custom_handle = make_custom_texture_handle(raw_entry_idx);
+                const uint64_t saved = (uint64_t{str_index} << 32u) | uint64_t{custom_handle};
+                g_stock_handles[raw_entry_idx].store(saved, std::memory_order_release);
+                seh_register_stock_dependencies(game_base, str_index, custom_handle, custom_col);
+                char detail[256];
+                std::snprintf(detail, sizeof(detail),
+                              "merged %zu .textures key(s) onto stock list (%zu base -> %zu total, strIdx=%u)%s",
+                              added_count, base.size(), merged.size(), static_cast<unsigned>(str_index),
+                              truncated ? " [capped at 4096]" : "");
+                emit_stream_log(log_fn, log_user, StreamEventKind::TextureList, stream_path.c_str(), detail);
+                return;
+            }
+        }
+        if (stock_collection != nullptr) {
+            const uint64_t saved = (uint64_t{str_index} << 32u) | uint64_t{stock_handle};
+            g_stock_handles[raw_entry_idx].store(saved, std::memory_order_release);
+            seh_register_stock_dependencies(game_base, str_index, stock_handle, stock_collection);
+        }
+    } catch (...) {
+    }
+}
+
+// A new model with a `.like` donor (stream_like.hpp) and/or `.textures` sidecar
+// (stream_textures.hpp) takes its external texture list, as a replacement keeps the
+// stock entry's. A donor not registered yet is tried again at later syncs (DeferredDonor).
 void give_donor_texture_list(StreamIndex& index, const DeferredDonor& d, StreamLogFn log_fn,
                              void* log_user) noexcept {
     try {
@@ -923,7 +1088,31 @@ void give_donor_texture_list(StreamIndex& index, const DeferredDonor& d, StreamL
             return;
         }
         const auto donor = index.texture_donor(d.stream_path);
+        const auto extra = index.texture_additions(d.stream_path);
+        const bool has_extra = extra && !extra->empty();
         if (!donor) {
+            if (!has_extra || !custom_texture_hooks_active()) {
+                return;
+            }
+            bool truncated = false;
+            const auto merged = merge_texture_keys({}, *extra, kTexturesMaxCombinedKeys, nullptr, &truncated);
+            void* const custom_col = publish_custom_texture_view(d.raw_entry_idx, merged);
+            if (custom_col == nullptr) {
+                return;
+            }
+            const uint32_t custom_handle = make_custom_texture_handle(d.raw_entry_idx);
+            const uint64_t saved = (uint64_t{d.str_index} << 32u) | uint64_t{custom_handle};
+            if (!index.commit_texture_donor(
+                    d, [&] { g_stock_handles[d.raw_entry_idx].store(saved, std::memory_order_release); })) {
+                return;
+            }
+            seh_register_stock_dependencies(g_stream_hook.game_base, d.str_index, custom_handle, custom_col);
+            char detail[256];
+            std::snprintf(detail, sizeof(detail),
+                          "registered %zu texture key(s) from .textures (strIdx=%u)%s",
+                          merged.size(), static_cast<unsigned>(d.str_index),
+                          truncated ? " [capped at 4096]" : "");
+            emit_stream_log(log_fn, log_user, StreamEventKind::TextureList, d.stream_path.c_str(), detail);
             return;
         }
         uint32_t local = kInvalidLocalSlot;
@@ -954,7 +1143,51 @@ void give_donor_texture_list(StreamIndex& index, const DeferredDonor& d, StreamL
         if (why != nullptr) {
             const std::string detail = "texture list of '" + donor->label + "' not taken: " + why;
             emit_stream_log(log_fn, log_user, StreamEventKind::SyncError, d.stream_path.c_str(), detail.c_str());
+            if (has_extra && custom_texture_hooks_active()) {
+                bool truncated = false;
+                const auto merged = merge_texture_keys({}, *extra, kTexturesMaxCombinedKeys, nullptr, &truncated);
+                void* const custom_col = publish_custom_texture_view(d.raw_entry_idx, merged);
+                if (custom_col != nullptr) {
+                    const uint32_t custom_handle = make_custom_texture_handle(d.raw_entry_idx);
+                    const uint64_t saved = (uint64_t{d.str_index} << 32u) | uint64_t{custom_handle};
+                    if (index.commit_texture_donor(
+                            d, [&] { g_stock_handles[d.raw_entry_idx].store(saved, std::memory_order_release); })) {
+                        seh_register_stock_dependencies(g_stream_hook.game_base, d.str_index, custom_handle,
+                                                        custom_col);
+                        char fb[256];
+                        std::snprintf(fb, sizeof(fb),
+                                      "registered %zu texture key(s) from .textures alone (strIdx=%u)%s",
+                                      merged.size(), static_cast<unsigned>(d.str_index),
+                                      truncated ? " [capped at 4096]" : "");
+                        emit_stream_log(log_fn, log_user, StreamEventKind::TextureList, d.stream_path.c_str(), fb);
+                    }
+                }
+            }
             return;
+        }
+        if (has_extra && custom_texture_hooks_active()) {
+            std::vector<uint64_t> base;
+            (void)read_stock_texture_keys_live(g_stream_hook.game_base, collection, handle, base);
+            std::size_t added_count = 0u;
+            bool truncated = false;
+            const auto merged = merge_texture_keys(base, *extra, kTexturesMaxCombinedKeys, &added_count, &truncated);
+            void* const custom_col = publish_custom_texture_view(d.raw_entry_idx, merged);
+            if (custom_col != nullptr) {
+                const uint32_t custom_handle = make_custom_texture_handle(d.raw_entry_idx);
+                const uint64_t saved = (uint64_t{d.str_index} << 32u) | uint64_t{custom_handle};
+                if (!index.commit_texture_donor(
+                        d, [&] { g_stock_handles[d.raw_entry_idx].store(saved, std::memory_order_release); })) {
+                    return;
+                }
+                seh_register_stock_dependencies(g_stream_hook.game_base, d.str_index, custom_handle, custom_col);
+                char detail[320];
+                std::snprintf(detail, sizeof(detail),
+                              "took the texture list of '%s' (%zu base) plus %zu .textures key(s) (%zu total, strIdx=%u)%s",
+                              donor->label.c_str(), base.size(), added_count, merged.size(),
+                              static_cast<unsigned>(d.str_index), truncated ? " [capped at 4096]" : "");
+                emit_stream_log(log_fn, log_user, StreamEventKind::TextureList, d.stream_path.c_str(), detail);
+                return;
+            }
         }
         // Only the store is under the donor lock; the game call comes after. A replacement
         // that cancelled the request since keeps its stock list.
@@ -1229,11 +1462,10 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
             // Before the stock list is saved: a donor retry in flight on the title thread
             // cannot commit after it (StreamIndex::commit_texture_donor).
             index->cancel_texture_donor(matched_path);
-            if (has_stock_texture_list(matched_type_id) && stock_collection != nullptr &&
-                matched_raw_idx < g_stock_handles.size()) {
-                const uint64_t saved = (uint64_t{assigned_str_idx} << 32u) | uint64_t{handle};
-                g_stock_handles[matched_raw_idx].store(saved, std::memory_order_release);
-                seh_register_stock_dependencies(game_base, assigned_str_idx, handle, stock_collection);
+            if (has_stock_texture_list(matched_type_id) && matched_raw_idx < g_stock_handles.size()) {
+                attach_replacement_texture_list_live(
+                    *index, game_base, matched_path, matched_raw_idx, assigned_str_idx,
+                    handle, stock_collection, log_fn, log_user);
             }
             index->mark_entry_state_if_generation(
                 matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, assigned_str_idx);
@@ -1459,6 +1691,15 @@ StreamHookInstallResult StreamHook::install(uintptr_t base,
         g_original_get_handle,
         &dep_error);
 
+    constexpr std::array<uint8_t, 5> kExpectedDependencyGetCollectionCall{0xE8u, 0xB9u, 0xD6u, 0xC6u, 0xFFu};
+    std::string dep_col_error;
+    const bool dep_col_hook_installed = dep_hook_installed && g_dependency_collection_hook.install(
+        reinterpret_cast<void*>(base + kRvaDependencyGetCollectionCall),
+        reinterpret_cast<void*>(&dependency_get_collection_detour),
+        kExpectedDependencyGetCollectionCall,
+        g_original_dep_get_collection,
+        &dep_col_error);
+
     std::array<uint8_t, kStreamJumpSize> jump{0xE9u};
     std::memcpy(jump.data() + 1u, &displacement, sizeof(displacement));
     std::array<uint8_t, kStreamJumpSize> restore{};
@@ -1467,6 +1708,9 @@ StreamHookInstallResult StreamHook::install(uintptr_t base,
     const auto patch = hook_memory::patch_code(
         target, observed_prologue, 0u, jump, &g_stream_hook.trampoline, code->original.data());
     if (!patch.committed) {
+        if (dep_col_hook_installed) {
+            (void)g_dependency_collection_hook.uninstall();
+        }
         if (dep_hook_installed) {
             (void)g_dependency_hook.uninstall();
         }
@@ -1687,11 +1931,10 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
                                               plan.str_index,
                                               static_cast<uint32_t>(entry.raw_entry_idx),
                                               entry.is_resource ? 1u : 0u)) {
-                    if (stock_collection != nullptr && entry.raw_entry_idx < g_stock_handles.size()) {
-                        const uint64_t saved = (uint64_t{plan.str_index} << 32u) | uint64_t{stock_handle};
-                        g_stock_handles[entry.raw_entry_idx].store(saved, std::memory_order_release);
-                        seh_register_stock_dependencies(g_stream_hook.game_base, plan.str_index, stock_handle,
-                                                        stock_collection);
+                    if (has_stock_texture_list(entry.file_type_id) && entry.raw_entry_idx < g_stock_handles.size()) {
+                        attach_replacement_texture_list_live(
+                            *index, g_stream_hook.game_base, entry.local_utf8_path, entry.raw_entry_idx,
+                            plan.str_index, stock_handle, stock_collection, active_log_fn, active_log_user);
                     }
                     index->mark_entry_state_if_generation(
                         gen, i, StreamEntryState::ReplacedLate, plan.str_index);
@@ -1789,11 +2032,17 @@ bool StreamHook::uninstall() noexcept {
         return true;
     }
     g_stream_hook.installed.store(false, std::memory_order_release);
+    if (g_dependency_collection_hook.installed()) {
+        (void)g_dependency_collection_hook.uninstall();
+    }
     if (g_dependency_hook.installed()) {
         (void)g_dependency_hook.uninstall();
     }
     for (auto& slot : g_stock_handles) {
         slot.store(0u, std::memory_order_release);
+    }
+    for (auto& view : g_custom_texture_views) {
+        view.store(nullptr, std::memory_order_release);
     }
     const bool raw_restored = restore_raw_hash64_slot();
     if (g_stream_hook.patch_addr != nullptr) {

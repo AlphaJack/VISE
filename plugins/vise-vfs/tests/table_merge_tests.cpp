@@ -2659,6 +2659,88 @@ void test_stock_entries_like() {
     std::filesystem::remove_all(root, ec);
 }
 
+// A model served from `entries/entries.json` can also declare extra 64-bit texture keys
+// via `"textures"`, published as a sibling `<file>.textures` sidecar (#784).
+void test_stock_entries_textures() {
+    namespace se = vise_vfs::stock_entries;
+    const auto ok = se::parse_manifest(R"({"schema":"vise.stock_entries.v1","entries":[
+        {"key":"0x0000000000000001","ext":"zft","from":"0x00000000000000aa","file":"a.rpf",
+         "textures":["0xfffaaf03d8994415","0x24F99B4113561B3F","0xfffaaf03d8994415"]},
+        {"name":"mycar","ext":"zdr","from":"0x00000000000000aa","file":"a.rpf","like":false,
+         "textures":["0x1122334455667788"]}]})");
+    check(ok.ok, "entries manifest with textures parses");
+    if (ok.ok) {
+        check(ok.entries[0].textures.size() == 2u &&
+                  ok.entries[0].textures[0] == 0xFFFAAF03D8994415ull &&
+                  ok.entries[0].textures[1] == 0x24F99B4113561B3Full,
+              "textures keys parsed and deduplicated");
+        check(ok.entries[1].like.empty() && ok.entries[1].textures.size() == 1u &&
+                  ok.entries[1].textures[0] == 0x1122334455667788ull,
+              "textures works with like:false");
+    }
+
+    const auto rejects = [](std::string_view textures_json, const char* ext, const char* msg) {
+        const auto r = se::parse_manifest(
+            std::string(R"({"schema":"vise.stock_entries.v1","entries":[{"key":"0x0000000000000001","ext":")") + ext +
+            R"(","from":"0x00000000000000aa","file":"a.rpf","textures":)" + std::string(textures_json) + "}]}");
+        check(!r.ok, msg);
+    };
+    rejects(R"(["0x1122334455667788"])", "zmt", "textures rejected on non-model ext");
+    rejects(R"([])", "zft", "empty textures array rejected");
+    rejects(R"("0x1122334455667788")", "zft", "non-array textures rejected");
+    rejects(R"([123])", "zft", "numeric texture entry rejected");
+    rejects(R"(["0x1234"])", "zft", "short texture key rejected");
+    rejects(R"(["0x0000000000000000"])", "zft", "zero texture key rejected");
+
+    const auto root = make_root("entries-textures");
+    const Bytes model = as_rsc8(Bytes(32u, 9u));
+    const tmg::StockReader reader = [&](const tmg::StockRef& ref, Bytes& loose, std::string& ext, std::string& why) {
+        if (ref == tmg::StockRef{"levels.rpf", 0u, 0xAAu}) {
+            loose = model;
+            ext = "zft";
+            return true;
+        }
+        why = "no such entry";
+        return false;
+    };
+    const auto a = root / "packages" / "aaa" / "entries";
+    write_text(a / "entries.json", R"({"schema":"vise.stock_entries.v1","entries":[
+        {"name":"badgecar","ext":"zft","from":"0x00000000000000aa","file":"levels.rpf",
+         "like":"blista","textures":["0xfffaaf03d8994415","0x24f99b4113561b3f"]}]})");
+    se::LoadReport report;
+    const auto built = se::load({{"aaa", a}}, reader, report);
+    check(built.size() == 1u && report.added == 1u && report.skipped == 0u, "entry with textures built");
+    const auto entries = root / "mods" / ".vise_cache" / "entries";
+    const auto out = entries / "addon";
+    std::string error;
+    check(tmg::publish(out, built, error, true) &&
+              read_file(out / "badgecar.zft.like") == text("blista\n") &&
+              read_file(out / "badgecar.zft.textures") ==
+                  text("0xfffaaf03d8994415\n0x24f99b4113561b3f\n"),
+          "publish writes both .like and .textures sidecars");
+
+    const auto loose = root / "mods" / "stream";
+    std::filesystem::create_directories(loose);
+    vise_vfs::StreamIndex index;
+    const auto st = index.scan(loose, 65536u, {entries});
+    std::vector<std::string> messages;
+    const auto additions = vise_vfs::load_textures(st.textures_sidecars, index.snapshot_entries(), messages);
+    check(st.textures_sidecars.size() == 1u && additions.size() == 1u && messages.empty() &&
+              additions[0].keys == std::vector<uint64_t>{0xFFFAAF03D8994415ull, 0x24F99B4113561B3Full},
+          "stream scan loads published .textures sidecar");
+
+    // Rescan without textures removes the stale .textures sidecar.
+    std::vector<tmg::BuiltEntry> stripped = built;
+    stripped[0].textures.clear();
+    check(tmg::publish(out, stripped, error, true) &&
+              std::filesystem::exists(out / "badgecar.zft.like") &&
+              !std::filesystem::exists(out / "badgecar.zft.textures"),
+          "rescan removes stale .textures sidecar");
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
 // The served table and a package's copy of it by name are one asset: the table wins,
 // a loose copy wins over the table.
 void test_served_over_named_copy() {
@@ -2779,6 +2861,7 @@ int main() {
     test_stock_entries();
     test_stock_entries_by_name();
     test_stock_entries_like();
+    test_stock_entries_textures();
     test_served_over_named_copy();
     test_load_tints();
     std::printf("vise_vfs_table_merge_tests: %d passed, %d failed\n", g_passes, g_failures);
