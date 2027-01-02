@@ -87,18 +87,25 @@ inline std::size_t skip_json_space(std::string_view raw, std::size_t pos) noexce
     return pos;
 }
 
-// Reads a JSON string without escapes at pos (the opening quote). Returns the
-// position after the closing quote, or npos when there is no such string.
+// Reads the JSON string at pos (the opening quote) up to its real closing quote.
+// Returns the position after it, or npos when there is no such string. out is the
+// text between the quotes, or empty when the string has escapes (not a plain value).
 inline std::size_t read_plain_json_string(std::string_view raw, std::size_t pos,
                                           std::string_view& out) noexcept
 {
     if (pos >= raw.size() || raw[pos] != '"')
         return std::string_view::npos;
-    const std::size_t end = raw.find('"', pos + 1u);
-    if (end == std::string_view::npos)
-        return std::string_view::npos;
-    out = raw.substr(pos + 1u, end - pos - 1u);
-    return end + 1u;
+    bool escaped = false;
+    for (std::size_t i = pos + 1u; i < raw.size(); ++i) {
+        if (raw[i] == '\\') {
+            escaped = true;
+            ++i;
+        } else if (raw[i] == '"') {
+            out = escaped ? std::string_view{} : raw.substr(pos + 1u, i - pos - 1u);
+            return i + 1u;
+        }
+    }
+    return std::string_view::npos;
 }
 
 // Position of the value of the top-level key name, or npos.
@@ -165,7 +172,7 @@ inline BundleManifest parse_bundle_manifest(std::string_view raw)
     }
 
     pos = detail::find_json_value(raw, "features");
-    if (pos == std::string_view::npos || raw[pos] != '[')
+    if (pos >= raw.size() || raw[pos] != '[')
         return manifest;
     pos = detail::skip_json_space(raw, pos + 1u);
     while (pos < raw.size() && raw[pos] != ']') {
@@ -223,12 +230,16 @@ inline std::filesystem::path title_dir_from_env()
 }
 #endif
 
-// UTF-8 form of an absolute folder without a trailing separator.
+// UTF-8 form of an absolute folder without a trailing separator. Links and ".." are
+// resolved on the disk (weakly_canonical), so "link/.." names the folder the host opens.
 inline std::string host_folder_utf8(const std::filesystem::path& folder)
 {
     if (folder.empty())
         return {};
-    std::filesystem::path normal = folder.lexically_normal();
+    std::error_code ec;
+    std::filesystem::path normal = std::filesystem::weakly_canonical(folder, ec);
+    if (ec || normal.empty())
+        normal = folder.lexically_normal();
     if (!normal.has_filename() && normal.has_parent_path() && normal != normal.root_path())
         normal = normal.parent_path();
     const auto text = normal.u8string();

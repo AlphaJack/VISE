@@ -408,21 +408,22 @@ bool test_core_dll_early_hooks()
     CHECK(st.early_info_status == VISE_OK);
     {
         const auto folder = [](const std::filesystem::path& path) {
-            const auto text = path.lexically_normal().u8string();
+            std::error_code canonical_ec;
+            const auto text = std::filesystem::weakly_canonical(path, canonical_ec).u8string();
             return std::string(reinterpret_cast<const char*>(text.data()), text.size());
         };
         CHECK(std::string(st.early_root) == folder(root.path));
         CHECK(std::string(st.early_plugins) == folder(root.path / "plugins"));
         CHECK(std::string(st.early_version) == VISE_RELEASE_VERSION);
     }
-    // When the plugin's init runs, its host_info gives the same.
+    // The plugin's init runs, and its host_info gives the same.
     for (const auto init_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
          st.init_ran == 0 && std::chrono::steady_clock::now() < init_deadline;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         get_state(&st);
     }
-    if (st.init_ran != 0)
-        CHECK(st.init_info_status == VISE_OK && st.init_info_same == 1);
+    CHECK(st.init_ran != 0);
+    CHECK(st.init_info_status == VISE_OK && st.init_info_same == 1);
 
     // Early hooks are active immediately!
     CHECK(image.fn(kEarlyFnARva)(7) == 508);

@@ -13728,9 +13728,16 @@ private:
                 (exe_len == 0u || exe_len >= std::size(exe))
                     ? std::filesystem::path{}
                     : std::filesystem::path(exe).parent_path();
+            // vise-vfs and vise-textures search from their own folder, or its parent when
+            // that folder is named plugins (resolve_base_dir).
+            const std::filesystem::path plugins_path = root_path / utf8_to_path(config.plugins_dir);
+            const std::filesystem::path search_base =
+                _wcsicmp(plugins_path.filename().c_str(), L"plugins") == 0 && plugins_path.has_parent_path()
+                    ? plugins_path.parent_path()
+                    : plugins_path;
             std::string tried;
             const auto title_dir = vise::launcher::find_game_root(
-                root_path, exe_dir,
+                search_base, exe_dir,
                 [](const std::filesystem::path& dir) { return vise::core::has_title_data(dir); },
                 tried);
             if (vise::core::has_title_data(title_dir))

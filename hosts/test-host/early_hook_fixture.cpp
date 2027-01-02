@@ -247,9 +247,13 @@ VISE_PLUGIN_EXPORT void VISE_CALL early_fixture_get_state(EarlyFixtureState* out
     out->early_info_status = g_early_info_status.load(std::memory_order_acquire);
     out->init_info_status = g_init_info_status.load(std::memory_order_acquire);
     out->init_info_same = g_init_info_same.load(std::memory_order_acquire);
-    std::memcpy(out->early_root, g_early_root, sizeof(out->early_root));
-    std::memcpy(out->early_plugins, g_early_plugins, sizeof(out->early_plugins));
-    std::memcpy(out->early_version, g_early_version, sizeof(out->early_version));
+    // The buffers are written before early_ran is set; copy them only once it is.
+    out->early_root[0] = out->early_plugins[0] = out->early_version[0] = '\0';
+    if (out->early_ran != 0) {
+        std::memcpy(out->early_root, g_early_root, sizeof(out->early_root));
+        std::memcpy(out->early_plugins, g_early_plugins, sizeof(out->early_plugins));
+        std::memcpy(out->early_version, g_early_version, sizeof(out->early_version));
+    }
 }
 
 VISE_PLUGIN_EXPORT int VISE_CALL early_fixture_unregister_a(void)

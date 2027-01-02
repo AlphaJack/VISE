@@ -3314,6 +3314,9 @@ bool abi_112_host_info()
         CHECK(manifest.version == "0.3.1" && manifest.features.empty());
         CHECK(vise::core::parse_bundle_manifest("").version.empty());
         CHECK(vise::core::parse_bundle_manifest(R"({"features": [)").features.empty());
+        CHECK(vise::core::parse_bundle_manifest(R"({"features":)").features.empty());
+        const auto quoted = vise::core::parse_bundle_manifest(R"({"features":["bad"name","packages"]})");
+        CHECK(quoted.features.size() == 1u && quoted.features[0] == "packages");
         CHECK(vise::core::parse_bundle_manifest(R"({"version": 3})").version.empty());
         const auto missing = vise::core::read_bundle_manifest("missing/vise-bundle.json");
         CHECK(missing.version.empty() && missing.features.empty());
