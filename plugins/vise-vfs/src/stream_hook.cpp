@@ -988,10 +988,13 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
                                       uintptr_t game_base,
                                       StreamLogFn log_fn,
                                       void* log_user,
-                                      std::size_t* out_failures = nullptr) noexcept {
+                                      std::size_t* out_failures = nullptr,
+                                      StreamPassTimes* out_times = nullptr) noexcept {
     if (out_failures != nullptr) {
         *out_failures = 0u;
     }
+    StreamPassTimes unused{};
+    StreamPassTimes& times = out_times != nullptr ? *out_times : unused;
     if (index == nullptr || game_base == 0u) {
         return 0u;
     }
@@ -1005,6 +1008,7 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
     try {
         uint64_t gen = 0u;
         const auto snapshot = index->snapshot_entries(&gen);
+        UnchangedStreamFiles unchanged;
         std::size_t bound_count = 0u;
         std::size_t fail_count = 0u;
 
@@ -1014,7 +1018,8 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
                 continue;
             }
 
-            if (const char* rejected = preflight_stream_file(entry.local_utf8_path, entry.ext)) {
+            if (const char* rejected = StreamPassTimes::timed(
+                    times.checks, [&] { return index->preflight(gen, i, entry, unchanged); })) {
                 index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                 index->record_bind_failure();
                 ++fail_count;
@@ -1027,8 +1032,9 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
             StreamAssetMeta meta{};
             const std::string raw_path = raw_streamer_path_for_local_file(entry.local_utf8_path);
             const bool via_xg = (raw_path != entry.local_utf8_path);
-            const bool call_ok = seh_bind_raw_file(
-                raw_streamer, raw_vtable, raw_path.c_str(), &raw_idx, &meta);
+            const bool call_ok = StreamPassTimes::timed(times.raw_binds, [&] {
+                return seh_bind_raw_file(raw_streamer, raw_vtable, raw_path.c_str(), &raw_idx, &meta);
+            });
 
             if (!call_ok || raw_idx == kInvalidRawEntryIndex ||
                 meta.file_type_id >= kInvalidFileTypeId ||
@@ -1509,9 +1515,11 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
     const bool early_addons_only = early_retry != nullptr;
     const auto active_log_fn = g_stream_hook.log_fn;
     void* const active_log_user = g_stream_hook.log_user;
+    StreamPassTimes times{};
+    times.checked_ahead = index->checked_ahead();
     if (!early_addons_only || !early_retry->prepared(stream_index)) {
         summary.bound_now = bind_pending_entries_live(
-            index, g_stream_hook.game_base, active_log_fn, active_log_user, &summary.failures);
+            index, g_stream_hook.game_base, active_log_fn, active_log_user, &summary.failures, &times);
         g_stream_hook.bind_at_mount = false;
     }
     if (!early_addons_only) {
@@ -1522,6 +1530,8 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
         } catch (...) {
         }
     }
+    const std::size_t files = summary.bound_now + summary.failures;
+    const auto registration_begin = StreamPassTimes::Clock::now();
 
     // Step 2: reconcile BoundToRaw entries safely on the title/mount thread
     try {
@@ -1738,6 +1748,11 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
                 [&](StreamEventKind kind, const char* path, const char* detail) {
                     emit_stream_log(active_log_fn, active_log_user, kind, path, detail);
                 });
+        }
+        if (files != 0u) {
+            times.registration = StreamPassTimes::Clock::now() - registration_begin;
+            emit_stream_log(active_log_fn, active_log_user, StreamEventKind::PassFinished, nullptr,
+                            describe_stream_pass(times, files, summary).c_str());
         }
     } catch (...) {
     }

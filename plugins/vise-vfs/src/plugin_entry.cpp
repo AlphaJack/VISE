@@ -488,31 +488,22 @@ void note_anim_registration(VfsRuntime& rt, vise_vfs::StreamEventKind kind, cons
     if (!extension_is_anim(path_extension(asset_path))) {
         return;
     }
-    const auto entries = rt.stream_index.snapshot_entries();
-    for (const auto& entry : entries) {
-        if (entry.local_utf8_path != asset_path) {
-            continue;
-        }
-        if (!vise_vfs::is_animation_stream_type(entry.file_type_id) &&
-            !vise_vfs::is_animation_loose_ext(entry.ext)) {
-            return;
-        }
-        g_anim_catalog.record(entry.file_type_id, entry.ext, entry.stem, entry.hash32, entry.str_index,
-                              kind == vise_vfs::StreamEventKind::RegisteredAddon, entry.local_utf8_path);
-        const auto stored = g_anim_catalog.entries();
-        for (const auto& item : stored) {
-            if (item.path == entry.local_utf8_path) {
-                const std::string payload = g_anim_catalog.entry_json(item);
-                emit_vfs_event(rt.host, "vise.vfs.anim_registered", payload);
-                if (vise_vfs::should_emit_animgraph_registered(kind, item.file_type_id, entry.ext)) {
-                    emit_vfs_event(rt.host, vise_vfs::kAnimGraphRegisteredEvent, payload);
-                }
-                break;
-            }
-        }
-        rt.menu_stats_dirty.store(true, std::memory_order_release);
+    vise_vfs::StreamEntry entry{};
+    if (!rt.stream_index.get_entry_by_path(asset_path, entry) ||
+        (!vise_vfs::is_animation_stream_type(entry.file_type_id) &&
+         !vise_vfs::is_animation_loose_ext(entry.ext))) {
         return;
     }
+    g_anim_catalog.record(entry.file_type_id, entry.ext, entry.stem, entry.hash32, entry.str_index,
+                          kind == vise_vfs::StreamEventKind::RegisteredAddon, entry.local_utf8_path);
+    std::string payload;
+    if (g_anim_catalog.entry_json_by_path(entry.local_utf8_path, payload)) {
+        emit_vfs_event(rt.host, "vise.vfs.anim_registered", payload);
+        if (vise_vfs::should_emit_animgraph_registered(kind, entry.file_type_id, entry.ext)) {
+            emit_vfs_event(rt.host, vise_vfs::kAnimGraphRegisteredEvent, payload);
+        }
+    }
+    rt.menu_stats_dirty.store(true, std::memory_order_release);
 }
 
 void publish_anim_catalog(VfsRuntime& rt) {
@@ -541,6 +532,13 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
                      void* user) {
     auto* rt = static_cast<VfsRuntime*>(user);
     if (rt == nullptr || rt->host == nullptr) {
+        return;
+    }
+    if (kind == vise_vfs::StreamEventKind::PassFinished) {
+        const auto startup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - rt->startup).count();
+        log_hook_event(*rt, VISE_LOG_INFO, "[vise-vfs] [stream] startup_ms=" + std::to_string(startup_ms) +
+                       " " + (detail != nullptr ? detail : ""));
         return;
     }
     note_anim_registration(*rt, kind, asset_path);
@@ -1915,6 +1913,11 @@ void attach_watcher_main(VfsRuntime* rt, bool wait_device, bool wait_stream) noe
     rt->attach_watcher_active.store(false, std::memory_order_release);
 }
 
+// An antivirus scan keeps one core busy per helper, and the game is starting up meanwhile.
+unsigned stream_check_helpers() noexcept {
+    return std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u);
+}
+
 void start_attach_watcher(VfsRuntime& rt, bool wait_device, bool wait_stream) noexcept {
     try {
         if ((!wait_device && !wait_stream) || rt.attach_watcher.joinable()) {
@@ -2292,6 +2295,7 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
                   bool log_status = false) noexcept {
     return vise_vfs::shutdown_runtime(std::move(rt), [host, log_status](VfsRuntime& runtime) {
         stop_attach_watcher(runtime);
+        runtime.stream_index.stop_check_ahead();
         runtime.hook.set_meta_path_observer(false, nullptr, nullptr);
         g_anim_catalog.reset();
         {
@@ -2411,6 +2415,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         format_stream_scan_summary(*rt, stream_stats, "initial stream scan");
         load_stream_needs(*rt, stream_stats);
         load_stream_like(*rt, stream_stats);
+        if (rt->config.enable_stream_overrides && stream_stats.file_count > 0u) {
+            rt->stream_index.check_ahead(stream_check_helpers());
+        }
 
         bool wait_device = false;
         bool wait_stream = false;

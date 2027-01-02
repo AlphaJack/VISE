@@ -1,10 +1,13 @@
 #pragma once
 
+#include "stream_preflight.hpp"
+
 #include <vise/atomic_shared_ptr.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -71,6 +74,18 @@ inline constexpr uint32_t kMoveVersion19           = 19u;
 
 [[nodiscard]] inline bool is_map_loose_ext(std::string_view ext) noexcept {
     return anim_detail::ext_is(ext, "zmap") || anim_detail::ext_is(ext, "zbn");
+}
+
+// Kinds that are always RSC8 resources. The mount refuses one that RawStreamer could not read.
+// Not .zmt: the title keeps many of those as plain RBF0/PSIN data (its phone layouts, say).
+[[nodiscard]] inline bool is_resource_loose_ext(std::string_view ext) noexcept {
+    for (const auto known : {"zdd", "ztd", "zdr", "zbn", "zcd", "zft", "zpt",
+                             "zvr", "zmap", "ztyp", "zfd", "zmmd"}) {
+        if (anim_detail::ext_is(ext, known)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // StaticBoundsStore expects RSC8 version 0x2F. CMapData keeps its own version
@@ -184,15 +199,12 @@ struct MapLooseValidate {
 [[nodiscard]] inline const char* preflight_stream_file(std::string_view utf8_path,
                                                        std::string_view ext) {
     if (is_animation_loose_ext(ext)) {
-        const AnimValidateResult pre = validate_animation_loose_file(utf8_path, ext);
+        // The clip dictionary walk checks the header too, so each file is opened once.
+        const AnimValidateResult pre = anim_detail::ext_is(ext, "zcd")
+                                           ? validate_zcd_clip_dictionary(utf8_path)
+                                           : validate_animation_loose_file(utf8_path, ext);
         if (!pre.ok) {
             return pre.reason != nullptr ? pre.reason : "animation stream rejected";
-        }
-        if (anim_detail::ext_is(ext, "zcd")) {
-            const AnimValidateResult deep = validate_zcd_clip_dictionary(utf8_path);
-            if (!deep.ok) {
-                return deep.reason != nullptr ? deep.reason : "zcd: clip table rejected";
-            }
         }
         return nullptr;
     }
@@ -203,6 +215,19 @@ struct MapLooseValidate {
         }
     }
     return nullptr;
+}
+
+// preflight_stream_file for a helper thread. A file that no check looks into is opened too,
+// so that its virus scan is over when RawStreamer opens it on the mount thread.
+[[nodiscard]] inline bool preflight_stream_file_ahead(std::string_view utf8_path,
+                                                      std::string_view ext) {
+    if (!is_animation_loose_ext(ext) && !is_map_loose_ext(ext)) {
+        (void)anim_detail::read_file_prefix(
+            std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8_path.data()),
+                                                utf8_path.size())),
+            16u);
+    }
+    return preflight_stream_file(utf8_path, ext) == nullptr;
 }
 
 [[nodiscard]] inline bool valid_stream_index(uint32_t index) noexcept {
@@ -244,6 +269,7 @@ enum class StreamEventKind : uint8_t {
     SyncError = 6,
     RequestedMapTypes = 7,
     TextureList = 8,  // a new model took its donor's texture list (`<file>.like`)
+    PassFinished = 9,
 };
 
 inline constexpr char kAnimGraphRegisteredEvent[] = "vise.vfs.animgraph_registered";
@@ -270,6 +296,7 @@ inline constexpr char kAnimGraphRegisteredEvent[] = "vise.vfs.animgraph_register
         case StreamEventKind::SyncError:          return "sync_error";
         case StreamEventKind::RequestedMapTypes:  return "requested_map_types";
         case StreamEventKind::TextureList:        return "texture_list";
+        case StreamEventKind::PassFinished:       return "pass_finished";
         default:                                  return "unknown";
     }
 }
@@ -287,6 +314,7 @@ struct StreamEntry {
     std::string stem;
     std::string ext;
     std::uintmax_t file_size = 0u;
+    std::filesystem::file_time_type write_time{};
 
     // Runtime-bound RAGE9 RawStreamer / strPackfileManager metadata:
     uint32_t file_type_id = kInvalidFileTypeId;
@@ -301,6 +329,43 @@ struct StreamEntry {
         return state == StreamEntryState::RegisteredAddon && is_resource &&
                file_type_id == kMapTypesFileTypeId && valid_stream_index(str_index);
     }
+};
+
+// Tells whether a file is still as the scan found it, by size and date. Windows lists both with
+// the names in a folder, which is much faster than a path lookup for each file. Used for one
+// pass, so that the lists are new.
+class UnchangedStreamFiles {
+public:
+    [[nodiscard]] bool contains(const StreamEntry& entry) noexcept {
+        try {
+            // With its separator: "D:" alone is that drive's current folder, not its root.
+            const std::string folder = entry.local_utf8_path.substr(0u, entry.local_utf8_path.find_last_of("/\\") + 1u);
+            if (folders_.insert(folder).second) {
+                list(std::u8string(reinterpret_cast<const char8_t*>(folder.data()), folder.size()));
+            }
+            const auto found = files_.find(entry.local_utf8_path);
+            return found != files_.end() && found->second == Stamp{entry.file_size, entry.write_time};
+        } catch (...) {
+            return false;
+        }
+    }
+
+private:
+    using Stamp = std::pair<std::uintmax_t, std::filesystem::file_time_type>;
+
+    void list(const std::filesystem::path& folder) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it(folder, ec);
+        for (const std::filesystem::directory_iterator end{}; !ec && it != end; it.increment(ec)) {
+            const auto path = it->path().u8string();
+            std::error_code file_ec;
+            const Stamp stamp{it->file_size(file_ec), it->last_write_time(file_ec)};
+            files_.emplace(std::string(reinterpret_cast<const char*>(path.data()), path.size()), stamp);
+        }
+    }
+
+    std::unordered_set<std::string> folders_;
+    std::unordered_map<std::string, Stamp> files_;
 };
 
 struct StreamScanStats {
@@ -743,6 +808,7 @@ public:
     StreamScanStats scan(const std::filesystem::path& stream_root,
                          std::size_t max_files = 65536u,
                          const std::vector<std::filesystem::path>& extra_roots = {}) {
+        stop_check_ahead(); // Their list is out of date now.
         StreamScanStats stats{};
         struct ScannedStream {
             StreamEntry entry;
@@ -750,6 +816,24 @@ public:
         };
         std::vector<ScannedStream> scanned;
         std::vector<StreamEntry> next_entries;
+        std::vector<std::filesystem::path> roots(extra_roots.size() + 1u); // By root_order.
+
+        // Windows can list a file that it does not let us open. Only opening it shows that, so
+        // it is done only where such a file could take the place of one that works: of another
+        // stream file, or of the title's own, if the mount does not refuse such a file itself.
+        const auto drop_blocked = [&](std::size_t first, auto&& takes_a_place) {
+            const auto dropped = std::remove_if(
+                scanned.begin() + static_cast<std::ptrdiff_t>(first), scanned.end(), [&](const ScannedStream& row) {
+                    const auto& path = row.entry.local_utf8_path;
+                    return takes_a_place(row.entry) &&
+                           !stream_detail::is_path_within_root(
+                               std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size()),
+                               roots[row.root_order]);
+                });
+            stats.skipped_symlinks += static_cast<std::size_t>(scanned.end() - dropped);
+            scanned.erase(dropped, scanned.end());
+        };
+        std::size_t opened = 0u; // So many of `scanned` have been opened at the file limit.
 
         std::error_code primary_ec;
         const std::filesystem::path abs_primary = std::filesystem::weakly_canonical(stream_root, primary_ec);
@@ -771,12 +855,19 @@ public:
                 return;
             }
             stats.root_exists = true;
+            roots[root_order] = scan_root;
 
             std::filesystem::recursive_directory_iterator it(
                 scan_root,
                 std::filesystem::directory_options::skip_permission_denied,
                 ec);
             const std::filesystem::recursive_directory_iterator end{};
+
+            // Links are skipped, so a file lies where its folder lies. Only folders are resolved:
+            // that opens them, and each open goes through every file system filter.
+            std::filesystem::path folder;
+            std::filesystem::path folder_rel;
+            bool folder_in_root = false;
 
             while (!ec && it != end) {
                 const auto& dir_entry = *it;
@@ -802,19 +893,27 @@ public:
 
                 if (dir_entry.is_regular_file(entry_ec) && !entry_ec) {
                     if (scanned.size() >= max_files) {
+                        drop_blocked(opened, [](const StreamEntry&) { return true; });
+                        opened = scanned.size();
+                    }
+                    if (scanned.size() >= max_files) {
                         stats.hit_file_limit = true;
                         break;
                     }
 
                     const std::filesystem::path full_path = dir_entry.path();
-                    if (!stream_detail::is_path_within_root(full_path, scan_root)) {
+                    if (std::filesystem::path parent = full_path.parent_path(); parent != folder) {
+                        folder = std::move(parent);
+                        folder_in_root = stream_detail::is_path_within_root(folder, scan_root);
+                        std::error_code rel_ec; // On an error the result is empty.
+                        folder_rel = std::filesystem::relative(folder, scan_root, rel_ec);
+                    }
+                    if (!folder_in_root) {
                         ++stats.skipped_symlinks;
                         it.increment(ec);
                         continue;
                     }
-                    std::error_code rel_ec;
-                    const std::filesystem::path rel = std::filesystem::relative(full_path, scan_root, rel_ec);
-                    if (rel_ec || rel.empty()) {
+                    if (folder_rel.empty()) {
                         ++stats.skipped_invalid_paths;
                         it.increment(ec);
                         continue;
@@ -822,7 +921,7 @@ public:
 
                     std::string stem;
                     std::string ext;
-                    if (!parse_stream_relative_path(rel, stem, ext)) {
+                    if (!parse_stream_relative_path(folder_rel / full_path.filename(), stem, ext)) {
                         // Check if it is an ignored extensionless README vs invalid path
                         const auto u8_name = full_path.filename().u8string();
                         const std::string leaf_name(
@@ -884,6 +983,7 @@ public:
                     item.stem = std::move(stem);
                     item.ext = std::move(ext);
                     item.file_size = valid_size;
+                    item.write_time = dir_entry.last_write_time(entry_ec);
                     item.state = StreamEntryState::Pending;
                     scanned.push_back(ScannedStream{std::move(item), root_order});
                 }
@@ -928,11 +1028,7 @@ public:
         // both of which would replace the slot): highest-precedence path wins; the rest
         // are skipped and named.
         {
-            std::unordered_map<std::string, std::size_t> winners;
-            next_entries.reserve(scanned.size());
-            winners.reserve(scanned.size());
-            for (auto& row : scanned) {
-                auto& item = row.entry;
+            const auto asset_of = [](const StreamEntry& item) {
                 uint64_t number = 0u;
                 if (!parse_entry_number_stem(item.stem, number)) {
                     number = stem_hash64(item.stem);
@@ -940,6 +1036,23 @@ public:
                 std::string ident = std::to_string(number);
                 ident.push_back('\n');
                 ident.append(item.ext);
+                return ident;
+            };
+            std::unordered_map<std::string, std::size_t> files_of_asset;
+            files_of_asset.reserve(scanned.size());
+            for (const auto& row : scanned) {
+                ++files_of_asset[asset_of(row.entry)];
+            }
+            drop_blocked(0u, [&](const StreamEntry& item) {
+                return !is_resource_loose_ext(item.ext) || files_of_asset[asset_of(item)] > 1u;
+            });
+
+            std::unordered_map<std::string, std::size_t> winners;
+            next_entries.reserve(scanned.size());
+            winners.reserve(scanned.size());
+            for (auto& row : scanned) {
+                auto& item = row.entry;
+                std::string ident = asset_of(item);
                 const auto found = winners.find(ident);
                 if (found != winners.end()) {
                     ++stats.skipped_stem_collisions;
@@ -1009,6 +1122,38 @@ public:
             stream_root_ = primary_root;
         }
         return stats;
+    }
+
+    // Has helper threads check the scanned files before the first archive mount needs them.
+    void check_ahead(unsigned helpers,
+                     StreamPreflight::Check check = &preflight_stream_file_ahead) noexcept {
+        try {
+            uint64_t generation = 0u;
+            auto entries = snapshot_entries(&generation);
+            std::vector<StreamPreflight::File> files;
+            files.reserve(entries.size());
+            for (auto& entry : entries) {
+                files.push_back({std::move(entry.local_utf8_path), std::move(entry.ext)});
+            }
+            ahead_.start(generation, std::move(files), helpers, check);
+        } catch (...) {
+            // Only a head start. The mount checks every file no helper has accepted.
+        }
+    }
+
+    // The helpers end after the files they are checking now.
+    void stop_check_ahead() noexcept { ahead_.request_stop(); }
+
+    [[nodiscard]] std::size_t checked_ahead() const { return ahead_.accepted_count(generation()); }
+
+    // preflight_stream_file for one entry of `generation`, unless a helper has accepted the
+    // file and it has not changed since the scan. A refused one is checked again, it may have
+    // been half written then.
+    [[nodiscard]] const char* preflight(uint64_t generation, std::size_t entry_idx,
+                                        const StreamEntry& entry, UnchangedStreamFiles& unchanged) {
+        return ahead_.accepted(generation, entry_idx) && unchanged.contains(entry)
+                   ? nullptr
+                   : preflight_stream_file(entry.local_utf8_path, entry.ext);
     }
 
     // Manually adds a pending stream entry (useful for unit tests and tools).
@@ -1307,6 +1452,20 @@ public:
         return entries_;
     }
 
+    // One scanned entry by its path. scan() keeps the entries sorted by path.
+    [[nodiscard]] bool get_entry_by_path(std::string_view path, StreamEntry& out) const {
+        std::shared_lock lock(mutex_);
+        const auto it = std::lower_bound(entries_.begin(), entries_.end(), path,
+                                         [](const StreamEntry& entry, std::string_view wanted) {
+                                             return entry.local_utf8_path < wanted;
+                                         });
+        if (it == entries_.end() || it->local_utf8_path != path) {
+            return false;
+        }
+        out = *it;
+        return true;
+    }
+
     [[nodiscard]] bool get_entry(std::size_t entry_idx, StreamEntry& out_entry,
                                  const uint64_t* expected_generation = nullptr) const {
         std::shared_lock lock(mutex_);
@@ -1484,6 +1643,8 @@ private:
     mutable std::atomic<uint64_t> late_replacements_{0u};
     mutable std::atomic<uint64_t> skipped_loaded_{0u};
     mutable std::atomic<uint64_t> bind_failures_{0u};
+
+    StreamPreflight ahead_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -1574,13 +1735,8 @@ struct StreamAssetMeta {
     bool required = entry.is_resource || raw.file_type_id == kDrawableType || raw.file_type_id == 4u ||
                     is_mount_only_stream_type(raw.file_type_id) || raw.file_type_id == kMapTypesFileTypeId ||
                     raw.file_type_id == kClipDictFileTypeId || raw.file_type_id == kFrameFilterFileTypeId ||
-                    raw.file_type_id == kMotionMatcherFileTypeId;
-    // Not .zmt: the title keeps many of those as plain RBF0/PSIN data (its phone layouts,
-    // say), for which rsc=0 is right. One that starts with RSC8 is still caught below.
-    for (const auto ext : {"zdd", "ztd", "zdr", "zbn", "zcd", "zft", "zpt",
-                           "zvr", "zmap", "ztyp", "zfd", "zmmd"}) {
-        required = required || anim_detail::ext_is(entry.ext, ext);
-    }
+                    raw.file_type_id == kMotionMatcherFileTypeId || is_resource_loose_ext(entry.ext);
+    // For a plain .zmt rsc=0 is right. One that starts with RSC8 is still caught below.
     const auto& path = entry.local_utf8_path;
     if (!required) {
         // Also recognize RSC8 files with an extension outside the known catalog.
@@ -1633,6 +1789,36 @@ struct StreamSyncSummary {
     bool contended = false;
     const char* map_types_not_ready_reason = nullptr;
 };
+
+// Where one bind-and-register pass spent its time. The game waits for the first one.
+struct StreamPassTimes {
+    using Clock = std::chrono::steady_clock;
+
+    std::size_t checked_ahead = 0u; // Files the helpers had accepted when the pass began.
+    Clock::duration checks{};       // File checks, including waits for a helper's answer.
+    Clock::duration raw_binds{};    // RawStreamer opening the files.
+    Clock::duration registration{};
+
+    template <typename Work>
+    static auto timed(Clock::duration& total, Work&& work) {
+        const auto begin = Clock::now();
+        auto result = work();
+        total += Clock::now() - begin;
+        return result;
+    }
+};
+
+[[nodiscard]] inline std::string describe_stream_pass(const StreamPassTimes& times, std::size_t files,
+                                                      const StreamSyncSummary& summary) {
+    const auto ms = [](StreamPassTimes::Clock::duration time) {
+        return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(time).count()) + " ms";
+    };
+    return "bound " + std::to_string(summary.bound_now) + " of " + std::to_string(files) +
+           " files (checks " + ms(times.checks) + ", " + std::to_string(times.checked_ahead) +
+           " done ahead; RawStreamer " + ms(times.raw_binds) + "), registered " +
+           std::to_string(summary.addons_registered) + " add-ons (" + ms(times.registration) + "), " +
+           std::to_string(summary.not_ready) + " to retry";
+}
 
 enum class MapTypesRequestResult {
     Requested,
@@ -1876,16 +2062,19 @@ public:
         : index_(index), backend_(backend), log_fn_(log_fn), log_user_(log_user) {}
 
     // Binds all `Pending` entries in `index_` via `backend_->bind_raw_file`.
-    std::size_t bind_pending(std::size_t* out_failures = nullptr) {
+    std::size_t bind_pending(std::size_t* out_failures = nullptr, StreamPassTimes* out_times = nullptr) {
         if (out_failures != nullptr) {
             *out_failures = 0u;
         }
+        StreamPassTimes unused{};
+        StreamPassTimes& times = out_times != nullptr ? *out_times : unused;
         if (index_ == nullptr || backend_ == nullptr) {
             return 0u;
         }
 
         uint64_t gen = 0u;
         const auto snapshot = index_->snapshot_entries(&gen);
+        UnchangedStreamFiles unchanged;
         std::size_t bound = 0u;
         std::size_t failed = 0u;
 
@@ -1894,7 +2083,8 @@ public:
             if (entry.state != StreamEntryState::Pending) {
                 continue;
             }
-            if (const char* rejected = preflight_stream_file(entry.local_utf8_path, entry.ext)) {
+            if (const char* rejected = StreamPassTimes::timed(
+                    times.checks, [&] { return index_->preflight(gen, i, entry, unchanged); })) {
                 index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
                 index_->record_bind_failure();
                 ++failed;
@@ -1902,7 +2092,9 @@ public:
                 continue;
             }
             StreamAssetMeta meta{};
-            const uint16_t raw_idx = backend_->bind_raw_file(entry.local_utf8_path.c_str(), meta);
+            const uint16_t raw_idx = StreamPassTimes::timed(times.raw_binds, [&] {
+                return backend_->bind_raw_file(entry.local_utf8_path.c_str(), meta);
+            });
             if (raw_idx == kInvalidRawEntryIndex ||
                 meta.file_type_id >= kInvalidFileTypeId ||
                 (meta.hash32 == 0u && meta.hash64 == 0u)) {
@@ -2064,14 +2256,18 @@ public:
             return summary;
         }
 
+        StreamPassTimes times{};
+        times.checked_ahead = index_->checked_ahead();
         if (!early_addons_only || !early_addon_retry_.prepared(*index_)) {
-            summary.bound_now = bind_pending(&summary.failures);
+            summary.bound_now = bind_pending(&summary.failures, &times);
         }
         if (!early_addons_only) {
             for (const DeferredDonor& d : index_->take_deferred_donors()) {
                 (void)give_donor_texture_list(d);
             }
         }
+        const std::size_t files = summary.bound_now + summary.failures;
+        const auto registration_begin = StreamPassTimes::Clock::now();
 
         const auto reconcile = [&](uint64_t gen, std::size_t i, const StreamEntry& entry) {
 
@@ -2221,6 +2417,11 @@ public:
                 [&](StreamEventKind kind, const char* path, const char* detail) {
                     emit_log(kind, path, detail);
                 });
+        }
+        if (files != 0u) {
+            times.registration = StreamPassTimes::Clock::now() - registration_begin;
+            emit_log(StreamEventKind::PassFinished, nullptr,
+                     describe_stream_pass(times, files, summary).c_str());
         }
         return summary;
     }

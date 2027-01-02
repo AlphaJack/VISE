@@ -187,7 +187,8 @@ After launching the game, open `vise.log` in your runner folder and look for `[v
 [vise-vfs] initial scan: 2 loose override(s) across 1 mount(s) [common:/] (148 KB)
 [vise-vfs] initial stream scan: 4 stream asset(s) (12480 KB, ignored=1)
 [vise-vfs] hooked rage::fiDevice::GetDevice (RVA 0x00968480 -> body 0x00968490)
-[vise-vfs] [stream] hooked strPackfileManager::RegisterStreamingFile (RVA 0x0258E220); bound 4 stream file(s) (0 failed)
+[vise-vfs] [stream] hooked strPackfileManager::RegisterStreamingFile (RVA 0x0258E220)
+[vise-vfs] [stream] startup_ms=5210 bound 4 of 4 files (checks 1 ms, 4 done ahead; RawStreamer 3 ms), registered 3 add-ons (1 ms), 0 to retry
 [vise-vfs] registered submenu inside vise-menu Extensions
 ```
 
