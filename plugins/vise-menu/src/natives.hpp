@@ -239,7 +239,7 @@ inline constexpr uint64_t IS_PED_HUMAN                       = 0x566D8862467FF9E
 inline constexpr uint64_t IS_PED_MALE                        = 0x8B7745B99260A055ULL; // (Ped) -> b (2 -> 1, 0x04BD10A0)
 inline constexpr uint64_t GET_PED_PERSONALITY                = 0xD7A983AE08CAD2D6ULL; // (Ped) -> u32 (2 -> 1, 0x04BCD540)
 inline constexpr uint64_t SET_PED_PERSONALITY                = 0x52D2DBC84749BCF1ULL; // (Ped, u32) -> void (3 -> 0, 0x04BDA380)
-inline constexpr uint64_t CLEAR_PED_MELEE_ACTION_DISABLE_FLAGS = 0x9DE5C2D4763927E9ULL; // (Ped, u64 mask) -> void (3 -> 0, 0x04BC7FB0)
+inline constexpr uint64_t CLEAR_PED_MELEE_ACTION_DISABLE_FLAGS = 0x9DE5C2D4763927E9ULL; // (Ped, const ScrMeleeFlagArray*) -> void (3 -> 0, 0x04BC7FB0; arg2 is scrArray ptr, NEVER a raw bitmask!)
 inline constexpr uint64_t SET_PED_COMBAT_ATTRIBUTES          = 0xF86A1FE660886B8CULL; // (Ped, i32 attr, b) -> void (4 -> 0)
 inline constexpr uint64_t SET_PED_COMBAT_ABILITY             = 0xC94D0257389DD3F2ULL; // (Ped, i32 0..3) -> void (3 -> 0)
 inline constexpr uint64_t SET_PED_ACCURACY                   = 0xE2B62149851047A3ULL; // (Ped, i32 0..100) -> void (3 -> 0)
@@ -1205,6 +1205,47 @@ inline void knock_off_ped_prop_safe(const Invoker& inv,
         static_cast<int32_t>(0),
         vise::Vec3{0.0f, 0.0f, 0.0f},
         false);
+}
+
+// PED::_CLEAR_PED_MELEE_ACTION_DISABLE_FLAGS (0x04BC7FB0 -> 0x04BEE650 -> 0x04BE0950):
+// arg2 is a RAGE script-array pointer, NOT a raw bitmask! Passing a raw u64 bitmask
+// faults at 0x04BE09B2 (`mov eax, [rdx+8]`) while 0x04BC7FB0 holds a global engine lock,
+// causing SEH to unwind past the unlock tail-call and permanently deadlock the game.
+// Verified reads in 0x04BE0950:
+//   +0x08 (u32): element count
+//   +0x10 (u32): element byte stride
+//   +0x28 + i*stride (u32): flag bit index in [0, 63]
+struct alignas(8) ScrMeleeFlagArray {
+    uint64_t header0 = 0u;
+    uint32_t count = 64u;
+    uint32_t pad0c = 0u;
+    uint32_t elem_stride = sizeof(uint32_t);
+    uint32_t pad14[5]{};
+    uint32_t indices[64]{};
+
+    static constexpr ScrMeleeFlagArray make_all_64() noexcept {
+        ScrMeleeFlagArray arr{};
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            arr.indices[i] = i;
+        }
+        return arr;
+    }
+};
+
+static_assert(offsetof(ScrMeleeFlagArray, count) == 0x08u,
+              "ScrMeleeFlagArray::count must match 0x04BE09B2 [rdx+0x08]");
+static_assert(offsetof(ScrMeleeFlagArray, elem_stride) == 0x10u,
+              "ScrMeleeFlagArray::elem_stride must match 0x04BE09BA [rdx+0x10]");
+static_assert(offsetof(ScrMeleeFlagArray, indices) == 0x28u,
+              "ScrMeleeFlagArray::indices must match 0x04BE09CD [rdx+rsi+0x28]");
+
+inline void clear_ped_melee_action_disable_flags_all(const Invoker& inv,
+                                                     vise::NativeHandle ped) noexcept {
+    if (!inv.ready() || !ped.valid()) {
+        return;
+    }
+    static constexpr ScrMeleeFlagArray kAllFlags = ScrMeleeFlagArray::make_all_64();
+    inv.call<void>(hash::CLEAR_PED_MELEE_ACTION_DISABLE_FLAGS, ped, &kAllFlags);
 }
 
 // MAP::REMOVE_BLIP (1 cell: i32* blipHandlePtr; reads 4B dword, unregisters resType 0x10, zeroes 4B dword).

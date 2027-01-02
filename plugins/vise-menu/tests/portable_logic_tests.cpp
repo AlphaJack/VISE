@@ -7685,6 +7685,24 @@ void test_weapon_customizer_logic() {
     CHECK(fallback_weapon_mod_item_name(0x5F5BC59Fu, 0x155872EBu) == "Mag #C59F");
 }
 
+void test_melee_flag_array_abi() {
+    using vise_menu::natives::ScrMeleeFlagArray;
+    constexpr ScrMeleeFlagArray all = ScrMeleeFlagArray::make_all_64();
+    CHECK(offsetof(ScrMeleeFlagArray, count) == 0x08u);
+    CHECK(offsetof(ScrMeleeFlagArray, elem_stride) == 0x10u);
+    CHECK(offsetof(ScrMeleeFlagArray, indices) == 0x28u);
+    CHECK(all.count == 64u);
+    CHECK(all.elem_stride == 4u);
+    uint64_t reconstructed = 0u;
+    for (uint32_t i = 0u; i < all.count; ++i) {
+        const uint32_t idx = all.indices[i];
+        CHECK(idx == i);
+        CHECK(idx < 64u);
+        reconstructed |= (uint64_t{1} << idx);
+    }
+    CHECK(reconstructed == 0xFFFFFFFFFFFFFFFFULL);
+}
+
 int main() {
     if (!test_composition_resource_bound()) return 1;
     test_scarlett_image_cache();
@@ -7770,6 +7788,7 @@ int main() {
     test_npc_spawner_zh_cn_i18n();
     test_zh_cn_override_prefix_precedence_and_v101_i18n();
     test_flight_key_layouts();
+    test_melee_flag_array_abi();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

@@ -24246,8 +24246,7 @@ void Trainer::advance_ped_morph(vise::NativeHandle ped, double dt) {
                                 natives::ped_config_flag::DISABLE_MELEE, false);
                 inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, np,
                                 natives::ped_config_flag::BLOCK_WEAPON_SWITCHING, false);
-                inv_.call<void>(natives::hash::CLEAR_PED_MELEE_ACTION_DISABLE_FLAGS, np,
-                                static_cast<uint64_t>(0xFFFFFFFFFFFFFFFFULL));
+                natives::clear_ped_melee_action_disable_flags_all(inv_, np);
                 inv_.call<void>(natives::hash::SET_PED_FLEE_ATTRIBUTES, np, 0, false);
             }
             constexpr uint32_t kPlayerRelGroupHash = 0x6F0783F5u; // joaat("PLAYER")

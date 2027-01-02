@@ -18,6 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Faster Start With Thousands of Stream Files (`plugins/vise-vfs/`):** when the plugin starts, up to eight helper threads open and check the stream files from `mods/stream/` and packages. Until now the game's first archive mount did this one file after another, while the game waited for the virus scan of each. The checks look a file up once instead of up to seven times, and listing the folders no longer opens every file. A model, texture, animation or map file that Windows lists but does not let the plugin open still gives way to another file for the same asset. If there is none, the log now names it instead of counting it as a skipped link. Registering an animation no longer copies the whole file list and the whole catalog. A new `vise.log` line shows where the time went.
 
+### Fixed
+
+- **NPC Morph Global Lock Deadlock (`plugins/vise-menu/`):** passes a binary-verified RAGE script-array struct (`ScrMeleeFlagArray`) instead of a raw `0xFFFFFFFFFFFFFFFF` integer bitmask to `PED::_CLEAR_PED_MELEE_ACTION_DISABLE_FLAGS` (`0x04BC7FB0`), preventing the `0x04BE09B2` access violation that unwound past the native's lock release and froze the game (`0xCFFFFFFF`) right after **Become Nearest NPC** or any humanoid model morph.
+
 ## [1.3.0] - 2027-01-02
 
 [Full release notes](docs/releases/v1.3.0.md)
