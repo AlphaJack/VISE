@@ -800,10 +800,91 @@ struct AsyncEntityTask {
     bool is_item_task = false;
     uint64_t holder[4]{};
     uint32_t strong_handle = 0u;
+    uintptr_t collector_owner = 0u;
     int32_t tls_slot = -1;
     int32_t frames_polled = 0;
     int32_t max_frames = 300; // Zero keeps polling until the task completes.
     int32_t submit_retries = 0;
+    uint32_t retired_ticks = 0u;
+};
+
+// Matches core's strong_target() handle tag check (0x80000002u).
+[[nodiscard]] constexpr bool is_valid_strong_task_handle(uint32_t handle) noexcept {
+    return (handle & 0x8000000Fu) == 0x80000002u;
+}
+
+// Backoff schedule for retired async tasks in the process-lifetime drain.
+// Polls every tick during the first ~2 s (120 ticks) so normal tasks unpin
+// immediately, then backs off to every 15 ticks (~0.25 s) up to ~10 s, and
+// every 60 ticks (~1 s) thereafter so stalled tasks never add per-frame cost.
+[[nodiscard]] constexpr bool should_poll_retired_async_task(uint32_t retired_ticks) noexcept {
+    if (retired_ticks < 120u) {
+        return true;
+    }
+    if (retired_ticks < 600u) {
+        return ((retired_ticks - 120u) % 15u) == 0u;
+    }
+    return ((retired_ticks - 600u) % 60u) == 0u;
+}
+
+// Fixed-capacity multi-region read cache that avoids uncached VirtualQuery()
+// kernel VAD-lock stalls when probing TLS blocks, script heap strong-handle
+// tables, and async task objects across multiple allocations on the script tick.
+template <std::size_t Capacity = 32u>
+class MultiRegionReadCache {
+public:
+    struct Region {
+        uintptr_t base = 0u;
+        uintptr_t end = 0u;
+    };
+
+    void clear() noexcept {
+        count_ = 0u;
+        next_evict_ = 0u;
+        regions_.fill({});
+    }
+
+    [[nodiscard]] bool contains(uintptr_t addr, std::size_t bytes) const noexcept {
+        if (bytes == 0u || addr > (~uintptr_t{0} - bytes)) {
+            return false;
+        }
+        const uintptr_t end = addr + bytes;
+        for (std::size_t i = 0u; i < count_; ++i) {
+            if (addr >= regions_[i].base && end <= regions_[i].end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(uintptr_t region_base, uintptr_t region_end) noexcept {
+        if (region_end <= region_base) {
+            return;
+        }
+        for (std::size_t i = 0u; i < count_; ++i) {
+            if (regions_[i].base == region_base && regions_[i].end == region_end) {
+                return;
+            }
+            if (region_base <= regions_[i].end && region_end >= regions_[i].base) {
+                regions_[i].base = (region_base < regions_[i].base) ? region_base : regions_[i].base;
+                regions_[i].end = (region_end > regions_[i].end) ? region_end : regions_[i].end;
+                return;
+            }
+        }
+        if (count_ < Capacity) {
+            regions_[count_++] = {region_base, region_end};
+            return;
+        }
+        regions_[next_evict_] = {region_base, region_end};
+        next_evict_ = (next_evict_ + 1u) % Capacity;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return count_; }
+
+private:
+    std::array<Region, Capacity> regions_{};
+    std::size_t count_ = 0u;
+    std::size_t next_evict_ = 0u;
 };
 
 // True while holder[4] is still pinned. Do not clear, assign, or pin over it.

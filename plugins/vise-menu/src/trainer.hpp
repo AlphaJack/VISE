@@ -1162,6 +1162,7 @@ private:
         double elapsed_sec = 0.0;
         std::vector<WeaponAttachment> attachments{};
         bool reselect_after_attachments = false;
+        bool equip_applied = false;
     };
 
     struct QueuedWeaponAcquire {

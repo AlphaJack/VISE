@@ -2550,7 +2550,7 @@ void Trainer::on_script_tick(double dt_seconds) {
             pending_live_dress_cleanup_.active ||
             pending_outfit_strip_.phase != OutfitStripPhase::Idle ||
             pending_wardrobe_op_.phase != WardrobeOpPhase::Idle ||
-            hp.activated || hp.kind == HoverPreviewKind::Wardrobe;
+            hp.kind == HoverPreviewKind::Wardrobe;
         const bool outfit_needed = dev_watch_active || wardrobe_activity ||
                                    (menu_open && is_wardrobe_menu_page(open_page));
         if (outfit_needed) {
@@ -8450,19 +8450,25 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
                        inv_.call<bool>(natives::hash::IS_PED_CARRYING_WEAPON,
                                        ped, pending_weapon_.weapon_key);
     if (owned) {
-        inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
-                        ped, pending_weapon_.weapon_key, true,
-                        static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
-        if (!pending_weapon_.attachments.empty()) {
-            runtime_ext_->weapon_attachments.request(
-                ped,
-                pending_weapon_.weapon_key,
-                std::move(pending_weapon_.attachments),
-                pending_weapon_.reselect_after_attachments,
-                pending_weapon_.display_name);
+        if (!pending_weapon_.equip_applied) {
+            inv_.call<void>(natives::hash::SET_CURRENT_PED_WEAPON,
+                            ped, pending_weapon_.weapon_key, true,
+                            static_cast<int32_t>(0), false, false, static_cast<int32_t>(4));
+            if (!pending_weapon_.attachments.empty()) {
+                runtime_ext_->weapon_attachments.request(
+                    ped,
+                    pending_weapon_.weapon_key,
+                    std::move(pending_weapon_.attachments),
+                    pending_weapon_.reselect_after_attachments,
+                    pending_weapon_.display_name);
+            }
+            runtime_ext_->ammo.request(ped, pending_weapon_.weapon_key);
+            pending_weapon_.equip_applied = true;
+            if (!pending_weapon_.quiet_toast) {
+                const std::string& name = pending_weapon_.display_name;
+                notify(name == "Coil Shocker" ? "Acquired Coil Shocker. Equip requested." : "Acquired & equipped " + name);
+            }
         }
-        runtime_ext_->ammo.request(ped, pending_weapon_.weapon_key);
-        const std::string name = pending_weapon_.display_name;
         const bool quiet = pending_weapon_.quiet_toast;
         if (!release_pending_weapon()) {
             return;
@@ -8470,22 +8476,23 @@ void Trainer::advance_weapon_acquire(vise::NativeHandle ped, double dt) {
         if (quiet) {
             ++pending_kit_granted_;
             advance_weapon_kit_queue(ped);
-        } else {
-            notify(name == "Coil Shocker" ? "Acquired Coil Shocker. Equip requested." : "Acquired & equipped " + name);
         }
         return;
     }
 
     if (pending_weapon_.elapsed_sec >= 4.0) {
-        const std::string name = pending_weapon_.display_name;
+        if (!pending_weapon_.equip_applied) {
+            pending_weapon_.equip_applied = true;
+            if (!pending_weapon_.quiet_toast) {
+                notify("Inventory did not confirm " + pending_weapon_.display_name + " (slot full?)");
+            }
+        }
         const bool quiet = pending_weapon_.quiet_toast;
         if (!release_pending_weapon()) {
             return;
         }
         if (quiet) {
             advance_weapon_kit_queue(ped);
-        } else {
-            notify("Inventory did not confirm " + name + " (slot full?)");
         }
     }
 }

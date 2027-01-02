@@ -75,6 +75,7 @@ struct Mock {
     bool entity_visible = false;
     int32_t entity_alpha = 255;
     bool fail_apply_preset = false;
+    bool defer_delete_entity = false;
     bool restore_allowed = true;
     bool force_apply = true;
     int transient_failures_left = 0;
@@ -416,7 +417,17 @@ struct Mock {
         case natives::hash::DELETE_VEHICLE: {
             CHECK(ctx->arg_count == 1u && (ctx->args[0] & 15u) == 0u);
             auto* handle = reinterpret_cast<natives::AlignedHandle*>(ctx->args[0]);
+            if (hash == natives::hash::DELETE_ENTITY && m.defer_delete_entity) {
+                CHECK(m.entities.count(handle->lo) == 1u);
+                break;
+            }
             CHECK(m.entities.erase(handle->lo) == 1u);
+            m.sync_compat_fields();
+            break;
+        }
+        case natives::hash::DELETE_ENTITY_DEFERRED: {
+            CHECK(ctx->arg_count == 2u);
+            CHECK(m.entities.erase(first64) == 1u);
             m.sync_compat_fields();
             break;
         }
@@ -2449,10 +2460,82 @@ void test_studio_curtain_photo_booth_and_cancel_cleanup() {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void test_weapon_hover_transient_retry_activate_retire_and_deferred_delete() {
+    // 1) Transient submit retry for Weapon uses try_submit_weapon (not vehicle path) and succeeds.
+    {
+        Mock mock;
+        mock.transient_failures_left = 2;
+        mock.result_ready = true;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+        HoverPreview preview({&Mock::submit, &Mock::poll});
+
+        preview.select(inv, kWeapon);
+        preview.tick(inv, kPed, 0.0, false);
+        preview.tick(inv, kPed, 0.181, false); // first attempt fails transiently -> Phase::Submitting
+        CHECK(mock.submissions == 1);
+        preview.tick(inv, kPed, 0.050, false); // second attempt fails transiently
+        CHECK(mock.submissions == 2);
+        preview.tick(inv, kPed, 0.050, false); // third attempt succeeds as Weapon (NOT Vehicle)
+        CHECK(mock.submissions == 3 && mock.submitted == kWeapon.target);
+        preview.tick(inv, kPed, 0.016, false); // poll completes -> weapon preview visible
+        CHECK(mock.entity_exists && mock.visible_count() == 1u);
+
+        // 2) If DELETE_ENTITY leaves the weapon entity alive, delete_entity falls back to DELETE_ENTITY_DEFERRED.
+        mock.defer_delete_entity = true;
+        preview.activate(inv, HoverPreviewKind::Weapon);
+        CHECK(mock.calls[natives::hash::DELETE_ENTITY] == 1);
+        CHECK(mock.calls[natives::hash::DELETE_ENTITY_DEFERRED] == 1);
+        CHECK(!mock.entity_exists && mock.entities.empty());
+        preview.shutdown(inv);
+    }
+
+    // 3) Activating (spawning) a weapon while its hover preview task is still in-flight retires
+    //    the task into abandoned_tasks_ and deletes the late weapon entity once it completes.
+    {
+        Mock mock;
+        mock.manual_task_completion = true;
+        mock.pin_mock_tasks = true;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+        HoverPreview preview({&Mock::submit, &Mock::poll});
+
+        preview.select(inv, kWeapon);
+        preview.tick(inv, kPed, 0.0, false);
+        preview.tick(inv, kPed, 0.181, false); // task #1 in-flight
+        CHECK(mock.submissions == 1 && mock.entities.empty());
+
+        preview.activate(inv, HoverPreviewKind::Weapon);
+        // Selecting a different weapon immediately afterwards must not be stalled by task #1.
+        auto other_weapon = kWeapon;
+        ++other_weapon.row;
+        other_weapon.target.hash = 0x55AA1234u;
+        preview.select(inv, other_weapon);
+        preview.tick(inv, kPed, 0.0, false);
+        preview.tick(inv, kPed, 0.181, false); // task #2 submitted while task #1 is draining
+        CHECK(mock.submissions == 2);
+
+        // Late completion of task #1 deletes its stale weapon object without showing it.
+        mock.ready_task_ids.insert(1u);
+        preview.tick(inv, kPed, 0.016, false);
+        CHECK(mock.calls[natives::hash::DELETE_ENTITY] == 1);
+        CHECK(mock.entities.empty());
+
+        // Task #2 completes normally and displays the new weapon preview.
+        mock.ready_task_ids.insert(2u);
+        preview.tick(inv, kPed, 0.016, false);
+        CHECK(mock.entities.size() == 1u && mock.visible_count() == 1u);
+
+        preview.shutdown(inv);
+        CHECK(mock.entities.empty());
+    }
+}
+
 } // namespace
 
 int run_hover_preview_tests() {
     test_entity_previews();
+    test_weapon_hover_transient_retry_activate_retire_and_deferred_delete();
     test_vehicle_preset_previews();
     test_coquette4_and_multi_kit_zero_blank_matrix();
     test_preset_prewarm_priority_cap_and_release();

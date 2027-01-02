@@ -182,6 +182,8 @@ private:
                                    bool is_other_kit, vise::Vec3 spawn_pos);
     bool try_submit_vehicle(const natives::Invoker& inv, vise::NativeHandle ped,
                             HoverPreviewTarget target);
+    bool try_submit_weapon(const natives::Invoker& inv, vise::NativeHandle ped,
+                           HoverPreviewTarget target);
     void strip_previewed_wardrobe(const natives::Invoker& inv, vise::NativeHandle ped,
                                   const std::vector<uint32_t>& categories,
                                   const std::vector<uint32_t>& items);

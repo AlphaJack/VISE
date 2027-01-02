@@ -2129,6 +2129,72 @@ void test_script_task_token_cache() {
     CHECK(cache.lookup(0x400000u, kTab1, 3u, kHash1) == 0u);
 }
 
+void test_scarlett_region_cache_and_retired_async_backoff() {
+    using namespace vise_menu::scarlett;
+
+    // 1. Strong handle tag validation (matches core_dll.cpp strong_target).
+    CHECK(is_valid_strong_task_handle(0x80000002u));
+    CHECK(is_valid_strong_task_handle(0x80001232u));
+    CHECK(!is_valid_strong_task_handle(0u));
+    CHECK(!is_valid_strong_task_handle(0x00000002u)); // missing bit 31
+    CHECK(!is_valid_strong_task_handle(0x80000001u)); // wrong low nibble
+    CHECK(!is_valid_strong_task_handle(0x80000003u)); // wrong low nibble
+
+    // 2. Retired async task backoff: hot for first 120 ticks (~2s), 4 Hz until 600 (~10s), 1 Hz thereafter.
+    int polls_hot = 0;
+    for (std::uint32_t t = 0u; t < 120u; ++t) {
+        if (should_poll_retired_async_task(t)) ++polls_hot;
+    }
+    CHECK(polls_hot == 120);
+
+    int polls_warm = 0;
+    for (std::uint32_t t = 120u; t < 600u; ++t) {
+        if (should_poll_retired_async_task(t)) ++polls_warm;
+    }
+    CHECK(polls_warm == 32); // 480 / 15
+
+    int polls_cold = 0;
+    for (std::uint32_t t = 600u; t < 1200u; ++t) {
+        if (should_poll_retired_async_task(t)) ++polls_cold;
+    }
+    CHECK(polls_cold == 10); // 600 / 60
+
+    // 3. MultiRegionReadCache: hit, range bounds, coalescing, capacity eviction, clear.
+    MultiRegionReadCache<4u> regions;
+    CHECK(!regions.contains(0x100000u, 8u));
+    CHECK(!regions.contains(0x100000u, 0u)); // zero size rejected
+
+    regions.insert(0x100000u, 0x102000u);
+    CHECK(regions.contains(0x100000u, 8u));
+    CHECK(regions.contains(0x101FF8u, 8u));
+    CHECK(!regions.contains(0x101FFCu, 8u)); // crosses end
+    CHECK(!regions.contains(0x0FFFFCu, 8u)); // starts before begin
+    CHECK(regions.size() == 1u);
+
+    // Adjacent/overlapping region coalesces into a single entry instead of consuming extra slots.
+    regions.insert(0x102000u, 0x104000u);
+    CHECK(regions.size() == 1u);
+    CHECK(regions.contains(0x101FFCu, 16u));
+
+    // Overflow guard on addr + size.
+    CHECK(!regions.contains(~std::uintptr_t{0} - 4u, 8u));
+
+    // Fill to capacity and verify FIFO eviction on overflow.
+    regions.insert(0x200000u, 0x201000u);
+    regions.insert(0x300000u, 0x301000u);
+    regions.insert(0x400000u, 0x401000u);
+    CHECK(regions.size() == 4u);
+    regions.insert(0x500000u, 0x501000u); // evicts 0x100000..0x104000
+    CHECK(regions.size() == 4u);
+    CHECK(!regions.contains(0x100000u, 8u));
+    CHECK(regions.contains(0x200000u, 8u));
+    CHECK(regions.contains(0x500000u, 8u));
+
+    regions.clear();
+    CHECK(regions.size() == 0u);
+    CHECK(!regions.contains(0x500000u, 8u));
+}
+
 
 void test_fuzzer_ub_and_control_char_regressions() {
     using namespace vise_menu;
@@ -7622,6 +7688,7 @@ int main() {
     test_carry_smoothing_and_sanitization();
     test_replaced_ped_action();
     test_script_task_token_cache();
+    test_scarlett_region_cache_and_retired_async_backoff();
     test_fuzzer_ub_and_control_char_regressions();
     test_world_poi_and_scenario_catalogs_portable();
     test_plugin_menu_registry();

@@ -301,6 +301,75 @@ bool safe_read_cached(uintptr_t addr, T& out, ReadableRegionCache& cache) noexce
     return safe_read_bytes_cached(addr, &out, sizeof(T), cache);
 }
 
+// Thread-local multi-region read cache for hot script-tick TLS / strong-handle /
+// async-task / script-program probes (avoids per-call VirtualQuery() kernel VAD-lock
+// stalls under active GTA VI streaming). Automatically cleared on SEH fault or image change.
+struct ScriptRegionReadState {
+    uintptr_t image_base = 0u;
+    MultiRegionReadCache<32u> regions{};
+};
+
+ScriptRegionReadState& script_read_region_state() noexcept {
+    thread_local ScriptRegionReadState tl_state{};
+    const uintptr_t cur_base = game_image_base();
+    if (tl_state.image_base != cur_base) {
+        tl_state.regions.clear();
+        tl_state.image_base = cur_base;
+    }
+    return tl_state;
+}
+
+bool is_readable_script(uintptr_t addr, size_t bytes) noexcept {
+    if (!is_canonical_user_ptr(addr) || bytes == 0u ||
+        addr > std::numeric_limits<uintptr_t>::max() - bytes ||
+        (addr + bytes) > (kMaxUserAddress + 1u)) {
+        return false;
+    }
+    auto& state = script_read_region_state();
+    if (state.regions.contains(addr, bytes)) {
+        return true;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
+        (mbi.Protect & kReadProtectMask) == 0u) {
+        return false;
+    }
+    const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t region_end = region_base + mbi.RegionSize;
+    if ((addr + bytes) > region_end) {
+        return false;
+    }
+    state.regions.insert(region_base, region_end);
+    return true;
+}
+
+bool safe_read_bytes_script(uintptr_t addr, void* dst, size_t len) noexcept {
+    if (!is_readable_script(addr, len)) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+        std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        script_read_region_state().regions.clear();
+        return false;
+    }
+#else
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
+    return true;
+#endif
+}
+
+template <typename T>
+bool safe_read_script(uintptr_t addr, T& out) noexcept {
+    return safe_read_bytes_script(addr, &out, sizeof(T));
+}
+
 struct WritableRegionCache {
     uintptr_t base = 0u;
     uintptr_t end = 0u;
@@ -1142,7 +1211,7 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
         return 0u;
     }
     uintptr_t blk = 0u;
-    if (!safe_read(tls_array + static_cast<uintptr_t>(slot) * sizeof(uintptr_t), blk) || blk < 0x10000u) {
+    if (!safe_read_script(tls_array + static_cast<uintptr_t>(slot) * sizeof(uintptr_t), blk) || blk < 0x10000u) {
         return 0u;
     }
     return blk;
@@ -1205,10 +1274,25 @@ int32_t title_tls_slot(uintptr_t base) noexcept {
     }
     constexpr uintptr_t index_rva = 0x06E08B2Cu; // Scarlett 1.0.2.1 PE _tls_index
     uint32_t slot = 0u;
-    if (base == 0u || !safe_read(base + index_rva, slot) || slot >= 128u) {
+    if (base == 0u || !safe_read_script(base + index_rva, slot) || slot >= 128u) {
         return -1;
     }
     return static_cast<int32_t>(slot);
+}
+
+uintptr_t read_tls_collector_owner(int32_t slot) noexcept {
+    if (slot < 0 || slot >= 128) {
+        slot = title_tls_slot(game_image_base());
+    }
+    const uintptr_t blk = read_tls_block(slot);
+    if (blk == 0u) {
+        return 0u;
+    }
+    uintptr_t heap = 0u;
+    if (!safe_read_script(blk + 0x1470u, heap) || heap < 0x10000u) {
+        return 0u;
+    }
+    return heap;
 }
 
 uintptr_t seh_call_program_getter(uintptr_t fn_addr, uintptr_t ctx) noexcept {
@@ -1278,8 +1362,8 @@ uintptr_t script_program_getter(uintptr_t base, uintptr_t ctx) noexcept {
     constexpr uintptr_t getter_end = 0x20u + sizeof(uintptr_t);
     uintptr_t vtbl = 0u;
     uintptr_t getter = 0u;
-    if (!safe_read(ctx, vtbl) || vtbl < base || !game_image().contains(vtbl - base, getter_end) ||
-        !safe_read(vtbl + 0x20u, getter) || getter < base ||
+    if (!safe_read_script(ctx, vtbl) || vtbl < base || !game_image().contains(vtbl - base, getter_end) ||
+        !safe_read_script(vtbl + 0x20u, getter) || getter < base ||
         !is_exec_rva(getter - base)) {
         return 0u;
     }
@@ -1287,12 +1371,12 @@ uintptr_t script_program_getter(uintptr_t base, uintptr_t ctx) noexcept {
     // The title walks frames backward in 0x38-byte steps to find the program.
     constexpr uintptr_t stride = 0x38u;
     std::array<uintptr_t, 2> frames{};
-    if (!safe_read(ctx + 0x40u, frames) || frames[1] < frames[0]) {
+    if (!safe_read_script(ctx + 0x40u, frames) || frames[1] < frames[0]) {
         return 0u;
     }
     const uintptr_t span = frames[1] - frames[0];
     if (frames[0] % alignof(uintptr_t) != 0u || span > 64u * 0x1000u ||
-        span % stride != 0u || !is_readable_region(frames[0], span + stride)) {
+        span % stride != 0u || !is_readable_script(frames[0], span + stride)) {
         return 0u;
     }
     return getter;
@@ -1304,7 +1388,7 @@ uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
         return 0u;
     }
     uintptr_t ctx = 0u;
-    if (!safe_read(blk + 0x1478u, ctx) || ctx < 0x10000u) {
+    if (!safe_read_script(blk + 0x1478u, ctx) || ctx < 0x10000u) {
         return 0u;
     }
     const uintptr_t getter = script_program_getter(base, ctx);
@@ -1317,9 +1401,9 @@ uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
     }
     uint32_t count = 0u;
     uintptr_t tab = 0u;
-    if (!safe_read(prog + 0x144u, count) || count == 0u || count > 64u ||
-        !safe_read(prog + 0x148u, tab) || tab < 0x10000u ||
-        !is_readable_region(tab, 24u)) {
+    if (!safe_read_script(prog + 0x144u, count) || count == 0u || count > 64u ||
+        !safe_read_script(prog + 0x148u, tab) || tab < 0x10000u ||
+        !is_readable_script(tab, 24u)) {
         return 0u;
     }
     return prog;
@@ -1335,8 +1419,9 @@ uintptr_t find_current_script_program(uintptr_t base, int32_t& out_slot) noexcep
     return prog;
 }
 
-uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle) noexcept {
-    if (handle == 0u) {
+uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle,
+                                uintptr_t expected_owner = 0u) noexcept {
+    if (handle == 0u || !is_valid_strong_task_handle(handle)) {
         return 0u;
     }
     int32_t slot = preferred_slot;
@@ -1348,19 +1433,31 @@ uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle) noexcep
         return 0u;
     }
     uintptr_t heap = 0u;
-    if (!safe_read(blk + 0x1470u, heap) || heap < 0x10000u) {
+    if (!safe_read_script(blk + 0x1470u, heap) || heap < 0x10000u) {
         return 0u;
     }
-    uintptr_t slots = 0u;
-    uint32_t stride = 0u;
-    if (!safe_read(heap + 0x1610u, slots) || slots < 0x10000u ||
-        !safe_read(heap + 0x161Cu, stride) || stride < sizeof(uint64_t) || stride > 0x1000u) {
+    if (expected_owner != 0u && heap != expected_owner) {
+        return 0u;
+    }
+    struct StrongTable {
+        uintptr_t records;
+        uint32_t count;
+        uint32_t stride;
+    } table{};
+    static_assert(sizeof(StrongTable) == 16u);
+    if (!safe_read_script(heap + 0x1610u, table) || table.records < 0x10000u ||
+        table.count == 0u || table.count > 65536u ||
+        table.stride < sizeof(uint64_t) || table.stride > 4096u) {
+        return 0u;
+    }
+    const uint32_t index = (handle >> 4u) & 0xFFFFFFu;
+    if (index >= table.count) {
         return 0u;
     }
     const uintptr_t entry_addr =
-        slots + static_cast<uintptr_t>((handle >> 4u) & 0xFFFFFFu) * static_cast<uintptr_t>(stride);
+        table.records + static_cast<uintptr_t>(index) * static_cast<uintptr_t>(table.stride);
     uint64_t tagged_ptr = 0u;
-    if (!safe_read(entry_addr, tagged_ptr)) {
+    if (!safe_read_script(entry_addr, tagged_ptr) || (tagged_ptr >> 56u) == 0u) {
         return 0u;
     }
     return static_cast<uintptr_t>(tagged_ptr & 0x00FFFFFFFFFFFFFFULL);
@@ -4280,8 +4377,8 @@ uint32_t find_script_task_token_diag(uintptr_t base,
 
     uintptr_t tab = 0u;
     uint32_t count = 0u;
-    if (!safe_read(prog + 0x148u, tab) || tab < 0x10000u ||
-        !safe_read(prog + 0x144u, count) || count == 0u || count > 64u) {
+    if (!safe_read_script(prog + 0x148u, tab) || tab < 0x10000u ||
+        !safe_read_script(prog + 0x144u, count) || count == 0u || count > 64u) {
         return 0u;
     }
     out_ranges = count;
@@ -4302,11 +4399,26 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         uint64_t hash = 0u;
         bool valid = false;
     };
-    static AbsentScan s_absent{};
-    if (s_absent.valid && s_absent.prog == prog && s_absent.tab == tab &&
-        s_absent.count == count && s_absent.hash == type_hash) {
-        return 0u;
+    static std::array<AbsentScan, 16u> s_absent{};
+    static std::size_t s_absent_next = 0u;
+    for (const auto& entry : s_absent) {
+        if (entry.valid && entry.prog == prog && entry.tab == tab &&
+            entry.count == count && entry.hash == type_hash) {
+            return 0u;
+        }
     }
+    auto clear_absent = [&]() noexcept {
+        for (auto& entry : s_absent) {
+            if (entry.valid && entry.prog == prog && entry.tab == tab &&
+                entry.count == count && entry.hash == type_hash) {
+                entry = {};
+            }
+        }
+    };
+    auto record_absent = [&]() noexcept {
+        s_absent[s_absent_next] = AbsentScan{prog, tab, count, type_hash, true};
+        s_absent_next = (s_absent_next + 1u) % s_absent.size();
+    };
 
     struct ScanCursor {
         bool active = false;
@@ -4398,7 +4510,7 @@ uint32_t find_script_task_token_diag(uintptr_t base,
                         const uint32_t found = first + t;
                         s_cache.insert(prog, tab, count, type_hash, found);
                         s_cursor = {};
-                        s_absent = {};
+                        clear_absent();
                         return found;
                     }
                 }
@@ -4411,7 +4523,7 @@ uint32_t find_script_task_token_diag(uintptr_t base,
                     const uint32_t found = first + t;
                     s_cache.insert(prog, tab, count, type_hash, found);
                     s_cursor = {};
-                    s_absent = {};
+                    clear_absent();
                     return found;
                 }
             }
@@ -4420,7 +4532,7 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         s_cursor.range_index = i + 1u;
     }
     if (!s_cursor.scan_incomplete) {
-        s_absent = AbsentScan{prog, tab, count, type_hash, true};
+        record_absent();
     }
     s_cursor = {};
     return 0u;
@@ -4429,14 +4541,14 @@ uint32_t find_script_task_token_diag(uintptr_t base,
 constexpr uintptr_t kSharedRuntimeProgramBases[] = {0x550000000ull, 0x548000000ull};
 
 bool looks_like_script_program(uintptr_t prog) noexcept {
-    if (prog < 0x10000u || !is_readable_region(prog, 0x150u)) {
+    if (prog < 0x10000u || !is_readable_script(prog, 0x150u)) {
         return false;
     }
     uint32_t count = 0u;
     uintptr_t tab = 0u;
-    if (!safe_read(prog + 0x144u, count) || count == 0u || count > 512u ||
-        !safe_read(prog + 0x148u, tab) || tab < 0x10000u ||
-        !is_readable_region(tab, 24u)) {
+    if (!safe_read_script(prog + 0x144u, count) || count == 0u || count > 512u ||
+        !safe_read_script(prog + 0x148u, tab) || tab < 0x10000u ||
+        !is_readable_script(tab, 24u)) {
         return false;
     }
     return true;
@@ -4461,8 +4573,8 @@ uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
 
     uintptr_t tab = 0u;
     uint32_t count = 0u;
-    if (!safe_read(prog + 0x148u, tab) || tab < 0x10000u ||
-        !safe_read(prog + 0x144u, count) || count == 0u || count > 64u) {
+    if (!safe_read_script(prog + 0x148u, tab) || tab < 0x10000u ||
+        !safe_read_script(prog + 0x144u, count) || count == 0u || count > 64u) {
         return 0u;
     }
 
@@ -4568,18 +4680,18 @@ uintptr_t find_lender_program(uintptr_t prog, uint64_t type_hash) noexcept {
             const uintptr_t at = queue[qi];
             uintptr_t tab = 0u;
             uint32_t count = 0u;
-            if (!safe_read(at + 0x148u, tab) || tab < 0x10000u ||
-                !safe_read(at + 0x144u, count) || count == 0u) {
+            if (!safe_read_script(at + 0x148u, tab) || tab < 0x10000u ||
+                !safe_read_script(at + 0x144u, count) || count == 0u) {
                 continue;
             }
             const uint32_t limit = std::min<uint32_t>(count, 512u);
             for (uint32_t i = 0u; i < limit && found == 0u; ++i) {
                 const uintptr_t entry_addr = tab + static_cast<uintptr_t>(i) * 24u;
-                if (!is_readable_region(entry_addr, 24u)) {
+                if (!is_readable_script(entry_addr, 24u)) {
                     break;
                 }
                 uintptr_t imp = 0u;
-                if (!safe_read(entry_addr, imp) || imp < 0x10000u) {
+                if (!safe_read_script(entry_addr, imp) || imp < 0x10000u) {
                     continue;
                 }
                 if (std::find(seen.begin(), seen.end(), imp) != seen.end() ||
@@ -4635,7 +4747,7 @@ struct ProgramLend {
         }
         const uintptr_t blk = read_tls_block(slot);
         uintptr_t ctx = 0u;
-        if (blk == 0u || !safe_read(blk + 0x1478u, ctx) || ctx < 0x10000u) {
+        if (blk == 0u || !safe_read_script(blk + 0x1478u, ctx) || ctx < 0x10000u) {
             assign_diag_reason(out_reason, "lend_no_ctx");
             return false;
         }
@@ -4656,7 +4768,7 @@ struct ProgramLend {
 
         auto try_at = [&](uintptr_t addr) noexcept -> bool {
             uint64_t cur = 0u;
-            if (!safe_read(addr, cur) || cur != static_cast<uint64_t>(own)) {
+            if (!safe_read_script(addr, cur) || cur != static_cast<uint64_t>(own)) {
                 return false;
             }
             if (!seh_write_u64(addr, static_cast<uint64_t>(lender))) {
@@ -4673,11 +4785,11 @@ struct ProgramLend {
 
         auto candidate_block = [&](int32_t off) noexcept -> uintptr_t {
             uintptr_t p = 0u;
-            if (!safe_read(ctx + static_cast<uintptr_t>(off), p) || p < 0x10000u) {
+            if (!safe_read_script(ctx + static_cast<uintptr_t>(off), p) || p < 0x10000u) {
                 return 0u;
             }
             if (p == ctx || p == own || (p >= base && game_image().contains(p - base)) ||
-                !is_readable_region(p, 0x100u) || looks_like_script_program(p)) {
+                !is_readable_script(p, 0x100u) || looks_like_script_program(p)) {
                 return 0u;
             }
             return p;
@@ -4756,7 +4868,7 @@ uint32_t resolve_task_token_or_lender(uintptr_t base,
     if (prog == 0u) {
         return 0u;
     }
-    (void)safe_read(prog + 0x144u, out_ranges);
+    (void)safe_read_script(prog + 0x144u, out_ranges);
     uint32_t token = scan_program_task_token(prog, type_hash);
     if (token != 0u) {
         return token;
@@ -4839,7 +4951,7 @@ namespace {
 
 bool pin_async_entity_task(uintptr_t base, uintptr_t task, int32_t slot,
                            AsyncEntityTask& out_task, std::string* out_reason) noexcept {
-    if (task < 0x10000u || !is_readable_region(task, 0x40u)) {
+    if (task < 0x10000u || !is_readable_script(task, 0x40u)) {
         format_bad_task_ptr_reason(out_reason, task);
         return false;
     }
@@ -4853,9 +4965,12 @@ bool pin_async_entity_task(uintptr_t base, uintptr_t task, int32_t slot,
         assign_diag_reason(out_reason, "zero_strong_handle");
         return false;
     }
+    const int32_t resolved_slot = (slot >= 0) ? slot : title_tls_slot(base);
     out_task.active = true;
     out_task.strong_handle = strong;
-    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
+    out_task.tls_slot = resolved_slot;
+    out_task.collector_owner = read_tls_collector_owner(resolved_slot);
+    out_task.retired_ticks = 0u;
     return true;
 }
 
@@ -5097,7 +5212,7 @@ bool submit_object_create_task(const natives::Invoker& inv,
         return false;
     }
     const uintptr_t task = static_cast<uintptr_t>(nc.return_u64());
-    if (task < 0x10000u || !is_readable_region(task, 0x40u)) {
+    if (task < 0x10000u || !is_readable_script(task, 0x40u)) {
         format_bad_task_ptr_reason(out_reason, task);
         return false;
     }
@@ -5111,12 +5226,15 @@ bool submit_object_create_task(const natives::Invoker& inv,
         assign_diag_reason(out_reason, "zero_strong_handle");
         return false;
     }
+    const int32_t resolved_slot = (slot >= 0) ? slot : title_tls_slot(base);
     out_task.active = true;
     out_task.is_item_task = false;
     out_task.strong_handle = strong;
-    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
+    out_task.tls_slot = resolved_slot;
+    out_task.collector_owner = read_tls_collector_owner(resolved_slot);
     out_task.frames_polled = 0;
     out_task.max_frames = 300;
+    out_task.retired_ticks = 0u;
     return true;
 }
 
@@ -5155,7 +5273,9 @@ bool submit_give_item_task_impl(const natives::Invoker& inv,
     int32_t slot = -1;
     uintptr_t prog = 0u;
     uint32_t ranges = 0u;
-    const uint32_t veh_token = find_script_task_token_diag(base, kVehicleTaskTypeHash, slot, prog, ranges);
+    uintptr_t lender = 0u;
+    const uint32_t veh_token =
+        resolve_task_token_or_lender(base, kVehicleTaskTypeHash, slot, prog, ranges, lender);
     if (veh_token == 0u) {
         format_no_token_reason(out_reason, slot, prog, ranges);
         return false;
@@ -5175,12 +5295,20 @@ bool submit_give_item_task_impl(const natives::Invoker& inv,
     nc.push_u64(0u);
     nc.push_u64(static_cast<uint64_t>(veh_token));
 
-    if (!inv.call_raw(natives::hash::GIVE_ITEM_TO_PED_ASYNC, nc)) {
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, out_reason)) {
+            return false;
+        }
+        called = inv.call_raw(natives::hash::GIVE_ITEM_TO_PED_ASYNC, nc);
+    }
+    if (!called) {
         assign_diag_reason(out_reason, "native_call_failed");
         return false;
     }
     const uintptr_t task = static_cast<uintptr_t>(nc.return_u64());
-    if (task < 0x10000u || !is_readable_region(task, 0x40u)) {
+    if (task < 0x10000u || !is_readable_script(task, 0x40u)) {
         format_bad_task_ptr_reason(out_reason, task);
         return false;
     }
@@ -5190,12 +5318,15 @@ bool submit_give_item_task_impl(const natives::Invoker& inv,
         return false;
     }
     const uint32_t strong = static_cast<uint32_t>(out_task.holder[0]);
+    const int32_t resolved_slot = (slot >= 0) ? slot : title_tls_slot(base);
     out_task.active = true;
     out_task.is_item_task = true;
     out_task.strong_handle = strong; // If 0, poll_async_entity_task completes cleanly on next tick
-    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
+    out_task.tls_slot = resolved_slot;
+    out_task.collector_owner = read_tls_collector_owner(resolved_slot);
     out_task.frames_polled = 0;
     out_task.max_frames = 90;
+    out_task.retired_ticks = 0u;
     return true;
 }
 
@@ -5243,9 +5374,9 @@ int poll_async_entity_task(AsyncEntityTask& task,
         return -1;
     }
 
-    const uintptr_t at = resolve_strong_handle(task.tls_slot, task.strong_handle);
+    const uintptr_t at = resolve_strong_handle(task.tls_slot, task.strong_handle, task.collector_owner);
     uint64_t q[8]{};
-    if (at >= 0x10000u && safe_read_bytes(at, q, sizeof(q))) {
+    if (at >= 0x10000u && safe_read_bytes_script(at, q, sizeof(q))) {
         const uint32_t status = static_cast<uint32_t>((q[2] >> 16u) & 0xFFu);
         if (status < 5u) {
             if (task.max_frames > 0 && task.frames_polled < task.max_frames) {
@@ -5257,6 +5388,7 @@ int poll_async_entity_task(AsyncEntityTask& task,
             return 0;
         }
         task.strong_handle = 0u;
+        task.collector_owner = 0u;
         task.active = false;
         if (task.is_item_task) {
             if (status == 5u) {
@@ -5284,7 +5416,7 @@ int poll_async_entity_task(AsyncEntityTask& task,
 
 namespace {
 
-constexpr std::size_t kMaxRetiredAsyncTasks = 16u;
+constexpr std::size_t kMaxRetiredAsyncTasks = 32u;
 
 std::array<AsyncEntityTask, kMaxRetiredAsyncTasks>& retired_async_tasks() noexcept {
     static std::array<AsyncEntityTask, kMaxRetiredAsyncTasks> tasks{};
@@ -5302,6 +5434,7 @@ bool retire_async_entity_task(AsyncEntityTask& task) noexcept {
     for (AsyncEntityTask& slot : retired) {
         if (!slot.active && slot.strong_handle == 0u) {
             slot = task;
+            slot.retired_ticks = 0u;
             task = {};
             return true;
         }
@@ -5316,6 +5449,13 @@ void poll_retired_async_tasks(const natives::Invoker& inv) noexcept {
     auto& retired = retired_async_tasks();
     for (AsyncEntityTask& slot : retired) {
         if (!slot.active && slot.strong_handle == 0u) {
+            continue;
+        }
+        const uint32_t ticks = slot.retired_ticks;
+        if (slot.retired_ticks < std::numeric_limits<uint32_t>::max()) {
+            ++slot.retired_ticks;
+        }
+        if (!should_poll_retired_async_task(ticks)) {
             continue;
         }
         vise::NativeHandle spawned{};

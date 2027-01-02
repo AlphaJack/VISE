@@ -461,6 +461,9 @@ void HoverPreview::delete_entity(const natives::Invoker& inv, HoverPreviewKind k
     } else {
         natives::delete_entity_safe(inv, entity);
     }
+    if (exists(inv, entity)) {
+        inv.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, entity);
+    }
 }
 
 void HoverPreview::discard_staging_entity(const natives::Invoker& inv) {
@@ -757,6 +760,34 @@ bool HoverPreview::try_submit_vehicle(const natives::Invoker& inv,
     }
     clear_entity(inv, false);
     release_prewarmed_presets(inv);
+    phase_ = Phase::Finished;
+    return false;
+}
+
+bool HoverPreview::try_submit_weapon(const natives::Invoker& inv,
+                                     vise::NativeHandle ped,
+                                     HoverPreviewTarget target) {
+    if (inv.call<bool>(natives::hash::IS_WEAPON_VALID, static_cast<uint32_t>(target.hash))) {
+        const auto pose = preview_pose(inv, ped, target);
+        bool transient_retry = false;
+        if (pose && tasks_.submit(inv, target, pose->position, pose->heading, task_, transient_retry)) {
+            task_target_ = target;
+            task_preset_hash_mode_ = false;
+            task_for_staging_ = false;
+            task_spawn_pos_ = pose->position;
+            heading_ = pose->heading;
+            phase_ = Phase::Creating;
+            return true;
+        }
+        if (pose && transient_retry) {
+            if (phase_ != Phase::Submitting) {
+                elapsed_ = 0.0;
+            }
+            phase_ = Phase::Submitting;
+            return true;
+        }
+    }
+    clear_entity(inv, false);
     phase_ = Phase::Finished;
     return false;
 }
@@ -1088,6 +1119,9 @@ void HoverPreview::select(const natives::Invoker& inv, HoverPreviewSelection sel
         selection.target.hash != 0u &&
         selection.target.hash == requested_model_;
     clear_entity(inv, keep_model);
+    if (task_.active && task_target_.kind == HoverPreviewKind::Weapon) {
+        (void)retire_current_task(inv);
+    }
     if (prewarm_model_hash_ != 0u &&
         (selection.target.kind != HoverPreviewKind::Vehicle ||
          selection.target.hash != prewarm_model_hash_) &&
@@ -1120,6 +1154,9 @@ void HoverPreview::activate(const natives::Invoker& inv, HoverPreviewKind kind,
     turntable_model_ = 0u;
     same_model_variant_switch_ = false;
     clear_entity(inv, false);
+    if (task_.active && task_target_.kind == HoverPreviewKind::Weapon) {
+        (void)retire_current_task(inv);
+    }
     if (kind == HoverPreviewKind::Vehicle) {
         release_prewarmed_presets(inv);
     }
@@ -1479,20 +1516,7 @@ void HoverPreview::tick(const natives::Invoker& inv, vise::NativeHandle ped, dou
         if (target.kind == HoverPreviewKind::Wardrobe) {
             preview_appearance(inv, ped);
         } else if (target.kind == HoverPreviewKind::Weapon) {
-            if (inv.call<bool>(natives::hash::IS_WEAPON_VALID, static_cast<uint32_t>(target.hash))) {
-                const auto pose = preview_pose(inv, ped, target);
-                bool transient_retry = false;
-                if (pose && tasks_.submit(inv, target, pose->position, pose->heading, task_, transient_retry)) {
-                    task_target_ = target;
-                    task_for_staging_ = false;
-                    task_spawn_pos_ = pose->position;
-                    heading_ = pose->heading;
-                    phase_ = Phase::Creating;
-                } else if (pose && transient_retry) {
-                    elapsed_ = 0.0;
-                    phase_ = Phase::Submitting;
-                }
-            }
+            (void)try_submit_weapon(inv, ped, target);
         } else if (inv.call<bool>(natives::hash::IS_MODEL_VALID, target.hash) &&
                    inv.call<bool>(natives::hash::IS_MODEL_A_VEHICLE, target.hash)) {
             const bool already_requested = (requested_model_ == target.hash);
@@ -1527,6 +1551,8 @@ void HoverPreview::tick(const natives::Invoker& inv, vise::NativeHandle ped, dou
             clear_entity(inv, false);
             release_prewarmed_presets(inv);
             phase_ = Phase::Finished;
+        } else if (target.kind == HoverPreviewKind::Weapon) {
+            (void)try_submit_weapon(inv, ped, target);
         } else {
             (void)try_submit_vehicle(inv, ped, target);
         }
