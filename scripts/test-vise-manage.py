@@ -2246,7 +2246,7 @@ class ViseManageTests(unittest.TestCase):
             checks_bad = {c["id"]: c for c in doc_bad["checks"]}
             self.assertEqual(checks_bad["config.vise_ini"]["status"], "error")
             self.assertEqual(checks_bad["config.luau_limit_clamped.max_scripts"]["status"], "warn")
-            self.assertIn("clamped to 256", checks_bad["config.luau_limit_clamped.max_scripts"]["message"])
+            self.assertIn("clamped to 512", checks_bad["config.luau_limit_clamped.max_scripts"]["message"])
 
     def test_doctor_warns_when_the_game_watchdog_is_stopped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
