@@ -246,7 +246,7 @@ const DirectoryWatch::Names& DirectoryWatch::oversized() const noexcept
 
 std::size_t DirectoryWatch::entry_limit() const noexcept
 {
-    return std::max(min_directory_limit, max_scripts_ * 4u);
+    return std::max(min_directory_limit, max_scripts_ * 8u);
 }
 
 void DirectoryWatch::rebuild_observed_from_cache()

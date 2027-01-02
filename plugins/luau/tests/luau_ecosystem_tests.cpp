@@ -14260,7 +14260,7 @@ bool error_messages_tests()
         CHECK(host.logs.warns.size() == 1u);
         CHECK(host.logs.warns[0] ==
               "Luau scripts folder has 3 .luau scripts, over max_scripts = 2, so new scripts and "
-              "edits are not loaded; raise max_scripts under [luau] in vise.ini (up to 256) or run "
+              "edits are not loaded; raise max_scripts under [luau] in vise.ini (up to 512) or run "
               "'vise-manage scripts disable <name> --target <game folder>'");
 
         // Logged once, not on every poll.

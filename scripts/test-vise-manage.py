@@ -2063,10 +2063,10 @@ class ViseManageTests(unittest.TestCase):
             )
 
             # Modify one installed file, delete another, and exceed the default
-            # directory limit (max_scripts 64 * 4 = 256).
+            # directory limit (max_scripts 64 * 8 = 512).
             (target / "scripts" / "vise_trainer.luau").write_text("-- modified\n", encoding="utf-8")
             (target / "plugins" / "vise-menu.asi").unlink()
-            for idx in range(257):
+            for idx in range(513):
                 (target / "scripts" / f"extra_{idx:03d}.txt").write_text("x", encoding="utf-8")
 
             res_warn = run_cli("doctor", "--target", str(target), "--json")
@@ -2078,7 +2078,7 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(checks_by_id["manifest.modified"]["status"], "warn")
             self.assertEqual(checks_by_id["manifest.missing"]["status"], "warn")
             self.assertEqual(checks_by_id["scripts.directory_limit"]["status"], "warn")
-            self.assertIn("256", checks_by_id["scripts.directory_limit"]["message"])
+            self.assertIn("512", checks_by_id["scripts.directory_limit"]["message"])
 
     def test_toggle_item_already_enabled_and_already_disabled_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2309,14 +2309,14 @@ class ViseManageTests(unittest.TestCase):
             report = json.loads(res.stdout)
             checks = {c["id"]: c for c in report["checks"]}
             self.assertEqual(checks["config.luau_limit_clamped.max_scripts"]["status"], "warn")
-            self.assertIn("256", checks["config.luau_limit_clamped.max_scripts"]["message"])
+            self.assertIn("512", checks["config.luau_limit_clamped.max_scripts"]["message"])
             self.assertEqual(checks["config.luau_limit_clamped.max_source_bytes"]["status"], "warn")
             self.assertIn("4096", checks["config.luau_limit_clamped.max_source_bytes"]["message"])
             self.assertEqual(checks["config.luau_limit_clamped.max_storage_bytes"]["status"], "warn")
             self.assertIn("1048576", checks["config.luau_limit_clamped.max_storage_bytes"]["message"])
 
             clamped = {item["key"]: item for item in report["config"]["clamped_limits"]}
-            self.assertEqual(clamped["max_scripts"]["clamped"], 256)
+            self.assertEqual(clamped["max_scripts"]["clamped"], 512)
             self.assertEqual(clamped["max_source_bytes"]["clamped"], 4096)
             self.assertEqual(clamped["max_storage_bytes"]["clamped"], 1048576)
             self.assertEqual(checks["config.luau_limit_clamped.max_memory_bytes"]["status"], "warn")

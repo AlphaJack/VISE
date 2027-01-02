@@ -94,7 +94,7 @@ VALID_MENU_WINDOW_VALUES = frozenset({"hidden", "off", "none"})
 LUAU_MAX_SCRIPT_BYTES = 1024 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
-LUAU_MAX_SCRIPTS_UPPER = 256
+LUAU_MAX_SCRIPTS_UPPER = 512
 LUAU_MIN_SOURCE_BYTES = 4 * 1024
 LUAU_MAX_SOURCE_BYTES_UPPER = 4 * 1024 * 1024
 LUAU_MIN_STORAGE_BYTES = 4 * 1024
@@ -6700,7 +6700,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # 5. Luau scripts inventory & health checks (using effective limits from vise.ini)
     effective_max_scripts = int(cfg["max_scripts"])
     effective_max_source_bytes = int(cfg["max_source_bytes"])
-    effective_directory_limit = max(LUAU_MAX_DIRECTORY_ENTRIES, effective_max_scripts * 4)
+    effective_directory_limit = max(LUAU_MAX_DIRECTORY_ENTRIES, effective_max_scripts * 8)
 
     if scripts_dir.is_symlink():
         add_check(
