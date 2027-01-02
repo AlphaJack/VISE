@@ -416,8 +416,10 @@ typedef struct vise_target_image_info_v1 {
  * vise-bundle.json (such as "packages"); it is NULL when the count is 0.
  *
  * ABI 1.13 appends vfs_packages_dir: the package root vise-vfs reads
- * packages/<id>/ files from (packages_dir in vise-vfs.ini; the same folder as
- * packages_dir unless a player set it). A plugin that writes a package for
+ * packages/<id>/ files from (packages_dir in vise-vfs.ini, relative to the
+ * runner root). It can differ from packages_dir, which follows scripts_dir on
+ * Windows (scripts_dir=custom/scripts gives custom/packages), even without a
+ * vise-vfs.ini. A plugin that writes a package for
  * vise-vfs to serve writes it there. The host accepts size >=
  * VISE_HOST_INFO_V1_V112_SIZE, fills only what fits and sets size to what it
  * filled, so check size >= VISE_HOST_INFO_V1_VFS_SIZE before reading it. */
@@ -682,8 +684,8 @@ typedef struct vise_host_api_v1 {
     /* --- Appended in ABI 1.12 --- */
 
     /* Fill *out_info with VISE's folders, version and feature list ("host_info"
-     * capability). out_info->size must be at least sizeof(vise_host_info_v1);
-     * the host writes no more than out_info->size bytes and sets size to what
+     * capability). out_info->size must be at least VISE_HOST_INFO_V1_V112_SIZE
+     * (set it to sizeof(vise_host_info_v1)); the host writes no more than out_info->size bytes and sets size to what
      * it wrote. Safe from any thread, including vise_plugin_init.
      * VISE_ERR_INVALID_ARG: null or too small out_info.
      * VISE_ERR_UNAVAILABLE: the host has no such information, or the plugin

@@ -1301,8 +1301,13 @@ private:
                 host_info.profiles_dir =
                     vise::core::host_folder_utf8(root_path / utf8_to_path(config.profiles_dir));
                 // What vise-vfs reads: vise-vfs.ini in the runner root, else in the plugins folder.
-                host_info.vfs_packages_dir = vise::core::host_folder_utf8(vise_vfs::packages_dir_for(
-                    root_path, root_path / utf8_to_path(config.plugins_dir)));
+                // A packages_dir that is no path leaves it unknown.
+                try {
+                    host_info.vfs_packages_dir = vise::core::host_folder_utf8(vise_vfs::packages_dir_for(
+                        root_path, root_path / utf8_to_path(config.plugins_dir)));
+                } catch (...) {
+                    host_info.vfs_packages_dir.clear();
+                }
                 (void)core.set_host_info(host_info); // Before any plugin loads.
                 publish_host_info(std::move(host_info));
             }

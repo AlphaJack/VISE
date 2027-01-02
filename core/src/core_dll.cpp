@@ -13940,9 +13940,13 @@ private:
         host_info.profiles_dir =
             vise::core::host_folder_utf8(root_path / utf8_to_path(config.profiles_dir));
         // vise-vfs reads vise-vfs.ini from the runner root (it asks this core for it), else
-        // from its own folder.
-        host_info.vfs_packages_dir =
-            vise::core::host_folder_utf8(vise_vfs::packages_dir_for(root_path, plugins_path));
+        // from its own folder. A packages_dir that is no path (not UTF-8) leaves it unknown.
+        try {
+            host_info.vfs_packages_dir =
+                vise::core::host_folder_utf8(vise_vfs::packages_dir_for(root_path, plugins_path));
+        } catch (...) {
+            host_info.vfs_packages_dir.clear();
+        }
         return host_info;
     }
 
