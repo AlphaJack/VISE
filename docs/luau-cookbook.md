@@ -554,6 +554,47 @@ end)
 - **Execution:** the call runs at once, on the caller's tick, under the providing script's own execution budget. Natives work in the provided function when they would work for the caller. Calls may nest (a provided function may call other exports) up to 8 deep. A provided function cannot `WAIT`: it must return its results right away (start later work with `vise.timer.after`).
 - During its own top-level init a script can already call the names it provides; other scripts see them once it has finished loading. Use `has(name)` or `pcall` when the other mod may not be installed or may load after yours.
 
+### Exposing Typed Mod APIs (`vise.services`)
+
+When a mod exposes a full multi-method API with versioning and lifecycle notifications, use `vise.services` instead of registering flat `vise.exports` names one by one:
+
+```luau
+-- economy.luau (provider)
+local state = vise.hotreload.preserve("economy", function()
+    return { balances = { player1 = 500 } }
+end)
+
+vise.services.register("economy", "1.4.0", {
+    CURRENCY = "USD",
+    get_balance = function(id: string): number
+        return state.balances[id] or 0
+    end,
+    add = function(id: string, delta: number): number
+        local next_bal = (state.balances[id] or 0) + delta
+        state.balances[id] = next_bal
+        return next_bal
+    end,
+})
+```
+
+```luau
+-- shop.luau (consumer)
+local econ = vise.services.get("economy", "1.0.0")
+if econ then
+    vise.log("Balance: " .. econ.get_balance("player1") .. " " .. econ.CURRENCY)
+end
+
+-- Works regardless of load order AND re-fires whenever `economy.luau` hot-reloads:
+local token = vise.services.on_ready("economy", function(api, info)
+    vise.log("Economy ready v" .. info.version .. " (" .. info.provider .. ")")
+    api.add("player1", 100)
+end)
+```
+
+- **Isolation & safety:** `vise.services.get(name, min_version?)` returns a read-only proxy table in the caller's VM. Method calls marshal arguments and return values across VMs with the same execution budget, recursion depth, and `WAIT` guards as `vise.exports`.
+- **Automatic lifecycle cleanup:** hot-reloading a provider atomically hands over the service and re-notifies `on_ready` listeners with the new version. If a provider fails to reload, the running version stays active untouched. When a provider is removed or unloaded, its services are removed immediately and calls on stale proxies raise a clean `pcall`-catchable error.
+- **Discovery:** `vise.services.list()` returns sorted `{ name, version, provider, methods }` entries, `vise.services.info(name)` inspects one service, `vise.services.has(name, min_version?)` checks availability, and `vise.services.off_ready(token)` cancels a listener.
+
 ### Cleaning Up on Reload (`vise.on_unload`)
 
 Saving a script replaces the running version, and until now nothing told the old version it was going away: whatever it had spawned or switched off stayed that way. Register a cleanup handler with `vise.on_unload` and it runs once, right before the version is released:
@@ -618,6 +659,26 @@ end)
 ```
 
 `vise.hot` only lives in memory: nothing is kept across a game restart. Use `vise.storage` for that.
+
+### Automatic Hot-Reload State (`vise.state` & `vise.hotreload`)
+
+For multi-module scripts or zero-boilerplate hot-reloads, every script has a mutable `vise.state` table that VISE automatically snapshots and restores across live reloads, plus keyed helpers under `vise.hotreload`:
+
+```luau
+local hud = vise.hotreload.preserve("hud", function()
+    return { open = false, score = 0 }
+end)
+hud.score += 1
+
+vise.state.last_gen = vise.hotreload.generation()
+if vise.hotreload.is_reloading() then
+    vise.log("Reloaded #" .. tostring(vise.hotreload.generation()) .. " score=" .. tostring(hud.score))
+end
+```
+
+- `vise.hotreload.preserve(key, init_fn?)` returns `vise.state[key]` when already present (including `false`), or runs `init_fn()` (or uses a non-function default / `{}` if omitted), stores it in `vise.state[key]`, and returns it.
+- `vise.hotreload.forget(key)` removes one key, `vise.hotreload.clear()` empties `vise.state` in place, and `vise.hotreload.keys()` returns all sorted string keys.
+- `vise.state` uses the same cycle- and shared-reference-preserving 4 MiB value graph as `vise.hot`, leaves the running script untouched if a candidate reload fails, and frees cleanly on script removal or shutdown.
 
 ---
 

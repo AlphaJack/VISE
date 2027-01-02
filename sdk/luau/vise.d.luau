@@ -7848,6 +7848,62 @@ type ViseHotApi = {
     take: () -> any,
 }
 
+type ViseHotReloadApi = {
+    -- Returns `vise.state[key]` if it survived a hot-reload (including `false`), or runs
+    -- `init_fn()` (or uses a non-function default / `{}` when omitted), stores the result
+    -- in `vise.state[key]`, and returns it. Surviving values use the same 4 MiB graph copy
+    -- as `vise.hot` (nil, booleans, numbers, strings, buffers, tables, shared refs, cycles).
+    preserve: (key: string, init_fn: ((() -> any) | any)?) -> any,
+    -- Removes `key` from `vise.state`. Returns true if the key existed.
+    forget: (key: string) -> boolean,
+    -- Clears all keys from `vise.state` in place.
+    clear: () -> (),
+    -- Returns all string keys currently stored in `vise.state`, sorted.
+    keys: () -> { string },
+    -- True when this script instance was created by hot-reloading a previous version.
+    is_reloading: () -> boolean,
+    -- Hot-reload generation counter: 0 on fresh load, 1 after the first reload, etc.
+    generation: () -> number,
+}
+
+type ViseServiceInfo = {
+    -- Canonical service name (1..128 bytes, e.g. "economy" or "my_mod.inventory").
+    name: string,
+    -- Provider-declared version string (1..64 bytes, e.g. "1.4.0").
+    version: string,
+    -- Display name of the script providing this service.
+    provider: string,
+    -- Sorted list of callable method names exposed by the service.
+    methods: { string },
+}
+
+type ViseServicesApi = {
+    -- Registers a versioned cross-mod service `name` with an `api` table of functions and
+    -- read-only data constants (up to 32 services/script, 64 methods and 64 data fields each).
+    -- Raises if another script owns `name`. Re-registering replaces your service; hot-reloading
+    -- the provider atomically hands over ownership and re-notifies `on_ready` listeners.
+    -- Unloading or removing the provider automatically cleans up the service.
+    register: (name: string, version: string, api: { [string]: any }) -> (),
+    -- Unregisters a service owned by this script. Returns false if not owned.
+    unregister: (name: string) -> boolean,
+    -- Returns a read-only proxy table for `name`, or nil if unavailable (or if `min_version`
+    -- is specified and the provider's semver is lower). Calling methods on the proxy marshals
+    -- arguments/results across isolated script VMs and errors cleanly if the provider unloads.
+    get: (name: string, min_version: string?) -> any?,
+    -- True when `name` is registered (and satisfies optional `min_version`).
+    has: (name: string, min_version: string?) -> boolean,
+    -- Returns read-only metadata for `name`, or nil if not registered.
+    info: (name: string) -> ViseServiceInfo?,
+    -- Returns read-only metadata entries for every active service, sorted by name.
+    list: () -> { ViseServiceInfo },
+    -- Registers a callback invoked with `(api, info)` when service `name` is ready (immediately
+    -- if already active, on activation when registered during init, and again whenever the
+    -- provider reloads/re-registers). Automatically cleaned up on unload; returns a token.
+    on_ready: (name: string, fn: (api: any, info: ViseServiceInfo) -> ()) -> number,
+    -- Cancels a previously registered `on_ready` listener by token.
+    off_ready: (token: number) -> boolean,
+}
+
 type ViseExportsApi = {
     -- Offers `fn` to every script under `name` (1..128 bytes, e.g. "inventory.add_item").
     -- Raises if another script provides the name; providing it again replaces your function.
@@ -9090,6 +9146,9 @@ type ViseMod = {
 type ViseApi = {
     -- Read-only package identity; nil for flat scripts (absent outside packages).
     mod: ViseMod?,
+    -- Mutable per-script state table automatically preserved across live hot-reloads
+    -- (nil, booleans, numbers, strings, buffers, tables, shared refs, cycles; up to 4 MiB).
+    state: { [string]: any },
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
     -- Registers a coroutine tick handler during script initialization (up to 8 per script).
@@ -9119,7 +9178,9 @@ type ViseApi = {
     time: ViseTimeApi,
     perf: VisePerfApi,
     hot: ViseHotApi,
+    hotreload: ViseHotReloadApi,
     exports: ViseExportsApi,
+    services: ViseServicesApi,
     native: ViseNativeApi,
     memory: ViseMemoryApi,
     input: ViseInputApi,

@@ -308,6 +308,18 @@ paths and traversal are rejected. Linux hosts return an unavailable error.
   and `vise.events.emit(name, payload?) -> number` provide a cross-script
   pub/sub event bus with isolated value marshaling, recursion-depth caps, and
   automatic subscription cleanup on script hot-reload or unload.
+- `vise.state` and `vise.hotreload` (`preserve(key, init_fn?)`, `forget(key)`,
+  `clear()`, `keys()`, `is_reloading()`, `generation()`) provide automatic
+  per-script hot-reload state preservation: keys stored in `vise.state` or
+  initialized via `vise.hotreload.preserve` survive live script hot-reloads
+  (preserving shared tables, buffers, and cycles up to 4 MiB) and release
+  cleanly when the script is removed or unloaded.
+- `vise.services` (`register(name, version, api)`, `unregister(name)`,
+  `get(name, min_version?)`, `has(name, min_version?)`, `info(name)`,
+  `list()`, `on_ready(name, fn)`, `off_ready(token)`) provides a versioned
+  cross-mod service registry returning isolated read-only proxy tables with
+  automatic handoff on provider hot-reload and automatic cleanup on provider
+  or consumer unload.
 - `vise.storage.get(key)`, `vise.storage.set(key, value)`,
   `vise.storage.remove(key)`, `vise.storage.clear()`, and `vise.storage.keys()`
   provide sandboxed per-script JSON KV persistence under

@@ -1,5 +1,5 @@
 -- VISE Luau Standard Library Type Definitions (`sdk/luau/vise_stdlib.d.luau`)
--- Typed interfaces for VISE's 24 flagship `scripts/lib/` modules (luau-lsp definition file).
+-- Typed interfaces for VISE's 32 flagship `scripts/lib/` modules (luau-lsp definition file).
 --
 -- VS Code setup (.vscode/settings.json):
 --   "luau-lsp.types.definitionFiles": [
@@ -309,6 +309,25 @@ type WorldHelpersModule = {
     cleanup_modified: () -> boolean,
     reset_all: () -> boolean,
     register_unload_cleanup: (restore_all_overrides: boolean?) -> boolean,
+    pool_available: () -> boolean,
+    get_pool_entities: (kind: number, max_count: number?) -> { string },
+    get_all_peds: (max_count: number?) -> { string },
+    get_all_vehicles: (max_count: number?) -> { string },
+    get_all_objects: (max_count: number?) -> { string },
+    get_nearest_entity: (kind: number, pos: any, radius: number?, exclude: string?) -> string?,
+    get_nearest_ped: (pos: any, radius: number?, exclude: string?) -> string?,
+    get_nearest_vehicle: (pos: any, radius: number?, exclude: string?) -> string?,
+    get_nearest_object: (pos: any, radius: number?, exclude: string?) -> string?,
+    count_entities_in_radius: (kind: number, pos: any, radius: number?) -> number,
+    count_peds_in_radius: (pos: any, radius: number?) -> number,
+    count_vehicles_in_radius: (pos: any, radius: number?) -> number,
+    count_objects_in_radius: (pos: any, radius: number?) -> number,
+    pool_stats: () -> {
+        available: boolean,
+        peds: { capacity: number, count: number },
+        vehicles: { capacity: number, count: number },
+        objects: { capacity: number, count: number },
+    },
 }
 
 -- ============================================================================
@@ -395,6 +414,7 @@ type UiKitModule = {
     is_open: (target: any) -> boolean,
     toggle_open: (target: any) -> (),
     hud: (fn: (number) -> ()) -> (),
+    phone_surface: (on: boolean) -> (),
     text: (text: string, x: number, y: number, opts: { [string]: any }?) -> (number, number),
     image: (path: string, x: number, y: number, w: number, h: number, color: { number }?) -> (),
     hints: (list: { { any } }, right_x: number?, cap_top: number?) -> number,
@@ -1065,6 +1085,200 @@ type WeaponHelpersModule = {
     reset_all: (weapon_or_hash: (string | number)?) -> boolean,
 }
 
+-- ============================================================================
+-- 25. scripts/lib/math_helpers.luau
+-- ============================================================================
+
+type MathHelpersModule = {
+    clamp: (v: number, lo: number, hi: number) -> number,
+    lerp: (a: number, b: number, t: number) -> number,
+    inv_lerp: (a: number, b: number, v: number) -> number,
+    remap: (v: number, in_lo: number, in_hi: number, out_lo: number, out_hi: number, clamp_output: boolean?) -> number,
+    smoothstep: (edge0: number, edge1: number, x: number) -> number,
+    deg_to_rad: (deg: number) -> number,
+    rad_to_deg: (rad: number) -> number,
+    round: (v: number) -> number,
+    vec3_dist_sq: (ax: number, ay: number, az: number, bx: number, by: number, bz: number) -> number,
+    vec3_dist: (ax: number, ay: number, az: number, bx: number, by: number, bz: number) -> number,
+    vec3_lerp: (ax: number, ay: number, az: number, bx: number, by: number, bz: number, t: number) -> (number, number, number),
+    vec3_dot: (ax: number, ay: number, az: number, bx: number, by: number, bz: number) -> number,
+    vec3_len: (x: number, y: number, z: number) -> number,
+    vec3_normalize: (x: number, y: number, z: number) -> (number, number, number),
+}
+
+-- ============================================================================
+-- 26. scripts/lib/door_helpers.luau
+-- ============================================================================
+
+type DoorHelperInfo = {
+    id: string,
+    flags: number,
+    open_ratio: number,
+    target_ratio: number,
+    locked: boolean,
+    broken: boolean,
+    permanently_locked: boolean,
+}
+
+type DoorHelperPos = {
+    x: number,
+    y: number,
+    z: number,
+}
+
+type DoorHelpersModule = {
+    FLAG_LOCKED: number,
+    FLAG_BROKEN_MASK: number,
+    FLAG_BROKEN_VALUE: number,
+    FLAGS_PERMANENTLY_LOCKED: number,
+    DEFAULT_DRIVE_MODE: number,
+    available: () -> boolean,
+    count: () -> number,
+    list: (max_count: number?) -> { string },
+    get_info: (door_id: string | number) -> DoorHelperInfo?,
+    get_pos: (door_id: string | number) -> DoorHelperPos?,
+    find_nearest: (pos_or_x: any, radius_or_y: number?, z_arg: number?, radius_arg: number?) -> string?,
+    is_locked: (target: any) -> boolean,
+    is_broken: (target: any) -> boolean,
+    is_permanently_locked: (target: any) -> boolean,
+    unlock: (door_id: string | number) -> boolean,
+    lock: (door_id: string | number, mask: number?) -> boolean,
+    set_open_ratio: (door_id: string | number, ratio: number, drive_mode: number?, instant: boolean?) -> boolean,
+}
+
+-- ============================================================================
+-- 27. scripts/lib/list_menu_helpers.luau
+-- ============================================================================
+
+type ListMenuRow = string | number | { text: string | number, enabled: boolean? }
+
+type ListMenuOptions = {
+    highlight: number?,
+    stay_open: boolean?,
+    x: number?,
+    y: number?,
+    z: number?,
+}
+
+type ListMenuHelpersModule = {
+    LABEL_POOL: { number },
+    open: (rows: { ListMenuRow }, options: ListMenuOptions?) -> (boolean, string?),
+    update: () -> (string?, number?),
+    set_enabled: (row: number, on: boolean) -> (boolean, string?),
+    is_enabled: (row: number) -> boolean,
+    is_open: () -> boolean,
+    highlighted: () -> number,
+    close: () -> (),
+}
+
+-- ============================================================================
+-- 28. scripts/lib/prompt_helpers.luau
+-- ============================================================================
+
+type PromptHelpersModule = {
+    set_text: (id: number, text: string) -> (boolean, string?),
+    at: (x: number, y: number, z: number, text: string?) -> (number?, string?),
+    on: (entity: string, text: string?, ox: number?, oy: number?, oz: number?) -> (number?, string?),
+    exists: (id: number) -> boolean,
+    pressed: (id: number) -> boolean,
+    remove: (id: number) -> (boolean, string?),
+    remove_all: () -> (boolean, string?),
+}
+
+-- ============================================================================
+-- 29. scripts/lib/prompt_hub.luau
+-- ============================================================================
+
+type PromptHubSpec = {
+    id: string,
+    text: string | (() -> string),
+    group: string?,
+    priority: number?,
+    range: number?,
+    pos: { number }?,
+    entity: string?,
+    offset: { number }?,
+    enabled: boolean?,
+    on_press: ((entry: any) -> ())?,
+}
+
+type PromptHubModule = {
+    set_group_limit: (group: string, max_active: number) -> (),
+    register: (spec: PromptHubSpec) -> any,
+    unregister: (id: string) -> boolean,
+    clear: () -> number,
+    active_ids: (group: string?) -> { string },
+    count: () -> number,
+    tick: (dt: number?) -> (),
+}
+
+-- ============================================================================
+-- 30. scripts/lib/world_nav.luau
+-- ============================================================================
+
+type WorldNavZoneState = "entered" | "inside" | "exited" | "outside"
+
+type WorldNavZoneWatch = {
+    x: number,
+    y: number,
+    z: number,
+    enter_radius: number,
+    exit_radius: number,
+    use_2d: boolean,
+    max_dz: number?,
+    update: (self: WorldNavZoneWatch, px: number, py: number, pz: number) -> WorldNavZoneState,
+    is_inside: (self: WorldNavZoneWatch) -> boolean,
+    distance: (self: WorldNavZoneWatch, px: number, py: number, pz: number) -> number,
+    set_center: (self: WorldNavZoneWatch, x: number, y: number, z: number) -> (),
+    reset: (self: WorldNavZoneWatch) -> (),
+}
+
+type WorldNavModule = {
+    BLIP_STYLE_WAYPOINT: number,
+    COLORS: { WHITE: number, YELLOW: number, RED: number, OBJECTIVE: number },
+    hooks: { [string]: any },
+    ZoneWatch: { new: (x: number, y: number, z: number, enter_radius: number, exit_radius: number?, opts: any?) -> WorldNavZoneWatch },
+    BlipTracker: { new: () -> any },
+    dist2d: (ax: number, ay: number, bx: number, by: number) -> number,
+    dist3d: (ax: number, ay: number, az: number, bx: number, by: number, bz: number) -> number,
+    normalize_heading: (rad: number) -> number,
+    angle_delta: (from_rad: number, to_rad: number) -> number,
+    heading_between: (ax: number, ay: number, bx: number, by: number) -> number,
+    offset_from_heading: (x: number, y: number, z: number, heading_rad: number, forward: number, right: number?, up: number?) -> (number, number, number),
+    is_within: (ax: number, ay: number, az: number, bx: number, by: number, bz: number, radius: number, use_2d: boolean?) -> boolean,
+    player_coords: () -> (boolean, number, number, number),
+    resolve_ground_z: (x: number, y: number, z: number?, opts: any?) -> (boolean, number),
+    add_coord_blip: (x: number, y: number, z: number, opts: any?) -> number?,
+    add_entity_blip: (entity: string, opts: any?) -> number?,
+    add_radius_blip: (x: number, y: number, z: number, radius: number, opts: any?) -> number?,
+    remove_blip: (id: number) -> boolean,
+    set_waypoint: (x: number, y: number, z: number, flags: number?) -> boolean,
+    clear_waypoint: () -> boolean,
+    start_gps_route: (slot: number, x: number, y: number, z: number, opts: any?) -> boolean,
+    stop_gps_route: (slot: number) -> boolean,
+    tick: () -> (),
+    cleanup: () -> number,
+}
+
+-- ============================================================================
+-- 31. scripts/lib/debug_inspect.luau
+-- ============================================================================
+
+type DebugInspectModule = {
+    probe_native: (name: string, ...any) -> { [string]: any },
+    player: () -> { [string]: any },
+    anim: (dict: (string | number)?, clip: (string | number)?) -> { [string]: any },
+    env: () -> { [string]: any },
+}
+
+-- ============================================================================
+-- 32. scripts/lib/anim_visualizer.luau
+-- ============================================================================
+
+type AnimVisualizerModule = {
+    new: (opts: any?) -> any,
+}
+
 -- Registry mapping canonical `require("<name>")` module names to their typed interfaces.
 type ViseStdlibModules = {
     vise_helpers: ViseHelpersModule,
@@ -1091,4 +1305,12 @@ type ViseStdlibModules = {
     vise_test: ViseTestModule,
     pose_helpers: PoseHelpersModule,
     weapon_helpers: WeaponHelpersModule,
+    math_helpers: MathHelpersModule,
+    door_helpers: DoorHelpersModule,
+    list_menu_helpers: ListMenuHelpersModule,
+    prompt_helpers: PromptHelpersModule,
+    prompt_hub: PromptHubModule,
+    world_nav: WorldNavModule,
+    debug_inspect: DebugInspectModule,
+    anim_visualizer: AnimVisualizerModule,
 }
