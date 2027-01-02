@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Own Body for Register Clones (`plugins/vise-vfs/`):** a `register` clone in `tables.json` takes `body` (`omit`, `clear_slots`, `clear_visuals`): the donor's body visual and body part are copied under the new vehicle, listed attachments taken off, one appearance kept and the presets that choose the body rewritten, with cleared choices set to nothing.
+
 ## [1.3.0] - 2027-01-02
 
 [Full release notes](docs/releases/v1.3.0.md)

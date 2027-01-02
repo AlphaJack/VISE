@@ -1377,14 +1377,27 @@ struct SetValue {
     std::array<std::uint8_t, 3> rgb{};
 };
 
+// A register clone's own body (`body`): the donor's body visual and body part copied under
+// the new vehicle, instead of shared with the donor. `omit`: visuals (model names, or `0x`
+// and 16 hex digits) taken off the body part. `clear_slots`: slots (names, or `0x` and 8 hex
+// digits) whose choices are set to nothing and whose parts are taken off. `clear_visuals`:
+// visuals whose parts (made only of them) are taken off, and a choice of only such parts is
+// set to nothing.
+struct BodySpec {
+    std::vector<std::string> omit;
+    std::vector<std::string> clear_slots;
+    std::vector<std::string> clear_visuals;
+};
+
 // `as` gets a copy of `from`'s rows. `set` writes fields by the table's own field names
-// (register and handling), and `sheets` are the vehicle's own sheets (`<as>_<sheet>`), named
-// in place of the donor's (register only).
+// (register and handling), `sheets` are the vehicle's own sheets (`<as>_<sheet>`), named
+// in place of the donor's, and `body` gives it a body of its own (register only).
 struct CloneSpec {
     std::string from;
     std::string as;
     std::vector<std::pair<std::string, SetValue>> set;
     std::vector<std::string> sheets;
+    std::optional<BodySpec> body;
 };
 
 // The sheets of a model that a clone can name as the vehicle's own.
@@ -1452,6 +1465,21 @@ namespace detail {
     }
     out = (static_cast<std::uint64_t>(hi) << 32u) | lo;
     return true;
+}
+
+// A name in a clone's `body`: a slot (`slot`) or visual's name, 1 to 255 letters, digits,
+// `_`, `-` or `.`, not starting with `0x`; or `0x` and 8 hex digits (a slot) or 16 (a visual).
+[[nodiscard]] inline bool valid_body_name(std::string_view s, bool slot) {
+    std::uint32_t h32 = 0u;
+    std::uint64_t h64 = 0u;
+    if (slot ? parse_hash32(s, h32) : parse_hash64(s, h64)) {
+        return true;
+    }
+    const bool hex_prefix = s.size() >= 2u && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+    return !s.empty() && s.size() <= 255u && !hex_prefix && std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+               c == '.';
+    });
 }
 
 // The hash a field or enum entry is named by: `0x` and 8 hex digits as it is, else the name's.
@@ -1528,6 +1556,13 @@ inline constexpr std::uint32_t kGroup = 0x78814510u;
 inline constexpr std::uint32_t kAppearance = 0x51019114u;
 inline constexpr std::uint32_t kPreset = 0xfc1c7000u;
 inline constexpr std::uint32_t kModel = 0xe59aa857u;
+// The rows an own body (`body`) copies or rewrites: body visuals (a key and the model they
+// draw), parts (a key, a slot, the visuals they are made of), a preset's choices per slot
+// and the weighted parts of a choice.
+inline constexpr std::uint32_t kVisual = 0x77f2b89eu;
+inline constexpr std::uint32_t kPart = 0x0caef606u;
+inline constexpr std::uint32_t kChoice = 0x3aace08du;
+inline constexpr std::uint32_t kWeight = 0x6442e507u;
 // Blocks of plain values: NUL-ended strings, 32-bit keys.
 inline constexpr std::uint32_t kStrings = 0x10u;
 inline constexpr std::uint32_t kKeys = 0x4au;
@@ -1559,6 +1594,18 @@ inline constexpr std::size_t kPresetParent = 124u;
 inline constexpr std::size_t kModelName = 8u;
 inline constexpr std::size_t kModelInner = 120u;
 inline constexpr std::size_t kModelHandling = 172u;
+// An own body's fields.
+inline constexpr std::size_t kVisualModel = 32u;
+inline constexpr std::size_t kPartSlot = 12u;
+inline constexpr std::size_t kPartElements = 32u;
+inline constexpr std::size_t kGroupParts = 40u;
+inline constexpr std::size_t kAppearanceParts = 32u;
+inline constexpr std::size_t kPresetChoices = 48u;
+inline constexpr std::size_t kChoiceWeights = 8u;
+inline constexpr std::size_t kVisualSize = 48u;
+inline constexpr std::size_t kPartSize = 72u;
+inline constexpr std::size_t kChoiceSize = 64u;
+inline constexpr std::size_t kWeightSize = 8u;
 // The model's arrays of dependency keys ({ u32 capacity, u32 count, u64 reference }): three
 // of its own, two in the structure at +120.
 inline constexpr std::array<std::size_t, 5> kDependencies{64u, 80u, 96u, 128u, 144u};
@@ -1827,6 +1874,255 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string
     return std::find(spec.sheets.begin(), spec.sheets.end(), sheet) != spec.sheets.end();
 }
 
+// The field of `type` at `offset` is an array of structures of `element`.
+[[nodiscard]] inline bool has_struct_array(const Schemas& s, std::uint32_t type, std::size_t offset,
+                                           std::uint32_t element) {
+    const auto it = s.find(type);
+    if (it == s.end()) {
+        return false;
+    }
+    const auto* f = field_at(it->second, offset);
+    if (f == nullptr || ((*f)[2] & 0xffffu) != kTypeArray) {
+        return false;
+    }
+    const std::size_t e = (*f)[2] >> 16u;
+    return e < it->second.fields.size() && it->second.fields[e][2] == kTypeStruct && it->second.fields[e][3] == element;
+}
+
+// The register has the rows and fields an own body copies and rewrites, where it does.
+inline void check_body_layout(const Schemas& s) {
+    const auto sized = [&s](std::uint32_t type, std::size_t size) {
+        const auto it = s.find(type);
+        return it != s.end() && it->second.size == size;
+    };
+    const bool ok = sized(kVisual, kVisualSize) && sized(kPart, kPartSize) && sized(kChoice, kChoiceSize) &&
+                    sized(kWeight, kWeightSize) &&
+                    has_fields(s, kVisual, {{kKey, kTypeHash}, {kVisualModel, kTypeHash64}}) &&
+                    has_fields(s, kPart, {{kKey, kTypeHash}, {kPartSlot, kTypeHash}, {kPartElements, kTypeArray}}) &&
+                    has_fields(s, kGroup, {{kGroupParts, kTypeArray}}) &&
+                    has_fields(s, kAppearance, {{kAppearanceParts, kTypeArray}}) &&
+                    has_struct_array(s, kPreset, kPresetChoices, kChoice) &&
+                    has_struct_array(s, kChoice, kChoiceWeights, kWeight);
+    ensure(ok, "the register's body rows are laid out otherwise (another game version?)");
+}
+
+// An array field at `at` ({ u32 capacity, u32 count, u64 reference }): where its `count`
+// elements of `stride` bytes are, in a block of `type`.
+struct ArrayAt {
+    std::size_t count = 0u;
+    std::size_t at = 0u;
+};
+
+[[nodiscard]] inline ArrayAt array_at(View d, const std::vector<Row>& r, std::size_t at, std::size_t stride,
+                                      std::uint32_t type) {
+    const std::size_t cap = u32(d, at);
+    const std::size_t n = u32(d, at + 4u);
+    if (n == 0u) {
+        return {};
+    }
+    ensure(n <= cap, "an array holds more than its capacity");
+    return ArrayAt{n, resolve(d, r, u64(d, at + 8u), stride * n, type)};
+}
+
+// The keys of the key array at `at`.
+[[nodiscard]] inline std::vector<std::uint32_t> keys_at(View d, const std::vector<Row>& r, std::size_t at) {
+    const ArrayAt a = array_at(d, r, at, 4u, kKeys);
+    std::vector<std::uint32_t> out;
+    for (std::size_t k = 0; k < a.count; ++k) {
+        out.push_back(u32(d, a.at + 4u * k));
+    }
+    return out;
+}
+
+// A visual named in `body`: the 64-bit key of its model, by name or `0x` and 16 hex digits.
+[[nodiscard]] inline std::uint64_t visual_model(std::string_view name) {
+    std::uint64_t v = 0u;
+    return parse_hash64(name, v) ? v : name64(name);
+}
+
+// A slot named in `body`: joaat of its name, or `0x` and 8 hex digits.
+[[nodiscard]] inline std::uint32_t slot_key(std::string_view name) {
+    std::uint32_t v = 0u;
+    return parse_hash32(name, v) ? v : vc::joaat(name);
+}
+
+// What an own body copies and rewrites, chosen from the donor's rows.
+struct BodyPlan {
+    std::size_t visual = 0u;  // the donor's body visual row (file offset)
+    std::size_t part = 0u;    // the donor's body part row
+    std::uint32_t visual_key = 0u;
+    std::uint32_t part_key = 0u;
+    std::set<std::uint32_t> omit;     // visual keys taken off the body part
+    std::set<std::uint32_t> slots;    // cleared slots
+    std::set<std::uint32_t> cleared;  // parts taken off the appearance; a choice of only them is nothing
+    std::size_t appearance = 0u;      // the one appearance kept
+    std::vector<std::size_t> presets; // the presets kept, in the donor's order
+    std::set<std::size_t> binding;    // of those, the ones that choose the body part
+    std::uint64_t nothing = 0u;       // a stock reference to the weighted part { null, 100 }; 0: none
+};
+
+// The own body of `spec` over the donor's `appearances` and `presets` (its family's).
+[[nodiscard]] inline BodyPlan plan_body(View d, const std::vector<Row>& r, const Schemas& s, const CloneSpec& spec,
+                                        const std::vector<std::size_t>& appearances,
+                                        const std::vector<std::size_t>& presets) {
+    check_body_layout(s);
+    const BodySpec& body = *spec.body;
+    const std::uint64_t from_id = name64(spec.from);
+    const std::uint64_t as_id = name64(spec.as);
+    BodyPlan plan;
+    const std::vector<std::size_t> visuals = rows_of(d, r, s, kVisual);
+    const auto visuals_of = [&](std::uint64_t model) {
+        std::vector<std::size_t> out;
+        for (const std::size_t v : visuals) {
+            if (u64(d, v + kVisualModel) == model) {
+                out.push_back(v);
+            }
+        }
+        return out;
+    };
+    ensure(visuals_of(as_id).empty(), "the register has a body visual of that name already");
+    const std::vector<std::size_t> body_visuals = visuals_of(from_id);
+    if (body_visuals.size() != 1u) {
+        fail("'" + spec.from + "' has " + std::to_string(body_visuals.size()) + " body visuals (one is needed)");
+    }
+    plan.visual = body_visuals.front();
+    plan.visual_key = u32(d, plan.visual + kKey);
+    const std::vector<std::size_t> parts = rows_of(d, r, s, kPart);
+    std::map<std::uint32_t, std::vector<std::uint32_t>> elements;  // part key -> its visuals
+    std::vector<std::size_t> body_parts;
+    for (const std::size_t p : parts) {
+        const std::vector<std::uint32_t> e = keys_at(d, r, p + kPartElements);
+        if (std::find(e.begin(), e.end(), plan.visual_key) != e.end()) {
+            body_parts.push_back(p);
+        }
+        elements[u32(d, p + kKey)] = e;
+    }
+    if (body_parts.size() != 1u) {
+        fail("the body visual of '" + spec.from + "' is in " + std::to_string(body_parts.size()) +
+             " parts (one is needed)");
+    }
+    plan.part = body_parts.front();
+    plan.part_key = u32(d, plan.part + kKey);
+    const std::vector<std::uint32_t>& on_body = elements[plan.part_key];
+    ensure(std::count(on_body.begin(), on_body.end(), plan.visual_key) == 1, "the body visual is on its part twice");
+    for (const std::string& name : body.omit) {
+        const std::vector<std::size_t> found = visuals_of(visual_model(name));
+        if (found.size() != 1u) {
+            fail("body.omit: '" + name + "' is " + std::to_string(found.size()) + " visuals (one is needed)");
+        }
+        const std::uint32_t k = u32(d, found.front() + kKey);
+        if (std::count(on_body.begin(), on_body.end(), k) != 1 || k == plan.visual_key) {
+            fail("body.omit: '" + name + "' is not on the body part once");
+        }
+        plan.omit.insert(k);
+    }
+    std::set<std::uint32_t> clear_visuals;
+    for (const std::string& name : body.clear_visuals) {
+        const std::vector<std::size_t> found = visuals_of(visual_model(name));
+        if (found.empty()) {
+            fail("body.clear_visuals: no visual '" + name + "'");
+        }
+        for (const std::size_t v : found) {
+            clear_visuals.insert(u32(d, v + kKey));
+        }
+    }
+    for (const std::string& name : body.clear_slots) {
+        plan.slots.insert(slot_key(name));
+    }
+    for (const std::size_t p : parts) {
+        const std::vector<std::uint32_t>& e = elements[u32(d, p + kKey)];
+        const bool only_cleared = !e.empty() && std::all_of(e.begin(), e.end(), [&](std::uint32_t v) {
+            return clear_visuals.count(v) != 0u;
+        });
+        if (only_cleared || plan.slots.count(u32(d, p + kPartSlot)) != 0u) {
+            plan.cleared.insert(u32(d, p + kKey));
+        }
+    }
+    ensure(plan.cleared.count(plan.part_key) == 0u, "body: the body part itself is cleared");
+
+    // The presets that choose the body part, and the parents they name (kept as they are).
+    const std::uint32_t null = vc::joaat("null");
+    std::map<std::uint32_t, std::size_t> by_key;
+    for (const std::size_t p : presets) {
+        by_key[u32(d, p + kKey)] = p;
+        const ArrayAt choices = array_at(d, r, p + kPresetChoices, kChoiceSize, kChoice);
+        bool binds = false;
+        for (std::size_t j = 0; j < choices.count; ++j) {
+            const std::size_t c = choices.at + kChoiceSize * j;
+            const ArrayAt weights = array_at(d, r, c + kChoiceWeights, kWeightSize, kWeight);
+            for (std::size_t k = 0; k < weights.count; ++k) {
+                const std::uint32_t part = u32(d, weights.at + kWeightSize * k);
+                binds = binds || part == plan.part_key;
+                // What a cleared slot chooses is taken off the appearance too.
+                if (plan.slots.count(u32(d, c)) != 0u && part != null) {
+                    plan.cleared.insert(part);
+                }
+            }
+        }
+        if (binds) {
+            plan.binding.insert(p);
+        }
+    }
+    if (plan.binding.empty()) {
+        fail("no preset of '" + spec.from + "' chooses its body part");
+    }
+    ensure(plan.cleared.count(plan.part_key) == 0u, "body: a cleared slot chooses the body part");
+    std::set<std::size_t> keep = plan.binding;
+    for (std::vector<std::size_t> todo(plan.binding.begin(), plan.binding.end()); !todo.empty();) {
+        const std::size_t p = todo.back();
+        todo.pop_back();
+        const auto it = by_key.find(u32(d, p + kPresetParent));
+        if (it != by_key.end() && keep.insert(it->second).second) {
+            todo.push_back(it->second);
+        }
+    }
+    for (const std::size_t p : presets) {
+        if (keep.count(p) != 0u) {
+            plan.presets.push_back(p);
+        }
+    }
+
+    // The appearance with the body part whose other parts draw the fewest visuals.
+    std::optional<std::pair<std::pair<std::size_t, std::size_t>, std::size_t>> best;
+    for (const std::size_t a : appearances) {
+        const std::vector<std::uint32_t> installed = keys_at(d, r, a + kAppearanceParts);
+        if (std::count(installed.begin(), installed.end(), plan.part_key) != 1) {
+            continue;
+        }
+        std::size_t drawn = 0u;
+        for (const std::uint32_t k : installed) {
+            if (const auto it = elements.find(k); k != plan.part_key && it != elements.end()) {
+                drawn += it->second.size();
+            }
+        }
+        const std::pair<std::size_t, std::size_t> score{drawn, installed.size()};
+        if (!best || score < best->first) {
+            best = std::pair{score, a};
+        }
+    }
+    if (!best) {
+        fail("no appearance of '" + spec.from + "' has its body part once");
+    }
+    plan.appearance = best->second;
+
+    // The weighted part { null, 100 } a cleared choice points at.
+    const std::uint32_t full = 0x42c80000u;  // 100.0f
+    for (std::size_t i = 0; i < r.size() && plan.nothing == 0u; ++i) {
+        if (r[i].type != kWeight) {
+            continue;
+        }
+        const std::size_t a = off(r[i].addr);
+        need(d, a, r[i].size);
+        for (std::size_t k = 0; k + kWeightSize <= r[i].size; k += kWeightSize) {
+            if (u32(d, a + k) == null && u32(d, a + k + 4u) == full) {
+                plan.nothing = static_cast<std::uint64_t>(i + 1u) | (static_cast<std::uint64_t>(k) << 20u);
+                break;
+            }
+        }
+    }
+    return plan;
+}
+
 }  // namespace detail
 
 // `spec.from`'s rows of the register `d` (its group, the appearances and presets of the
@@ -1912,6 +2208,13 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string
     if (model.size() != 1u) {
         fail("'" + spec.from + "' has " + std::to_string(model.size()) + " model rows (one is needed)");
     }
+    // An own body keeps one appearance and the presets that choose the body part.
+    std::optional<BodyPlan> body;
+    if (spec.body) {
+        body = plan_body(d, r, s, spec, appearances, presets);
+        appearances = {body->appearance};
+        presets = body->presets;
+    }
 
     // New keys for the family, the appearances and the presets.
     std::set<std::uint32_t> taken = reserved;
@@ -1927,12 +2230,31 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string
         taken.insert(u32(d, p + kKey));
         taken.insert(u32(d, p + kPresetFamily));
     }
+    if (body) {
+        const auto add_keys = [&taken](View x, const std::vector<Row>& xr, const Schemas& xs) {
+            for (const std::uint32_t type : {kVisual, kPart}) {
+                if (xs.contains(type)) {
+                    for (const std::size_t row : rows_of(x, xr, xs, type)) {
+                        taken.insert(u32(x, row + kKey));
+                    }
+                }
+            }
+        };
+        add_keys(d, r, s);
+        if (!context.empty()) {
+            add_keys(context, rows(context), schemas(context));
+        }
+    }
     std::vector<std::uint32_t> donor_keys{family};
     for (const std::size_t a : appearances) {
         donor_keys.push_back(u32(d, a + kKey));
     }
     for (const std::size_t p : presets) {
         donor_keys.push_back(u32(d, p + kKey));
+    }
+    if (body) {
+        donor_keys.push_back(body->visual_key);
+        donor_keys.push_back(body->part_key);
     }
     std::map<std::uint32_t, std::uint32_t> ids;
     std::set<std::uint32_t> fresh;
@@ -1969,6 +2291,41 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string
     };
     std::vector<bool> used(spec.set.size(), false);
 
+    // An own body's blocks (0-based; references name them 1-based): 6 its visual, 7 its part,
+    // 8 the key arrays it writes, 9 preset choices, 10 weighted parts.
+    constexpr std::uint32_t kBodyVisualBlock = 6u;
+    constexpr std::uint32_t kBodyPartBlock = 7u;
+    constexpr std::uint32_t kBodyKeysBlock = 8u;
+    constexpr std::uint32_t kBodyChoicesBlock = 9u;
+    constexpr std::uint32_t kBodyWeightsBlock = 10u;
+    Bytes body_keys;
+    Bytes body_choices;
+    Bytes body_weights;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> body_fixups;
+    const auto ref_to = [](std::uint32_t block, std::size_t at) {
+        return static_cast<std::uint64_t>(block + 1u) | (static_cast<std::uint64_t>(at) << 20u);
+    };
+    // `keys` as the array at `field` of `row`, which is at `at` in `block`.
+    const auto put_keys = [&](Bytes& row, std::size_t field, const std::vector<std::uint32_t>& keys,
+                              std::uint32_t block, std::size_t at) {
+        const auto n = static_cast<std::uint32_t>(keys.size());
+        put32(row, field, n);
+        put32(row, field + 4u, n);
+        if (keys.empty()) {
+            put64(row, field + 8u, 0u);
+            return;
+        }
+        put64(row, field + 8u, ref_to(kBodyKeysBlock, body_keys.size()));
+        body_fixups.emplace_back(block, static_cast<std::uint32_t>(at + field + 8u));
+        for (const std::uint32_t k : keys) {
+            push32(body_keys, k);
+        }
+    };
+    const auto swapped = [](std::vector<std::uint32_t> keys, std::uint32_t from, std::uint32_t to) {
+        std::replace(keys.begin(), keys.end(), from, to);
+        return keys;
+    };
+
     Bytes appearance_block;
     for (const std::size_t a : appearances) {
         Bytes row = slice(d, a, 144u);
@@ -1979,7 +2336,19 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string
         if (own_handling) {
             managed.push_back(kAppearanceHandling);
         }
+        if (body) {
+            managed.push_back(kAppearanceParts);
+        }
         apply_sets(d, s, kAppearance, "appearance", spec.set, row, used, managed);
+        if (body) {
+            std::vector<std::uint32_t> installed;
+            for (const std::uint32_t k : keys_at(d, r, a + kAppearanceParts)) {
+                if (body->cleared.count(k) == 0u) {
+                    installed.push_back(k == body->part_key ? key(k) : k);
+                }
+            }
+            put_keys(row, kAppearanceParts, installed, 0u, appearance_block.size());
+        }
         append(appearance_block, row);
     }
     Bytes preset_block;
@@ -1996,12 +2365,85 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string
         if (own_handling) {
             managed.push_back(kPresetHandling);
         }
+        if (body) {
+            managed.push_back(kPresetChoices);
+        }
         apply_sets(d, s, kPreset, "preset", spec.set, row, used, managed);
+        if (body && body->binding.count(p) != 0u) {
+            // The body part's choices name the copy; a cleared slot, or a choice of only
+            // cleared parts, chooses nothing.
+            const ArrayAt choices = array_at(d, r, p + kPresetChoices, kChoiceSize, kChoice);
+            Bytes picks = slice(d, choices.at, kChoiceSize * choices.count);
+            const std::size_t picks_at = body_choices.size();
+            const std::uint32_t null = vc::joaat("null");
+            for (std::size_t j = 0; j < choices.count; ++j) {
+                const std::size_t c = kChoiceSize * j;
+                const ArrayAt weights = array_at(d, r, choices.at + c + kChoiceWeights, kWeightSize, kWeight);
+                if (weights.count == 0u) {
+                    continue;
+                }
+                Bytes w = slice(d, weights.at, kWeightSize * weights.count);
+                bool drawn = false;
+                bool all_cleared = true;
+                bool has_body = false;
+                for (std::size_t k = 0; k < weights.count; ++k) {
+                    const std::uint32_t part = u32(w, kWeightSize * k);
+                    if (part != null) {
+                        drawn = true;
+                        all_cleared = all_cleared && body->cleared.count(part) != 0u;
+                    }
+                    if (part == body->part_key) {
+                        has_body = true;
+                        put32(w, kWeightSize * k, key(part));
+                    }
+                }
+                if (body->slots.count(u32(picks, c)) != 0u || (drawn && all_cleared)) {
+                    ensure(body->nothing != 0u, "the register has no weighted part {null, 100} to clear a choice with");
+                    put32(picks, c + kChoiceWeights, 1u);
+                    put32(picks, c + kChoiceWeights + 4u, 1u);
+                    put64(picks, c + kChoiceWeights + 8u, body->nothing);
+                } else if (has_body) {
+                    const auto n = static_cast<std::uint32_t>(weights.count);
+                    put32(picks, c + kChoiceWeights, n);
+                    put32(picks, c + kChoiceWeights + 4u, n);
+                    put64(picks, c + kChoiceWeights + 8u, ref_to(kBodyWeightsBlock, body_weights.size()));
+                    body_fixups.emplace_back(kBodyChoicesBlock,
+                                             static_cast<std::uint32_t>(picks_at + c + kChoiceWeights + 8u));
+                    append(body_weights, w);
+                }
+            }
+            append(body_choices, picks);
+            const auto n = static_cast<std::uint32_t>(choices.count);
+            put32(row, kPresetChoices, n);
+            put32(row, kPresetChoices + 4u, n);
+            put64(row, kPresetChoices + 8u, ref_to(kBodyChoicesBlock, picks_at));
+            body_fixups.emplace_back(1u, static_cast<std::uint32_t>(preset_block.size() + kPresetChoices + 8u));
+        }
         append(preset_block, row);
     }
     Bytes group_block = slice(d, group.front(), 208u);
     put32(group_block, kKey, key(family));
     put64(group_block, kGroupModel, as_id);
+    Bytes visual_row;
+    Bytes part_row;
+    if (body) {
+        const std::vector<std::uint32_t> parts = keys_at(d, r, group.front() + kGroupParts);
+        ensure(std::count(parts.begin(), parts.end(), body->part_key) == 1,
+               "the body part is not in the donor's group once");
+        put_keys(group_block, kGroupParts, swapped(parts, body->part_key, key(body->part_key)), 2u, 0u);
+        visual_row = slice(d, body->visual, kVisualSize);
+        put32(visual_row, kKey, key(body->visual_key));
+        put64(visual_row, kVisualModel, as_id);
+        part_row = slice(d, body->part, kPartSize);
+        put32(part_row, kKey, key(body->part_key));
+        std::vector<std::uint32_t> on_body;
+        for (const std::uint32_t k : keys_at(d, r, body->part + kPartElements)) {
+            if (body->omit.count(k) == 0u) {
+                on_body.push_back(k == body->visual_key ? key(k) : k);
+            }
+        }
+        put_keys(part_row, kPartElements, on_body, kBodyPartBlock, 0u);
+    }
 
     // The model's dependency keys are one run in a keys block; the copy keeps its layout.
     Bytes model_row = slice(d, model.front(), 1152u);
@@ -2080,12 +2522,22 @@ inline void apply_sets(View d, const Schemas& s, std::uint32_t type, std::string
     }
     records.emplace_back(2u, 0u);
     records.emplace_back(3u, 0u);
-    const std::array<std::pair<std::uint32_t, const Bytes*>, 6> blocks{{{kAppearance, &appearance_block},
-                                                                       {kPreset, &preset_block},
-                                                                       {kGroup, &group_block},
-                                                                       {kModel, &model_row},
-                                                                       {kStrings, &name},
-                                                                       {kKeys, &keys}}};
+    std::vector<std::pair<std::uint32_t, const Bytes*>> blocks{{kAppearance, &appearance_block},
+                                                               {kPreset, &preset_block},
+                                                               {kGroup, &group_block},
+                                                               {kModel, &model_row},
+                                                               {kStrings, &name},
+                                                               {kKeys, &keys}};
+    if (body) {
+        blocks.insert(blocks.end(), {{kVisual, &visual_row},
+                                     {kPart, &part_row},
+                                     {kKeys, &body_keys},
+                                     {kChoice, &body_choices},
+                                     {kWeight, &body_weights}});
+        records.emplace_back(kBodyVisualBlock, 0u);
+        records.emplace_back(kBodyPartBlock, 0u);
+        fixups.insert(fixups.end(), body_fixups.begin(), body_fixups.end());
+    }
     Bytes f(8u, 0u);
     std::memcpy(f.data(), "S21REG01", 8u);
     push32(f, static_cast<std::uint32_t>(blocks.size()));
@@ -2960,7 +3412,7 @@ using JsonValue = xml_patch::detail::JsonValue;
             if (item.type != JsonValue::Type::Object) {
                 return fail(where + "must be an object");
             }
-            if (!detail::only_keys(item, {"table", "from", "as", "set", "sheets", "note"}, bad)) {
+            if (!detail::only_keys(item, {"table", "from", "as", "set", "sheets", "body", "note"}, bad)) {
                 return fail(where + "unknown key '" + bad + "'");
             }
             CloneDecl decl;
@@ -2997,6 +3449,41 @@ using JsonValue = xml_patch::detail::JsonValue;
             }
             if (decl.kind != Kind::Register && sheets != nullptr) {
                 return fail(where + "sheets: only for the register");
+            }
+            if (const JsonValue* body = detail::field(item, "body"); body != nullptr) {
+                if (decl.kind != Kind::Register) {
+                    return fail(where + "body: only for the register");
+                }
+                if (body->type != JsonValue::Type::Object ||
+                    !detail::only_keys(*body, {"omit", "clear_slots", "clear_visuals"}, bad)) {
+                    return fail(where + "body: an object of omit, clear_slots and clear_visuals");
+                }
+                BodySpec b;
+                for (const auto& [key, out] :
+                     {std::pair<const char*, std::vector<std::string>*>{"omit", &b.omit},
+                      std::pair<const char*, std::vector<std::string>*>{"clear_slots", &b.clear_slots},
+                      std::pair<const char*, std::vector<std::string>*>{"clear_visuals", &b.clear_visuals}}) {
+                    const JsonValue* list = detail::field(*body, key);
+                    if (list == nullptr) {
+                        continue;
+                    }
+                    const bool slots = std::string_view(key) == "clear_slots";
+                    const std::string what = where + "body." + key + ": an array of at most 64 " +
+                                             (slots ? "slot names or 0x and 8 hex digits"
+                                                    : "model names or 0x and 16 hex digits") +
+                                             ", each once";
+                    if (list->type != JsonValue::Type::Array || list->array.size() > 64u) {
+                        return fail(what);
+                    }
+                    for (const JsonValue& v : list->array) {
+                        if (v.type != JsonValue::Type::String || !detail::valid_body_name(v.text, slots) ||
+                            std::find(out->begin(), out->end(), v.text) != out->end()) {
+                            return fail(what);
+                        }
+                        out->push_back(v.text);
+                    }
+                }
+                decl.spec.body = std::move(b);
             }
             if (set != nullptr) {
                 if (set->type != JsonValue::Type::Object || set->object.size() > 64u) {
