@@ -277,8 +277,38 @@ _Static_assert(_Generic((&phoneSims), vh_phone_sims_fn: 1, default: 0), "phoneSi
 _Static_assert(_Generic((&phoneSimThreads), vh_phone_sim_threads_fn: 1, default: 0), "phoneSimThreads");
 _Static_assert(_Generic((&phoneCall), vh_phone_call_fn: 1, default: 0), "phoneCall");
 
+/* Strict C11 layout, constant and prototype checks for verified 0.39.0 - 0.40.1 exports (@364..@371). */
+_Static_assert(VH_ROUTE_OBJECTIVE == 0x0490DEB3u, "VH_ROUTE_OBJECTIVE");
+_Static_assert(VH_ROUTE_RED == 0x333FC632u, "VH_ROUTE_RED");
+_Static_assert(VH_ROUTE_WAYPOINT == 0x2799C363u, "VH_ROUTE_WAYPOINT");
+_Static_assert(VH_ROUTE_WORKING == 0, "VH_ROUTE_WORKING");
+_Static_assert(VH_ROUTE_READY == 1, "VH_ROUTE_READY");
+_Static_assert(VH_ROUTE_NO_PATH == 2, "VH_ROUTE_NO_PATH");
+_Static_assert(sizeof(VhRouteInfo) == 12, "VhRouteInfo size");
+_Static_assert(offsetof(VhRouteInfo, state) == 0, "VhRouteInfo::state");
+_Static_assert(offsetof(VhRouteInfo, metres) == 4, "VhRouteInfo::metres");
+_Static_assert(offsetof(VhRouteInfo, shown) == 8, "VhRouteInfo::shown");
+
+typedef BOOL (*vh_menu_page_clear_fn)(int);
+typedef BOOL (*vh_menu_page_remove_fn)(int);
+typedef BOOL (*vh_outfit_load_fn)(uint32_t);
+typedef int  (*vh_map_route_add_fn)(Vector3, uint32_t);
+typedef int  (*vh_map_route_add_entity_fn)(Entity, uint32_t);
+typedef int  (*vh_map_route_add_marker_fn)(int, uint32_t);
+typedef BOOL (*vh_map_route_info_fn)(int, VhRouteInfo*);
+typedef BOOL (*vh_map_route_remove_fn)(int);
+
+_Static_assert(_Generic((&menuPageClear), vh_menu_page_clear_fn: 1, default: 0), "menuPageClear");
+_Static_assert(_Generic((&menuPageRemove), vh_menu_page_remove_fn: 1, default: 0), "menuPageRemove");
+_Static_assert(_Generic((&outfitLoad), vh_outfit_load_fn: 1, default: 0), "outfitLoad");
+_Static_assert(_Generic((&mapRouteAdd), vh_map_route_add_fn: 1, default: 0), "mapRouteAdd");
+_Static_assert(_Generic((&mapRouteAddForEntity), vh_map_route_add_entity_fn: 1, default: 0), "mapRouteAddForEntity");
+_Static_assert(_Generic((&mapRouteAddForMarker), vh_map_route_add_marker_fn: 1, default: 0), "mapRouteAddForMarker");
+_Static_assert(_Generic((&mapRouteInfo), vh_map_route_info_fn: 1, default: 0), "mapRouteInfo");
+_Static_assert(_Generic((&mapRouteRemove), vh_map_route_remove_fn: 1, default: 0), "mapRouteRemove");
+
 int vise_vicehook_0340_c11_check(void)
 {
     return sizeof(VhRayHit) == 48 && sizeof(VhBonePose) == 48 && sizeof(VhPhoneCall) == 52 &&
-           sizeof(VhUpdate) == 516 && VH_SAVES_ASKING == 4;
+           sizeof(VhUpdate) == 516 && sizeof(VhRouteInfo) == 12 && VH_SAVES_ASKING == 4;
 }

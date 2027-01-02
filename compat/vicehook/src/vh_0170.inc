@@ -161,7 +161,8 @@ int extended_feature(const char* name) noexcept
         !std::strcmp(name, "menuPageAdd") || !std::strcmp(name, "menuItemAdd") || !std::strcmp(name, "menuItemSet") ||
         !std::strcmp(name, "menuPageOpen") || !std::strcmp(name, "menuRegistryVersion") || !std::strcmp(name, "menuPageList") ||
         !std::strcmp(name, "menuPageInfo") || !std::strcmp(name, "menuItemInfo") || !std::strcmp(name, "menuItemUse") ||
-        !std::strcmp(name, "menuTakeOpen") || !std::strcmp(name, "patternFind")) return 1;
+        !std::strcmp(name, "menuTakeOpen") || !std::strcmp(name, "menuPageClear") ||
+        !std::strcmp(name, "menuPageRemove") || !std::strcmp(name, "patternFind")) return 1;
     struct NativeFeature { const char* name; uint64_t hash; };
     if (!std::strcmp(name, "audioPlay") || !std::strcmp(name, "audioPlayAt") || !std::strcmp(name, "audioError") ||
         !std::strcmp(name, "audioStop") || !std::strcmp(name, "audioVolume") || !std::strcmp(name, "audioState") ||

@@ -26,6 +26,9 @@ constexpr uint64_t kParityLegacySirenTrafficHash = 0x1D980479F9763512ull;  // SE
 constexpr uint64_t kParityOutfitItemNativeHash = 0x564953454F434931ull;    // VISE::_GET_OUTFIT_COLLECTION_ITEM
 constexpr uint64_t kParityOutfitLoadNativeHash = 0x564953454F434C31ull;    // VISE::_LOAD_OUTFIT_COLLECTION
 constexpr uint64_t kParityWardrobeSlotOfHash = 0x5649534557534C54ull;      // VISE::_WARDROBE_SLOT_OF
+constexpr uint64_t kParityGpsRouteNativeHash = 0x5649534547505331ull;      // VISE::_START_GPS_ROUTE
+constexpr uint64_t kParityGpsRouteToBlipNativeHash = 0x5649534547505332ull;// VISE::_START_GPS_ROUTE_TO_BLIP
+constexpr uint32_t kParityGpsRouteSlot = 1u;
 constexpr uint32_t kParityWeaponUnarmed = 0xA2719263u;
 constexpr uint32_t kParityDefaultOutfitVariant = 0x44E21C90u;
 
@@ -209,6 +212,13 @@ struct ParityState {
     std::mutex call_mu;
     VhPhoneCall last_call{};
     bool has_last_call = false;
+
+    // Scripted GPS route state (single mod route in GPS slot 1)
+    std::mutex route_mu;
+    int next_route_id = 1;
+    int active_route_id = 0;
+    HMODULE route_owner = nullptr;
+    bool pending_route_stop = false;
 
     // One-time diagnostic log latches
     std::atomic<bool> logged_ped_body_missing{false};
@@ -1358,6 +1368,16 @@ void vh_parity_tick() noexcept
             for (uint32_t k : award_removes)
                 (void)invoke_bool(kParityAwardRemoveHash, {k});
         }
+        bool stop_route = false;
+        {
+            std::scoped_lock lock(st.route_mu);
+            stop_route = std::exchange(st.pending_route_stop, false);
+        }
+        if (stop_route && nativeExists(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT)) {
+            vise_native_ctx_v1 stop_call{};
+            (void)invoke_game_ctx(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT,
+                                  {kParityGpsRouteSlot}, stop_call);
+        }
     }
 
     // 2. HUD text card phone-open watcher (phone_card event + layer handoff).
@@ -1592,6 +1612,32 @@ void vh_parity_cleanup(HMODULE owner) noexcept
         }
     } catch (...) {
     }
+
+    // 6. Stop active GPS route owned by this plugin.
+    try {
+        bool stop_now = false;
+        {
+            std::scoped_lock lock(st.route_mu);
+            if (st.active_route_id != 0 && (!owner || st.route_owner == owner)) {
+                st.active_route_id = 0;
+                st.route_owner = nullptr;
+                stop_now = true;
+            }
+            if (!owner)
+                st.pending_route_stop = false;
+        }
+        if (stop_now) {
+            if (on_script && nativeExists(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT)) {
+                vise_native_ctx_v1 stop_call{};
+                (void)invoke_game_ctx(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT,
+                                      {kParityGpsRouteSlot}, stop_call);
+            } else if (owner) {
+                std::scoped_lock lock(st.route_mu);
+                st.pending_route_stop = true;
+            }
+        }
+    } catch (...) {
+    }
 }
 
 void vh_parity_shutdown() noexcept
@@ -1636,6 +1682,13 @@ void vh_parity_shutdown() noexcept
         st.last_call = {};
         st.has_last_call = false;
     }
+    {
+        std::scoped_lock lock(st.route_mu);
+        st.next_route_id = 1;
+        st.active_route_id = 0;
+        st.route_owner = nullptr;
+        st.pending_route_stop = false;
+    }
     st.logged_ped_body_missing.store(false, std::memory_order_relaxed);
     st.logged_phone_contacts_missing.store(false, std::memory_order_relaxed);
     st.logged_award_add_missing.store(false, std::memory_order_relaxed);
@@ -1651,7 +1704,8 @@ int vh_parity_feature(const char* name) noexcept
         !std::strcmp(name, "thumbGet") || !std::strcmp(name, "thumbGetError") ||
         !std::strcmp(name, "updatesState") || !std::strcmp(name, "updatesAnswer") ||
         !std::strcmp(name, "updatesCheck") || !std::strcmp(name, "updatesStatus") ||
-        !std::strcmp(name, "updatesList")) {
+        !std::strcmp(name, "updatesList") ||
+        !std::strcmp(name, "menuPageClear") || !std::strcmp(name, "menuPageRemove")) {
         return 1;
     }
     if (!std::strcmp(name, "textureSwapAdd") || !std::strcmp(name, "textureSwapRemove") ||
@@ -1759,6 +1813,18 @@ int vh_parity_feature(const char* name) noexcept
     }
     if (!std::strcmp(name, "outfitRelease")) {
         return nativeExists(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION) ? 1 : 0;
+    }
+    if (!std::strcmp(name, "outfitLoad")) {
+        return nativeExists(kParityOutfitLoadNativeHash) ? 1 : 0;
+    }
+    if (!std::strcmp(name, "mapRouteAdd") || !std::strcmp(name, "mapRouteAddForEntity") ||
+        !std::strcmp(name, "mapRouteAddForMarker") || !std::strcmp(name, "mapRouteInfo") ||
+        !std::strcmp(name, "mapRouteRemove")) {
+        return nativeExists(kParityGpsRouteNativeHash) &&
+                       nativeExists(kParityGpsRouteToBlipNativeHash) &&
+                       nativeExists(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT)
+                   ? 1
+                   : 0;
     }
     if (!std::strcmp(name, "phoneCall")) {
         vise_gameui_api_v1 api{};
@@ -2924,4 +2990,203 @@ VH_API int phoneCall(VhPhoneCall* out)
     if (out)
         *out = snap;
     return active;
+}
+
+// ---- 12. Mission-style GPS routes (0.39.0) ---------------------------------
+
+namespace {
+
+bool parity_gps_slot_busy() noexcept
+{
+    if (!nativeExists(vise::natives::PATH::_HAS_ROUTE_IN_GPS_SLOT))
+        return false;
+    return invoke_bool(vise::natives::PATH::_HAS_ROUTE_IN_GPS_SLOT, {kParityGpsRouteSlot});
+}
+
+bool parity_gps_route_claim_slot(ParityState& st) noexcept
+{
+    std::scoped_lock lock(st.route_mu);
+    if (st.active_route_id != 0)
+        return false;
+    return true;
+}
+
+int parity_gps_route_commit(ParityState& st, HMODULE owner) noexcept
+{
+    std::scoped_lock lock(st.route_mu);
+    if (st.active_route_id != 0 || st.next_route_id == INT_MAX)
+        return 0;
+    const int id = st.next_route_id++;
+    st.active_route_id = id;
+    st.route_owner = owner;
+    st.pending_route_stop = false;
+    return id;
+}
+
+} // namespace
+
+VH_API int mapRouteAdd(Vector3 pos, uint32_t colour)
+{
+    if (!script_context())
+        return 0;
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+        return 0;
+    if (pos.x == 0.0f && pos.y == 0.0f && pos.z == 0.0f)
+        return 0;
+    if (!nativeExists(kParityGpsRouteNativeHash) ||
+        !nativeExists(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT)) {
+        return 0;
+    }
+    auto& st = parity_state();
+    if (!parity_gps_route_claim_slot(st) || parity_gps_slot_busy())
+        return 0;
+
+    const uint32_t effective_colour = colour != 0u ? colour : VH_ROUTE_OBJECTIVE;
+    const uint64_t point_lo = static_cast<uint64_t>(f32_to_bits(pos.x)) |
+                              (static_cast<uint64_t>(f32_to_bits(pos.y)) << 32u);
+    const uint64_t point_hi = static_cast<uint64_t>(f32_to_bits(pos.z));
+    if (!invoke_bool(kParityGpsRouteNativeHash,
+                     {kParityGpsRouteSlot, effective_colour, 0u, point_lo, point_hi, 0u, 0u})) {
+        return 0;
+    }
+    return parity_gps_route_commit(st, caller_owner(_ReturnAddress()));
+}
+
+VH_API int mapRouteAddForEntity(Entity entity, uint32_t colour)
+{
+    if (!script_context() || !entity.valid())
+        return 0;
+    if (!nativeExists(kParityGpsRouteNativeHash) ||
+        !nativeExists(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT)) {
+        return 0;
+    }
+    if (nativeExists(vise::natives::ENTITY::DOES_ENTITY_EXIST) &&
+        !invoke_bool(vise::natives::ENTITY::DOES_ENTITY_EXIST, {entity.a, entity.b})) {
+        return 0;
+    }
+    auto& st = parity_state();
+    if (!parity_gps_route_claim_slot(st) || parity_gps_slot_busy())
+        return 0;
+
+    const uint32_t effective_colour = colour != 0u ? colour : VH_ROUTE_OBJECTIVE;
+    if (!invoke_bool(kParityGpsRouteNativeHash,
+                     {kParityGpsRouteSlot, effective_colour, 0u, 0u, 0u, entity.a, entity.b})) {
+        return 0;
+    }
+    return parity_gps_route_commit(st, caller_owner(_ReturnAddress()));
+}
+
+VH_API int mapRouteAddForMarker(int marker, uint32_t colour)
+{
+    if (!script_context() || marker == 0)
+        return 0;
+    if (!nativeExists(kParityGpsRouteToBlipNativeHash) ||
+        !nativeExists(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT)) {
+        return 0;
+    }
+    if (nativeExists(vise::natives::MAP::DOES_BLIP_EXIST) &&
+        !invoke_bool(vise::natives::MAP::DOES_BLIP_EXIST,
+                     {static_cast<uint64_t>(static_cast<uint32_t>(marker))})) {
+        return 0;
+    }
+    auto& st = parity_state();
+    if (!parity_gps_route_claim_slot(st) || parity_gps_slot_busy())
+        return 0;
+
+    const uint32_t effective_colour = colour != 0u ? colour : VH_ROUTE_OBJECTIVE;
+    if (!invoke_bool(kParityGpsRouteToBlipNativeHash,
+                     {kParityGpsRouteSlot, effective_colour, 0u,
+                      static_cast<uint64_t>(static_cast<uint32_t>(marker))})) {
+        return 0;
+    }
+    return parity_gps_route_commit(st, caller_owner(_ReturnAddress()));
+}
+
+VH_API BOOL mapRouteInfo(int id, VhRouteInfo* out)
+{
+    if (out)
+        *out = {};
+    if (!script_context() || id <= 0 || !out)
+        return FALSE;
+    auto& st = parity_state();
+    {
+        std::scoped_lock lock(st.route_mu);
+        if (st.active_route_id != id)
+            return FALSE;
+    }
+    if (nativeExists(vise::natives::PATH::_HAS_ROUTE_IN_GPS_SLOT) &&
+        !invoke_bool(vise::natives::PATH::_HAS_ROUTE_IN_GPS_SLOT, {kParityGpsRouteSlot})) {
+        std::scoped_lock lock(st.route_mu);
+        if (st.active_route_id == id) {
+            st.active_route_id = 0;
+            st.route_owner = nullptr;
+        }
+        return FALSE;
+    }
+
+    VhRouteInfo info{};
+    const bool pending =
+        nativeExists(vise::natives::PATH::_IS_PENDING_ROUTE_IN_GPS_SLOT) &&
+        invoke_bool(vise::natives::PATH::_IS_PENDING_ROUTE_IN_GPS_SLOT, {kParityGpsRouteSlot});
+    if (pending) {
+        info.state = VH_ROUTE_WORKING;
+        info.metres = 0.0f;
+    } else {
+        float length = 0.0f;
+        if (nativeExists(vise::natives::PATH::_GET_ROUTE_LENGTH_IN_GPS_SLOT)) {
+            vise_native_ctx_v1 len_call{};
+            if (invoke_game_ctx(vise::natives::PATH::_GET_ROUTE_LENGTH_IN_GPS_SLOT,
+                                {kParityGpsRouteSlot}, len_call) &&
+                len_call.return_count >= 1u) {
+                const float raw = bits_to_f32(static_cast<uint32_t>(len_call.returns[0]));
+                if (std::isfinite(raw) && raw > 0.0f)
+                    length = raw;
+            }
+        }
+        int32_t points = -1;
+        if (nativeExists(vise::natives::PATH::_GET_POINTS_COUNT_OF_ROUTE_IN_GPS_SLOT)) {
+            vise_native_ctx_v1 pts_call{};
+            if (invoke_game_ctx(vise::natives::PATH::_GET_POINTS_COUNT_OF_ROUTE_IN_GPS_SLOT,
+                                {kParityGpsRouteSlot}, pts_call) &&
+                pts_call.return_count >= 1u) {
+                points = static_cast<int32_t>(pts_call.returns[0]);
+            }
+        }
+        if (points == 0 && length <= 0.0f) {
+            info.state = VH_ROUTE_NO_PATH;
+            info.metres = 0.0f;
+        } else {
+            info.state = VH_ROUTE_READY;
+            info.metres = length;
+        }
+    }
+    if (nativeExists(vise::natives::PATH::_GET_RENDER_ROUTE_IN_GPS_SLOT)) {
+        info.shown = invoke_bool(vise::natives::PATH::_GET_RENDER_ROUTE_IN_GPS_SLOT,
+                                 {kParityGpsRouteSlot})
+                         ? 1
+                         : 0;
+    }
+    *out = info;
+    return TRUE;
+}
+
+VH_API BOOL mapRouteRemove(int id)
+{
+    if (!script_context() || id <= 0)
+        return FALSE;
+    auto& st = parity_state();
+    {
+        std::scoped_lock lock(st.route_mu);
+        if (st.active_route_id != id)
+            return FALSE;
+        st.active_route_id = 0;
+        st.route_owner = nullptr;
+        st.pending_route_stop = false;
+    }
+    if (nativeExists(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT)) {
+        vise_native_ctx_v1 stop_call{};
+        (void)invoke_game_ctx(vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT,
+                              {kParityGpsRouteSlot}, stop_call);
+    }
+    return TRUE;
 }

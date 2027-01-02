@@ -1,8 +1,11 @@
 # ViceHook compatibility ABI
 
 The bridge reports `getHookVersion() == 0x002601` (`0.38.1-compat`) and exports
-363 names. Five are VISE host bindings. The remaining **358** cover **all 358**
-ViceHook SDK functions through `0.38.1` (all 196 SDK functions through 0.20.0,
+371 names. Five are VISE host bindings. The remaining **366** cover **all 358**
+ViceHook SDK functions through `0.38.1`, plus **8 verified 0.39.0–0.40.1**
+additions (`menuPageClear`, `menuPageRemove`, `outfitLoad`, `mapRouteAdd`,
+`mapRouteAddForEntity`, `mapRouteAddForMarker`, `mapRouteInfo`, `mapRouteRemove`)
+available via `GetProcAddress` and `getHookFeature` (all 196 SDK functions through 0.20.0,
 plus every 0.21.0 through 0.38.1 addition including catalogs/part values/thumbs,
 overlay blur/layers/styled text/game-font text/gradients/clips, screenshots,
 vehicle plates/nearest palette paints/siren traffic/wheels/pedals/handling,
@@ -15,9 +18,10 @@ Use `getHookFeature("<name>")` to check whether a given export's backing game
 hook or native is active on the running build (`1` active, `0` exported but
 backend unavailable on this build, `-1` unknown symbol).
 
-[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 363 without
+[`vicehook.def`](vicehook.def) fixes VISE ordinals 1 through 371 without
 renumbering any prior ordinal (`@1..@315` preserved; `@316..@356` append the
-0.34 additions). Ordinals 357 through 363 add the following APIs.
+0.34 additions; `@357..@363` append 0.38.1; `@364..@371` append the verified
+0.39.0–0.40.1 additions). Ordinals 357 through 363 add the following APIs.
 
 - `gravitySet`, `gravityReset` and `gravityGet` require the verified 1.0.2.1 image.
   On a script fiber, pass your own module and a strength from 1.6 to 9.8.
@@ -30,6 +34,14 @@ renumbering any prior ordinal (`@1..@315` preserved; `@316..@356` append the
   for up to one second. Pass zero to end capture.
 - Audio features require an available XAudio2 mastering voice. Checking credits
   require a positive amount. A negative amount fails without invoking the bank native.
+- Ordinals 364 through 371 add verified 0.39.0–0.40.1 exports backed by VISE
+  subsystems: `menuPageClear` / `menuPageRemove` (dynamic menu registry),
+  `outfitLoad` (`VISE::_LOAD_OUTFIT_COLLECTION`), and `mapRouteAdd` /
+  `mapRouteAddForEntity` / `mapRouteAddForMarker` / `mapRouteInfo` /
+  `mapRouteRemove` (`VISE::_START_GPS_ROUTE`, `VISE::_START_GPS_ROUTE_TO_BLIP`,
+  and verified 1.0.2.1 `PATH::*_IN_GPS_SLOT` natives in slot 1, with plugin
+  unload cleanup). `pedSpeech` and `takeItem` remain unexported until verified
+  1.0.2.1 core backends exist, so `getHookVersion()` stays at `0x002601`.
 
 The [0.17.0 list](exports0170.inc) contains 152 names
 and the [0.20.0 list](exports0200.inc) adds 44. The later declarations live in

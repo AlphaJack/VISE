@@ -363,3 +363,11 @@ EXPORTS
     getHookKeyDefault @361
     resetHookKeys @362
     passHookKeys @363
+    menuPageClear @364
+    menuPageRemove @365
+    outfitLoad @366
+    mapRouteAdd @367
+    mapRouteAddForEntity @368
+    mapRouteAddForMarker @369
+    mapRouteInfo @370
+    mapRouteRemove @371

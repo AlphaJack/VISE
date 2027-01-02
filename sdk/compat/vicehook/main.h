@@ -613,6 +613,29 @@ typedef struct VhPhoneCall {
 VH_STATIC_ASSERT(sizeof(VhPhoneCall) == 52, "VhPhoneCall ABI size");
 VH_API int phoneCall(VhPhoneCall* out);
 
+/* ViceHook 0.39.0 - 0.40.1 verified additions (GetProcAddress / getHookFeature). */
+VH_API BOOL menuPageClear(int page);
+VH_API BOOL menuPageRemove(int page);
+VH_API BOOL outfitLoad(uint32_t outfit);
+
+#define VH_ROUTE_OBJECTIVE 0x0490DEB3u
+#define VH_ROUTE_RED       0x333FC632u
+#define VH_ROUTE_WAYPOINT  0x2799C363u
+#define VH_ROUTE_WORKING   0
+#define VH_ROUTE_READY     1
+#define VH_ROUTE_NO_PATH   2
+typedef struct VhRouteInfo {
+    int state;
+    float metres;
+    int shown;
+} VhRouteInfo;
+VH_STATIC_ASSERT(sizeof(VhRouteInfo) == 12, "VhRouteInfo ABI size");
+VH_API int mapRouteAdd(Vector3 pos, uint32_t colour);
+VH_API int mapRouteAddForEntity(Entity entity, uint32_t colour);
+VH_API int mapRouteAddForMarker(int marker, uint32_t colour);
+VH_API BOOL mapRouteInfo(int id, VhRouteInfo* out);
+VH_API BOOL mapRouteRemove(int id);
+
 /* Optional plugin export: extern "C" __declspec(dllexport) void ViceHookOnLoad(void);
  * Called outside the loader lock. Register a script fiber for native calls. */
 

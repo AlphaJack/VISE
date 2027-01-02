@@ -176,7 +176,11 @@ VH_API BOOL menuItemUse(int page, int item, int value)
       if (!p || item < 0 || static_cast<size_t>(item) >= p->items.size()) return FALSE;
       auto& i = p->items[static_cast<size_t>(item)]; if (!item_value(i, value)) return FALSE;
       if (i.info.kind >= VH_ITEM_TOGGLE && i.info.kind <= VH_ITEM_SLIDER) { i.info.value = value; ++r.version; }
-      if (i.info.kind == VH_ITEM_LINK) { r.open = i.info.link; return TRUE; }
+      if (i.info.kind == VH_ITEM_LINK) {
+          if (!page_by_id(r, i.info.link)) return FALSE;
+          r.open = i.info.link;
+          return TRUE;
+      }
       info = i.info; owner = p->owner; watch_calls_in_flight.fetch_add(1); }
     const bool saved = g_in_plugin_callback; const HMODULE saved_owner = g_callback_owner;
     g_in_plugin_callback = true; g_callback_owner = owner;
@@ -184,4 +188,21 @@ VH_API BOOL menuItemUse(int page, int item, int value)
     g_in_plugin_callback = saved; g_callback_owner = saved_owner; watch_calls_in_flight.fetch_sub(1);
     if (!ok) registry_cleanup(owner);
     return ok;
+}
+VH_API BOOL menuPageClear(int page)
+{
+    auto& r = registry(); std::scoped_lock lock(r.mutex);
+    auto* p = page_by_id(r, page);
+    if (!p) return FALSE;
+    if (!p->items.empty()) { p->items.clear(); ++r.version; }
+    return TRUE;
+}
+VH_API BOOL menuPageRemove(int page)
+{
+    auto& r = registry(); std::scoped_lock lock(r.mutex);
+    const size_t removed = std::erase_if(r.pages, [page](const auto& p) { return p.id == page; });
+    if (removed == 0u) return FALSE;
+    ++r.version;
+    if (r.open == page) r.open = 0;
+    return TRUE;
 }

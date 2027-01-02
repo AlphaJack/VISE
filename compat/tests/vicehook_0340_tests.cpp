@@ -629,7 +629,7 @@ int main()
     CHECK(getHookBuild(build_buf, static_cast<int>(sizeof(build_buf))) > 0);
     CHECK(std::string_view(build_buf).starts_with("0.38.1 dev "));
 
-    CHECK(count_pe_exports(dll) == 363u);
+    CHECK(count_pe_exports(dll) == 371u);
     CHECK(GetProcAddress(dll, "vehiclePedal") == GetProcAddress(dll, MAKEINTRESOURCEA(283)));
 
     constexpr const char* kExports034[] = {

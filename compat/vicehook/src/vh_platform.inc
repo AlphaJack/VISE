@@ -218,6 +218,14 @@ VH_API void outfitRelease(uint32_t outfit)
         (void)invoke_bool(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION, {outfit});
     }
 }
+VH_API BOOL outfitLoad(uint32_t outfit)
+{
+    if (!script_context() || outfit == 0u || (outfit & 0xFFFFu) == 0xFFFFu)
+        return FALSE;
+    if (!nativeExists(0x564953454F434C31ull))
+        return FALSE;
+    return invoke_bool(0x564953454F434C31ull, {outfit}) ? TRUE : FALSE;
+}
 VH_API BOOL spawnPedOutfit(uint64_t model, Vector3 pos, float heading, uint32_t outfit, Ped* out)
 {
     if (!out) return FALSE;

@@ -193,6 +193,16 @@ struct ParityProbe {
     uint32_t next_coll = 0x00010001u;
     std::unordered_map<uint32_t, std::vector<uint64_t>> collections;
     std::vector<uint64_t> ped_worn_pairs; // (variant << 32 | item)
+
+    // GPS route mocks (slot 1)
+    bool gps_has_route = false;
+    bool gps_pending = false;
+    bool gps_rendered = true;
+    float gps_length = 0.0f;
+    int32_t gps_points = 0;
+    uint32_t gps_last_colour = 0u;
+    int32_t gps_last_blip = 0;
+    int gps_stop_calls = 0;
     std::unordered_map<uint32_t, uint32_t> item_categories;
     uint32_t equipped_outfit_hash = 0x1001u;
 
@@ -744,6 +754,96 @@ int register_parity_mocks(ParityProbe& p)
               },
               &p) == VISE_OK);
 
+    // GPS route mocks (VISE::_START_GPS_ROUTE, VISE::_START_GPS_ROUTE_TO_BLIP, PATH::*_IN_GPS_SLOT)
+    CHECK(p.natives.register_native(
+              0x5649534547505331ull,
+              [](void* u, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  auto* pr = static_cast<ParityProbe*>(u);
+                  if (ctx.arg_count < 7u || ctx.arg_i32(0u) != 1) {
+                      ctx.set_return_i32(0);
+                      return VISE_OK;
+                  }
+                  pr->gps_has_route = true;
+                  pr->gps_last_colour = static_cast<uint32_t>(ctx.arg_u64(1u));
+                  pr->gps_last_blip = 0;
+                  ctx.set_return_i32(1);
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+    CHECK(p.natives.register_native(
+              0x5649534547505332ull,
+              [](void* u, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  auto* pr = static_cast<ParityProbe*>(u);
+                  if (ctx.arg_count < 4u || ctx.arg_i32(0u) != 1 || ctx.arg_i32(3u) == 0) {
+                      ctx.set_return_i32(0);
+                      return VISE_OK;
+                  }
+                  pr->gps_has_route = true;
+                  pr->gps_last_colour = static_cast<uint32_t>(ctx.arg_u64(1u));
+                  pr->gps_last_blip = ctx.arg_i32(3u);
+                  ctx.set_return_i32(1);
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+    CHECK(p.natives.register_native(
+              vise::natives::PATH::_STOP_ROUTE_IN_GPS_SLOT,
+              [](void* u, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  auto* pr = static_cast<ParityProbe*>(u);
+                  if (ctx.arg_i32(0u) == 1) {
+                      pr->gps_has_route = false;
+                      ++pr->gps_stop_calls;
+                  }
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+    CHECK(p.natives.register_native(
+              vise::natives::PATH::_HAS_ROUTE_IN_GPS_SLOT,
+              [](void* u, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  auto* pr = static_cast<ParityProbe*>(u);
+                  ctx.set_return_u64(ctx.arg_i32(0u) == 1 && pr->gps_has_route ? 1u : 0u);
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+    CHECK(p.natives.register_native(
+              vise::natives::PATH::_IS_PENDING_ROUTE_IN_GPS_SLOT,
+              [](void* u, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  auto* pr = static_cast<ParityProbe*>(u);
+                  ctx.set_return_u64(ctx.arg_i32(0u) == 1 && pr->gps_pending ? 1u : 0u);
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+    CHECK(p.natives.register_native(
+              vise::natives::PATH::_GET_ROUTE_LENGTH_IN_GPS_SLOT,
+              [](void* u, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  auto* pr = static_cast<ParityProbe*>(u);
+                  ctx.set_return_f32(ctx.arg_i32(0u) == 1 ? pr->gps_length : 0.0f);
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+    CHECK(p.natives.register_native(
+              vise::natives::PATH::_GET_RENDER_ROUTE_IN_GPS_SLOT,
+              [](void* u, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  auto* pr = static_cast<ParityProbe*>(u);
+                  ctx.set_return_u64(ctx.arg_i32(0u) == 1 && pr->gps_rendered ? 1u : 0u);
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+    CHECK(p.natives.register_native(
+              vise::natives::PATH::_GET_POINTS_COUNT_OF_ROUTE_IN_GPS_SLOT,
+              [](void* u, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  auto* pr = static_cast<ParityProbe*>(u);
+                  ctx.set_return_i32(ctx.arg_i32(0u) == 1 ? pr->gps_points : 0);
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+    CHECK(p.natives.register_native(
+              vise::natives::MAP::DOES_BLIP_EXIST,
+              [](void*, NativeCallContext& ctx) noexcept -> vise_status_t {
+                  ctx.set_return_u64(ctx.arg_i32(0u) == 777 ? 1u : 0u);
+                  return VISE_OK;
+              },
+              &p) == VISE_OK);
+
     return 0;
 }
 
@@ -915,6 +1015,49 @@ void script_test_parity()
         ok = ok && hudTextCardStatus(cid) == 2;
         ok = ok && hudTextCardOpened(cid) == FALSE;
 
+        // Verified 0.39.0 - 0.40.1 exports: outfitLoad + mapRoute*
+        ok = ok && outfitLoad(0u) == FALSE;
+        ok = ok && outfitLoad(0xFFFFu) == FALSE;
+        const uint32_t loaded_outfit = outfitSave(p->ped1);
+        ok = ok && loaded_outfit != 0u && outfitLoad(loaded_outfit) == TRUE;
+        outfitRelease(loaded_outfit);
+
+        ok = ok && mapRouteAdd(Vector3{0.0f, 0.0f, 0.0f}, 0u) == 0;
+        ok = ok && mapRouteAdd(Vector3{std::numeric_limits<float>::quiet_NaN(), 1.0f, 2.0f}, 0u) == 0;
+        ok = ok && mapRouteAddForEntity(Entity{}, 0u) == 0;
+        ok = ok && mapRouteAddForMarker(0, 0u) == 0;
+        ok = ok && mapRouteAddForMarker(999, 0u) == 0; // DOES_BLIP_EXIST false for 999
+
+        p->gps_pending = true;
+        p->gps_length = 0.0f;
+        p->gps_points = 0;
+        p->gps_rendered = true;
+        const int r1 = mapRouteAdd(Vector3{100.0f, 200.0f, 30.0f}, 0u);
+        ok = ok && r1 > 0 && p->gps_last_colour == VH_ROUTE_OBJECTIVE;
+        // Second concurrent route is refused while active.
+        ok = ok && mapRouteAdd(Vector3{10.0f, 20.0f, 30.0f}, VH_ROUTE_RED) == 0;
+        VhRouteInfo rinfo{};
+        ok = ok && mapRouteInfo(r1, &rinfo) == TRUE && rinfo.state == VH_ROUTE_WORKING && rinfo.shown == 1;
+        p->gps_pending = false;
+        p->gps_points = 12;
+        p->gps_length = 425.5f;
+        ok = ok && mapRouteInfo(r1, &rinfo) == TRUE && rinfo.state == VH_ROUTE_READY &&
+             std::fabs(rinfo.metres - 425.5f) < 1e-3f && rinfo.shown == 1;
+        p->gps_points = 0;
+        p->gps_length = 0.0f;
+        ok = ok && mapRouteInfo(r1, &rinfo) == TRUE && rinfo.state == VH_ROUTE_NO_PATH;
+        ok = ok && mapRouteRemove(r1) == TRUE && mapRouteRemove(r1) == FALSE && !p->gps_has_route;
+
+        // Route to marker, then mission preempts slot 1 (gps_has_route -> false)
+        const int r2 = mapRouteAddForMarker(777, VH_ROUTE_RED);
+        ok = ok && r2 > 0 && p->gps_last_blip == 777 && p->gps_last_colour == VH_ROUTE_RED;
+        p->gps_has_route = false;
+        ok = ok && mapRouteInfo(r2, &rinfo) == FALSE;
+
+        // Route to entity left active to verify plugin unload cleanup stops slot 1.
+        const int r3 = mapRouteAddForEntity(p->veh1, VH_ROUTE_WAYPOINT);
+        ok = ok && r3 > 0 && p->gps_has_route && p->gps_last_colour == VH_ROUTE_WAYPOINT;
+
         p->phase1_ok = ok;
     }
 
@@ -955,9 +1098,9 @@ int main()
     const DWORD dll_len = GetModuleFileNameW(dll, dll_path_w, static_cast<DWORD>(std::size(dll_path_w)));
     CHECK(dll_len > 0u && dll_len < std::size(dll_path_w));
 
-    // 1. Exact PE export count = 363 (all 358 ViceHook 0.38.1 SDK exports + 5 VISE host bindings),
-    //    preserving @1..@315 untouched and appending @316..@363 in exact order.
-    CHECK(count_pe_exports(dll) == 363u);
+    // 1. Exact PE export count = 371 (all 358 ViceHook 0.38.1 SDK exports + 8 verified 0.39.0-0.40.1 exports + 5 VISE host bindings),
+    //    preserving @1..@363 untouched and appending @364..@371 in exact order.
+    CHECK(count_pe_exports(dll) == 371u);
     CHECK(GetProcAddress(dll, "scriptRegister") == GetProcAddress(dll, MAKEINTRESOURCEA(20)));
     CHECK(GetProcAddress(dll, "savesCancel") == GetProcAddress(dll, MAKEINTRESOURCEA(315)));
 
@@ -1005,8 +1148,11 @@ int main()
         "phoneCall",               // @356
         "gravitySet", "gravityReset", "gravityGet", "getHookKeyName",
         "getHookKeyDefault", "resetHookKeys", "passHookKeys",
+        "menuPageClear", "menuPageRemove", "outfitLoad",
+        "mapRouteAdd", "mapRouteAddForEntity", "mapRouteAddForMarker",
+        "mapRouteInfo", "mapRouteRemove",
     };
-    static_assert(std::size(kParityExports) == 48u);
+    static_assert(std::size(kParityExports) == 56u);
     for (size_t i = 0u; i < std::size(kParityExports); ++i) {
         const auto by_name = GetProcAddress(dll, kParityExports[i]);
         const auto by_ord = GetProcAddress(dll, MAKEINTRESOURCEA(316u + i));
@@ -1244,6 +1390,43 @@ int main()
         CHECK(phoneSims(nullptr, 0) == -1);
         CHECK(phoneSimThreads(0x7777u, nullptr, 0) == -1);
         CHECK(phoneCall(nullptr) == -1);
+        CHECK(outfitLoad(1u) == FALSE);
+        CHECK(mapRouteAdd(Vector3{1.0f, 2.0f, 3.0f}, 0u) == 0);
+        CHECK(mapRouteAddForEntity(probe.veh1, 0u) == 0);
+        CHECK(mapRouteAddForMarker(777, 0u) == 0);
+        VhRouteInfo ri{};
+        CHECK(mapRouteInfo(1, &ri) == FALSE);
+        CHECK(mapRouteRemove(1) == FALSE);
+
+        // menuPageClear & menuPageRemove (any-thread dynamic menu registry, 0.39.0)
+        const HMODULE self_mod = GetModuleHandleW(nullptr);
+        CHECK(menuPageClear(999999) == FALSE);
+        CHECK(menuPageRemove(999999) == FALSE);
+        const int page = menuPageAdd(self_mod, "Dynamic Page");
+        CHECK(page > 0);
+        VhMenuItem act{};
+        act.size = sizeof(act);
+        act.kind = VH_ITEM_ACTION;
+        act.label = "Item 0";
+        CHECK(menuItemAdd(page, &act) == 0);
+        act.label = "Item 1";
+        CHECK(menuItemAdd(page, &act) == 1);
+        char title[64]{};
+        CHECK(menuPageInfo(page, title, sizeof(title)) == 2);
+        const uint32_t ver_before_clear = menuRegistryVersion();
+        CHECK(menuPageClear(page) == TRUE);
+        CHECK(menuRegistryVersion() == ver_before_clear + 1u);
+        CHECK(menuPageInfo(page, title, sizeof(title)) == 0 && std::string_view(title) == "Dynamic Page");
+        // Re-adding after clear starts at index 0 again.
+        act.label = "Fresh 0";
+        CHECK(menuItemAdd(page, &act) == 0);
+        CHECK(menuPageOpen(page) == TRUE);
+        const uint32_t ver_before_remove = menuRegistryVersion();
+        CHECK(menuPageRemove(page) == TRUE);
+        CHECK(menuRegistryVersion() == ver_before_remove + 1u);
+        CHECK(menuPageRemove(page) == FALSE);
+        CHECK(menuPageInfo(page, title, sizeof(title)) == -1);
+        CHECK(menuTakeOpen() == 0);
     }
 
     // 6. Script-thread end-to-end execution + events + plugin unload cleanup
@@ -1265,11 +1448,12 @@ int main()
         CHECK(std::ranges::find(probe.events, "phone_card:{\"id\":500}") != probe.events.end());
         CHECK(std::ranges::find(probe.events, "ped_dressed:{\"count\":1}") != probe.events.end());
 
-        // Trigger plugin unload cleanup -> siren traffic must turn off AND weapon stat must restore!
+        // Trigger plugin unload cleanup -> siren traffic must turn off, weapon stat must restore, AND active GPS route must stop!
         attachment.control().before_unload(self_mod);
         scriptUnregister(self_mod);
         CHECK(core.dispatch(0.016) == VISE_OK);
         CHECK(probe.siren_state[probe.veh1.a] == 0);
+        CHECK(!probe.gps_has_route && probe.gps_stop_calls >= 2);
         CHECK(std::fabs(probe.weapon_stats[(static_cast<uint64_t>(probe.held_weapon) << 32u) | 1u] - 1.0f) < 1e-4f);
 
         eventUnsubscribe(sub_card);
