@@ -13,6 +13,7 @@ EXPORTS
     XInputPowerOffController=vise_proxy_XInputPowerOffController @103 NONAME
     XInputGetBaseBusInformation=vise_proxy_XInputGetBaseBusInformation @104 NONAME
     XInputGetCapabilitiesEx=vise_proxy_XInputGetCapabilitiesEx @108 NONAME
+    XInputOrdinal109=vise_proxy_XInputOrdinal109 @109 NONAME
     vise_xinput_proxy_marker=vise_proxy_marker
     vise_xinput_get_chain_state=vise_proxy_get_chain_state
     vise_xinput_set_suppress_mask=vise_proxy_set_suppress_mask

@@ -32,34 +32,74 @@ struct SdlSample {
     bool connected = false;
 };
 
-// Use the game's SDL3 instance. Never close a controller borrowed from the game.
+// Read already-opened gamepads from the host's SDL3 instance under SDL's joystick lock.
+// Never call SDL_OpenGamepad / SDL_CloseGamepad from the DX12 Present thread: opening or
+// closing controllers off the main thread races with SDL3 hot-plug on wireless connect.
 SdlSample sdl_sample() noexcept
 {
     SdlSample out{};
     const HMODULE module = GetModuleHandleW(L"SDL3.dll");
     if (!module)
         return out;
-    static const auto list = reinterpret_cast<uint32_t* (*)(int*)>(
-        GetProcAddress(module, "SDL_GetGamepads"));
-    static const auto lookup = reinterpret_cast<void* (*)(uint32_t)>(
-        GetProcAddress(module, "SDL_GetGamepadFromID"));
-    static const auto open = reinterpret_cast<void* (*)(uint32_t)>(
-        GetProcAddress(module, "SDL_OpenGamepad"));
-    static const auto close = reinterpret_cast<void (*)(void*)>(
-        GetProcAddress(module, "SDL_CloseGamepad"));
-    static const auto button = reinterpret_cast<bool (*)(void*, int)>(
-        GetProcAddress(module, "SDL_GetGamepadButton"));
-    static const auto axis = reinterpret_cast<int16_t (*)(void*, int)>(
-        GetProcAddress(module, "SDL_GetGamepadAxis"));
-    static const auto get_type = reinterpret_cast<int (*)(void*)>(
-        GetProcAddress(module, "SDL_GetGamepadType"));
-    static const auto release = reinterpret_cast<void (*)(void*)>(
-        GetProcAddress(module, "SDL_free"));
-    if (!list || !lookup || !button || !axis || !release)
+
+    using WasInitFn = uint32_t (*)(uint32_t);
+    using LockFn = void (*)();
+    using ListFn = uint32_t* (*)(int*);
+    using LookupFn = void* (*)(uint32_t);
+    using ConnectedFn = bool (*)(void*);
+    using ButtonFn = bool (*)(void*, int);
+    using AxisFn = int16_t (*)(void*, int);
+    using TypeFn = int (*)(void*);
+    using IsVirtualFn = bool (*)(uint32_t);
+    using FreeFn = void (*)(void*);
+
+    struct SdlApi {
+        HMODULE mod = nullptr;
+        WasInitFn was_init = nullptr;
+        LockFn lock = nullptr;
+        LockFn unlock = nullptr;
+        ListFn list = nullptr;
+        LookupFn lookup = nullptr;
+        ConnectedFn connected = nullptr;
+        ButtonFn button = nullptr;
+        AxisFn axis = nullptr;
+        TypeFn get_type = nullptr;
+        IsVirtualFn is_virtual = nullptr;
+        FreeFn release = nullptr;
+    };
+    static SdlApi api{};
+    if (api.mod != module) {
+        api = SdlApi{};
+        api.mod = module;
+        api.was_init = reinterpret_cast<WasInitFn>(GetProcAddress(module, "SDL_WasInit"));
+        api.lock = reinterpret_cast<LockFn>(GetProcAddress(module, "SDL_LockJoysticks"));
+        api.unlock = reinterpret_cast<LockFn>(GetProcAddress(module, "SDL_UnlockJoysticks"));
+        api.list = reinterpret_cast<ListFn>(GetProcAddress(module, "SDL_GetGamepads"));
+        api.lookup = reinterpret_cast<LookupFn>(GetProcAddress(module, "SDL_GetGamepadFromID"));
+        api.connected = reinterpret_cast<ConnectedFn>(GetProcAddress(module, "SDL_GamepadConnected"));
+        api.button = reinterpret_cast<ButtonFn>(GetProcAddress(module, "SDL_GetGamepadButton"));
+        api.axis = reinterpret_cast<AxisFn>(GetProcAddress(module, "SDL_GetGamepadAxis"));
+        api.get_type = reinterpret_cast<TypeFn>(GetProcAddress(module, "SDL_GetGamepadType"));
+        api.is_virtual = reinterpret_cast<IsVirtualFn>(GetProcAddress(module, "SDL_IsJoystickVirtual"));
+        api.release = reinterpret_cast<FreeFn>(GetProcAddress(module, "SDL_free"));
+    }
+    if (!api.was_init || !api.lock || !api.unlock || !api.list || !api.lookup ||
+        !api.button || !api.axis || !api.release) {
+        return out;
+    }
+
+    constexpr uint32_t kSdlInitGamepad = 0x00002000u;
+    if ((api.was_init(kSdlInitGamepad) & kSdlInitGamepad) == 0u)
         return out;
 
+    api.lock();
+    struct UnlockGuard {
+        LockFn fn;
+        ~UnlockGuard() { fn(); }
+    } guard{api.unlock};
+
     int count = 0;
-    auto* ids = list(&count);
+    auto* ids = api.list(&count);
     if (!ids)
         return out;
     static uint32_t last_active_id = 0;
@@ -69,44 +109,42 @@ SdlSample sdl_sample() noexcept
     Input::GamepadKind fallback_kind = Input::GamepadKind::xbox;
 
     for (int i = 0; i < count; ++i) {
-        void* pad = lookup(ids[i]);
-        const bool borrowed = pad != nullptr;
-        if (!borrowed && open && close)
-            pad = open(ids[i]);
-        if (!pad)
+        const uint32_t id = ids[i];
+        if (id == 0u || (api.is_virtual && api.is_virtual(id)))
+            continue;
+        void* pad = api.lookup(id);
+        if (!pad || (api.connected && !api.connected(pad)))
             continue;
         out.connected = true;
         uint32_t pad_bits = 0;
         // SDL_GamepadButton: 0=SOUTH, 1=EAST, 9=LB, 10=RB, 11=UP, 12=DOWN, 13=LEFT, 14=RIGHT.
-        const auto lx = axis(pad, 0);
-        const auto ly = axis(pad, 1);
-        if (button(pad, 11) || ly < -14000) pad_bits |= Input::up;
-        if (button(pad, 12) || ly > 14000) pad_bits |= Input::down;
-        if (button(pad, 13) || lx < -14000) pad_bits |= Input::left;
-        if (button(pad, 14) || lx > 14000) pad_bits |= Input::right;
-        if (button(pad, 9)) pad_bits |= Input::lb;
-        if (button(pad, 10)) pad_bits |= Input::rb;
-        if (button(pad, 0)) pad_bits |= Input::accept;
-        if (button(pad, 1)) pad_bits |= Input::back;
-        if (get_type) {
-            const auto kind = classify_sdl_gamepad_type(get_type(pad));
+        const auto lx = api.axis(pad, 0);
+        const auto ly = api.axis(pad, 1);
+        if (api.button(pad, 11) || ly < -14000) pad_bits |= Input::up;
+        if (api.button(pad, 12) || ly > 14000) pad_bits |= Input::down;
+        if (api.button(pad, 13) || lx < -14000) pad_bits |= Input::left;
+        if (api.button(pad, 14) || lx > 14000) pad_bits |= Input::right;
+        if (api.button(pad, 9)) pad_bits |= Input::lb;
+        if (api.button(pad, 10)) pad_bits |= Input::rb;
+        if (api.button(pad, 0)) pad_bits |= Input::accept;
+        if (api.button(pad, 1)) pad_bits |= Input::back;
+        if (api.get_type) {
+            const auto kind = classify_sdl_gamepad_type(api.get_type(pad));
             if (!have_fallback_kind) {
                 fallback_kind = kind;
                 have_fallback_kind = true;
             }
-            if (ids[i] == last_active_id && last_active_id != 0) {
+            if (id == last_active_id && last_active_id != 0) {
                 last_active_connected = true;
                 last_active_kind = kind;
             }
             if (pad_bits != 0) {
-                last_active_id = ids[i];
+                last_active_id = id;
                 last_active_kind = kind;
                 last_active_connected = true;
             }
         }
         out.buttons |= pad_bits;
-        if (!borrowed)
-            close(pad);
     }
     if (last_active_connected) {
         out.kind = last_active_kind;
@@ -115,7 +153,7 @@ SdlSample sdl_sample() noexcept
         if (have_fallback_kind)
             out.kind = fallback_kind;
     }
-    release(ids);
+    api.release(ids);
     return out;
 }
 } // namespace

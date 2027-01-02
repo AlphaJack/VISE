@@ -72,10 +72,14 @@ struct XInputKeystrokeRaw {
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD, void*);
 using XInputSetStateFn = DWORD(WINAPI*)(DWORD, void*);
 using XInputGetCapabilitiesFn = DWORD(WINAPI*)(DWORD, DWORD, void*);
+using XInputGetCapabilitiesExFn = DWORD(WINAPI*)(DWORD, DWORD, DWORD, void*);
 using XInputEnableFn = void(WINAPI*)(BOOL);
 using XInputGetBatteryFn = DWORD(WINAPI*)(DWORD, BYTE, void*);
 using XInputGetKeystrokeFn = DWORD(WINAPI*)(DWORD, DWORD, void*);
 using XInputGetAudioDeviceIdsFn = DWORD(WINAPI*)(DWORD, LPWSTR, UINT*, LPWSTR, UINT*);
+using XInputWaitForGuideButtonFn = DWORD(WINAPI*)(DWORD, std::uintptr_t, void*);
+using XInputGetBaseBusInfoFn = DWORD(WINAPI*)(DWORD, void*);
+using XInputOrdinal109Fn = DWORD(WINAPI*)(DWORD, void*);
 using SetSuppressMaskFn = void(WINAPI*)(std::uint16_t);
 using GetSuppressMaskFn = std::uint32_t(__cdecl*)(void);
 using GetRawStateFn = DWORD(WINAPI*)(DWORD, void*);
@@ -235,6 +239,97 @@ std::vector<std::uint8_t> build_foreign_xinput_dll()
     return image;
 }
 
+// Loadable x64 DLL exporting ordinal @101 and ordinal @109 (Base = 100, 10 slots).
+// @101 checks that rdx (param 2) preserves all 64 bits of INVALID_HANDLE_VALUE (-1)
+// and returns 0x1337 (else 0x0BAD).
+// @109 writes 0x39303158 ("X109") to *pDeviceInfo and returns ERROR_SUCCESS.
+std::vector<std::uint8_t> build_ordinal_orig_dll()
+{
+    std::vector<std::uint8_t> image(0x800u, 0u);
+    image[0] = 'M';
+    image[1] = 'Z';
+    put_u32(image, 0x3Cu, 0x80u);
+    image[0x80] = 'P';
+    image[0x81] = 'E';
+    put_u16(image, 0x84u, 0x8664u);
+    put_u16(image, 0x86u, 3u);
+    put_u16(image, 0x94u, 240u);
+    put_u16(image, 0x96u, 0x2022u);
+
+    constexpr std::size_t kOpt = 0x98u;
+    put_u16(image, kOpt, 0x020Bu);
+    image[kOpt + 2u] = 14u;
+    put_u32(image, kOpt + 4u, 0x200u);
+    put_u32(image, kOpt + 8u, 0x400u);
+    put_u32(image, kOpt + 16u, 0u);
+    put_u32(image, kOpt + 20u, 0x1000u);
+    put_u64(image, kOpt + 24u, 0x180000000ull);
+    put_u32(image, kOpt + 32u, 0x1000u);
+    put_u32(image, kOpt + 36u, 0x200u);
+    put_u16(image, kOpt + 40u, 6u);
+    put_u16(image, kOpt + 48u, 6u);
+    put_u32(image, kOpt + 56u, 0x4000u);
+    put_u32(image, kOpt + 60u, 0x200u);
+    put_u16(image, kOpt + 68u, 3u);
+    put_u16(image, kOpt + 70u, 0x0160u);
+    put_u64(image, kOpt + 72u, 0x100000ull);
+    put_u64(image, kOpt + 80u, 0x1000ull);
+    put_u64(image, kOpt + 88u, 0x100000ull);
+    put_u64(image, kOpt + 96u, 0x1000ull);
+    put_u32(image, kOpt + 108u, 16u);
+    put_u32(image, kOpt + 112u, 0x2000u);
+    put_u32(image, kOpt + 116u, 0x60u);
+    put_u32(image, kOpt + 152u, 0x3000u);
+    put_u32(image, kOpt + 156u, 12u);
+
+    auto section = [&](std::size_t index, const char* name, std::uint32_t virt_size, std::uint32_t virt_addr,
+                        std::uint32_t raw_ptr, std::uint32_t chars) {
+        const std::size_t at = 0x188u + (index * 40u);
+        std::memcpy(image.data() + at, name, std::strlen(name));
+        put_u32(image, at + 8u, virt_size);
+        put_u32(image, at + 12u, virt_addr);
+        put_u32(image, at + 16u, 0x200u);
+        put_u32(image, at + 20u, raw_ptr);
+        put_u32(image, at + 36u, chars);
+    };
+    section(0u, ".text", 0x40u, 0x1000u, 0x200u, 0x60000020u);
+    section(1u, ".edata", 0x60u, 0x2000u, 0x400u, 0x40000040u);
+    section(2u, ".reloc", 12u, 0x3000u, 0x600u, 0x42000040u);
+
+    // RVA 0x1000: @101 stub: cmp rdx, -1; jne +6; mov eax, 0x1337; ret; mov eax, 0x0BAD; ret
+    const std::uint8_t stub_101[] = {
+        0x48, 0x83, 0xFA, 0xFF,
+        0x75, 0x06,
+        0xB8, 0x37, 0x13, 0x00, 0x00,
+        0xC3,
+        0xB8, 0xAD, 0x0B, 0x00, 0x00,
+        0xC3,
+    };
+    // RVA 0x1020: @109 stub: test rdx, rdx; je +9; mov dword ptr [rdx], 0x39303158; xor eax, eax; ret; mov eax, 0xA0; ret
+    const std::uint8_t stub_109[] = {
+        0x48, 0x85, 0xD2,
+        0x74, 0x09,
+        0xC7, 0x02, 0x58, 0x31, 0x30, 0x39,
+        0x33, 0xC0,
+        0xC3,
+        0xB8, 0xA0, 0x00, 0x00, 0x00,
+        0xC3,
+    };
+    std::memcpy(image.data() + 0x200u, stub_101, sizeof(stub_101));
+    std::memcpy(image.data() + 0x220u, stub_109, sizeof(stub_109));
+
+    put_u32(image, 0x400u + 16u, 100u); // Base = 100
+    put_u32(image, 0x400u + 20u, 10u);  // NumberOfFunctions = 10 (ordinals 100..109)
+    put_u32(image, 0x400u + 24u, 0u);   // NumberOfNames = 0
+    put_u32(image, 0x400u + 28u, 0x2028u);
+    put_u32(image, 0x428u + (1u * 4u), 0x1000u); // @101
+    put_u32(image, 0x428u + (9u * 4u), 0x1020u); // @109
+
+    put_u32(image, 0x600u, 0x1000u);
+    put_u32(image, 0x604u, 12u);
+    return image;
+}
+
 struct TempDir {
     std::wstring path;
     ~TempDir()
@@ -360,6 +455,118 @@ int check_orig_chain(const std::wstring& dll_path)
     if (merged.Gamepad.wButtons != kBtnA || merged.Gamepad.bLeftTrigger != 40u) {
         return fail("virtual-pad merge must still apply on top of the chained orig");
     }
+
+    // Verify @101 full 64-bit parameter 2 forwarding and @109 forwarding through a chained orig.
+    {
+        TempDir ord_dir;
+        ord_dir.path = std::wstring(temp_root) + L"vise-xinput-ord-" + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(GetTickCount64());
+        if (!CreateDirectoryW(ord_dir.path.c_str(), nullptr)) {
+            return fail("could not create ordinal-chain temp directory");
+        }
+        const std::vector<std::uint8_t> ord_dll = build_ordinal_orig_dll();
+        const std::wstring ord_proxy = ord_dir.path + L"\\xinput1_4.dll";
+        const std::wstring ord_orig = ord_dir.path + L"\\xinput1_4_orig.dll";
+        if (!CopyFileW(dll_path.c_str(), ord_proxy.c_str(), FALSE) ||
+            !write_bytes(ord_orig, ord_dll.data(), ord_dll.size())) {
+            return fail("could not stage ordinal orig test DLLs");
+        }
+        ScopedModule ord_mod{LoadLibraryExW(
+            ord_proxy.c_str(),
+            nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)};
+        if (ord_mod.handle == nullptr) {
+            return fail("could not load proxy beside ordinal orig DLL");
+        }
+        const auto wait_guide = reinterpret_cast<XInputWaitForGuideButtonFn>(reinterpret_cast<void*>(
+            GetProcAddress(ord_mod.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(101u)))));
+        const auto ord109 = reinterpret_cast<XInputOrdinal109Fn>(reinterpret_cast<void*>(
+            GetProcAddress(ord_mod.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(109u)))));
+        if (wait_guide == nullptr || ord109 == nullptr) {
+            return fail("proxy missing @101 or @109 in ordinal chain test");
+        }
+        if (wait_guide(0u, static_cast<std::uintptr_t>(-1), nullptr) != 0x1337u) {
+            return fail("XInputWaitForGuideButton (@101) truncated 64-bit parameter 2 (INVALID_HANDLE_VALUE)");
+        }
+        if (wait_guide(0u, 0x00000000FFFFFFFFull, nullptr) != 0x0BADu) {
+            return fail("XInputWaitForGuideButton (@101) did not distinguish 32-bit max from 64-bit -1");
+        }
+        std::uint32_t info_buf[8]{};
+        if (ord109(0u, info_buf) != ERROR_SUCCESS || info_buf[0] != 0x39303158u) {
+            return fail("ordinal @109 did not forward cleanly to chained orig DLL");
+        }
+    }
+
+    // Verify cold-start multithreaded hot-plug calls across all ordinals never crash or race.
+    {
+        TempDir cold_dir;
+        cold_dir.path = std::wstring(temp_root) + L"vise-xinput-cold-" + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(GetTickCount64());
+        if (!CreateDirectoryW(cold_dir.path.c_str(), nullptr)) {
+            return fail("could not create cold-start temp directory");
+        }
+        const std::wstring cold_proxy = cold_dir.path + L"\\xinput1_4.dll";
+        if (!CopyFileW(dll_path.c_str(), cold_proxy.c_str(), FALSE)) {
+            return fail("could not copy proxy for cold-start stress test");
+        }
+        ScopedModule cold_mod{LoadLibraryExW(
+            cold_proxy.c_str(),
+            nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)};
+        if (cold_mod.handle == nullptr) {
+            return fail("could not load cold-start proxy");
+        }
+        XInputGetStateFn c_state = nullptr;
+        XInputGetCapabilitiesFn c_caps = nullptr;
+        XInputEnableFn c_enable = nullptr;
+        XInputGetBatteryFn c_batt = nullptr;
+        XInputGetAudioDeviceIdsFn c_audio = nullptr;
+        const auto c_state_ex = reinterpret_cast<XInputGetStateFn>(reinterpret_cast<void*>(
+            GetProcAddress(cold_mod.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(100u)))));
+        const auto c_bus = reinterpret_cast<XInputGetBaseBusInfoFn>(reinterpret_cast<void*>(
+            GetProcAddress(cold_mod.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(104u)))));
+        const auto c_caps_ex = reinterpret_cast<XInputGetCapabilitiesExFn>(reinterpret_cast<void*>(
+            GetProcAddress(cold_mod.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(108u)))));
+        const auto c_ord109 = reinterpret_cast<XInputOrdinal109Fn>(reinterpret_cast<void*>(
+            GetProcAddress(cold_mod.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(109u)))));
+        if (!resolve_export(cold_mod.handle, "XInputGetState", c_state) ||
+            !resolve_export(cold_mod.handle, "XInputGetCapabilities", c_caps) ||
+            !resolve_export(cold_mod.handle, "XInputEnable", c_enable) ||
+            !resolve_export(cold_mod.handle, "XInputGetBatteryInformation", c_batt) ||
+            !resolve_export(cold_mod.handle, "XInputGetAudioDeviceIds", c_audio) ||
+            !c_state_ex || !c_bus || !c_caps_ex || !c_ord109) {
+            return fail("cold-start proxy missing expected exports");
+        }
+        std::atomic<bool> go{false};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 6; ++t) {
+            workers.emplace_back([&, t]() {
+                while (!go.load(std::memory_order_acquire)) {
+                }
+                for (int i = 0; i < 64; ++i) {
+                    const DWORD slot = static_cast<DWORD>((i + t) & 3);
+                    XInputStateRaw st{};
+                    XInputCapabilitiesRaw cap{};
+                    XInputBatteryRaw bat{};
+                    unsigned char big_buf[64]{};
+                    (void)c_enable(TRUE);
+                    (void)c_state(slot, &st);
+                    (void)c_state_ex(slot, &st);
+                    (void)c_caps(slot, 0u, &cap);
+                    (void)c_caps_ex(1u, slot, 0u, big_buf);
+                    (void)c_bus(slot, big_buf);
+                    (void)c_ord109(slot, big_buf);
+                    (void)c_batt(slot, 0u, &bat);
+                    UINT rcnt = 0u, ccnt = 0u;
+                    (void)c_audio(slot, nullptr, &rcnt, nullptr, &ccnt);
+                }
+            });
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers) {
+            w.join();
+        }
+    }
     return 0;
 }
 
@@ -455,17 +662,26 @@ int main(int argc, char** argv)
     }
 
     // SDL2 and SDL3 load XInputGetCapabilitiesEx by ordinal.
-    using GetCapabilitiesExFn = DWORD(WINAPI*)(DWORD, DWORD, DWORD, void*);
-    const auto get_caps_ex = reinterpret_cast<GetCapabilitiesExFn>(reinterpret_cast<void*>(
+    const auto get_caps_ex = reinterpret_cast<XInputGetCapabilitiesExFn>(reinterpret_cast<void*>(
         GetProcAddress(proxy.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(108u)))));
     if (get_caps_ex == nullptr) {
         return fail("missing ordinal @108 (XInputGetCapabilitiesEx) export on xinput1_4.dll");
     }
-    const std::uintptr_t forwarded_ordinals[] = {101u, 102u, 103u, 104u};
+    const auto get_bus_info = reinterpret_cast<XInputGetBaseBusInfoFn>(reinterpret_cast<void*>(
+        GetProcAddress(proxy.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(104u)))));
+    const auto get_ord109 = reinterpret_cast<XInputOrdinal109Fn>(reinterpret_cast<void*>(
+        GetProcAddress(proxy.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(109u)))));
+    if (get_bus_info == nullptr) {
+        return fail("missing ordinal @104 (XInputGetBaseBusInformation) export on xinput1_4.dll");
+    }
+    if (get_ord109 == nullptr) {
+        return fail("missing ordinal @109 export on xinput1_4.dll");
+    }
+    const std::uintptr_t forwarded_ordinals[] = {101u, 102u, 103u, 104u, 108u, 109u};
     for (const std::uintptr_t ordinal : forwarded_ordinals) {
         if (GetProcAddress(proxy.handle, reinterpret_cast<LPCSTR>(ordinal)) == nullptr) {
             std::fprintf(stderr, "missing ordinal @%lu\n", static_cast<unsigned long>(ordinal));
-            return fail("missing forwarded XInput ordinal 101-104");
+            return fail("missing forwarded XInput ordinal 101-109");
         }
     }
     ProxyMarkerFn proxy_marker = nullptr;
@@ -486,6 +702,12 @@ int main(int argc, char** argv)
             return fail("XInputGetCapabilitiesEx(1, 0, 0, nullptr) must return ERROR_BAD_ARGUMENTS");
         if (get_caps_ex(1u, 4u, 0u, caps_ex) != ERROR_DEVICE_NOT_CONNECTED)
             return fail("XInputGetCapabilitiesEx(>=4) must return ERROR_DEVICE_NOT_CONNECTED");
+        if (get_bus_info(0u, nullptr) != ERROR_BAD_ARGUMENTS)
+            return fail("XInputGetBaseBusInformation(0, nullptr) must return ERROR_BAD_ARGUMENTS");
+        if (get_ord109(0u, nullptr) != ERROR_BAD_ARGUMENTS)
+            return fail("ordinal @109(0, nullptr) must return ERROR_BAD_ARGUMENTS");
+        if (get_ord109(4u, caps_ex) != ERROR_DEVICE_NOT_CONNECTED)
+            return fail("ordinal @109(>=4) must return ERROR_DEVICE_NOT_CONNECTED");
     }
 
     // 1. Null-pointer and invalid user-index safety (virtual pad disabled).

@@ -33,10 +33,11 @@ using XInputGetAudioDeviceIdsFn = DWORD(WINAPI*)(
     UINT* pRenderCount,
     LPWSTR pCaptureDeviceId,
     UINT* pCaptureCount);
-using XInputWaitForGuideButtonFn = DWORD(WINAPI*)(DWORD dwUserIndex, DWORD dwFlags, void* pUnused);
+using XInputWaitForGuideButtonFn = DWORD(WINAPI*)(DWORD dwUserIndex, std::uintptr_t dwFlagsOrHandle, void* pUnused);
 using XInputCancelGuideButtonWaitFn = DWORD(WINAPI*)(DWORD dwUserIndex);
 using XInputPowerOffControllerFn = DWORD(WINAPI*)(DWORD dwUserIndex);
 using XInputGetBaseBusInformationFn = DWORD(WINAPI*)(DWORD dwUserIndex, void* pBusInformation);
+using XInputOrdinal109Fn = DWORD(WINAPI*)(DWORD dwUserIndex, void* pDeviceInfo);
 
 struct CoreStatusInfo {
     std::uint32_t size;
@@ -91,20 +92,21 @@ struct XInputCapabilitiesRaw {
 static_assert(sizeof(XInputCapabilitiesRaw) == 20, "XInputCapabilitiesRaw must match XINPUT_CAPABILITIES");
 
 struct RealXInput {
-    HMODULE module = nullptr;
-    XInputGetStateFn get_state = nullptr;
-    XInputGetStateFn get_state_ex = nullptr;
-    XInputSetStateFn set_state = nullptr;
-    XInputGetCapabilitiesFn get_capabilities = nullptr;
-    XInputGetCapabilitiesExFn get_capabilities_ex = nullptr;
-    XInputEnableFn enable = nullptr;
-    XInputGetBatteryInformationFn get_battery_information = nullptr;
-    XInputGetKeystrokeFn get_keystroke = nullptr;
-    XInputGetAudioDeviceIdsFn get_audio_device_ids = nullptr;
-    XInputWaitForGuideButtonFn wait_for_guide_button = nullptr;
-    XInputCancelGuideButtonWaitFn cancel_guide_button_wait = nullptr;
-    XInputPowerOffControllerFn power_off_controller = nullptr;
-    XInputGetBaseBusInformationFn get_base_bus_information = nullptr;
+    std::atomic<HMODULE> module{nullptr};
+    std::atomic<XInputGetStateFn> get_state{nullptr};
+    std::atomic<XInputGetStateFn> get_state_ex{nullptr};
+    std::atomic<XInputSetStateFn> set_state{nullptr};
+    std::atomic<XInputGetCapabilitiesFn> get_capabilities{nullptr};
+    std::atomic<XInputGetCapabilitiesExFn> get_capabilities_ex{nullptr};
+    std::atomic<XInputEnableFn> enable{nullptr};
+    std::atomic<XInputGetBatteryInformationFn> get_battery_information{nullptr};
+    std::atomic<XInputGetKeystrokeFn> get_keystroke{nullptr};
+    std::atomic<XInputGetAudioDeviceIdsFn> get_audio_device_ids{nullptr};
+    std::atomic<XInputWaitForGuideButtonFn> wait_for_guide_button{nullptr};
+    std::atomic<XInputCancelGuideButtonWaitFn> cancel_guide_button_wait{nullptr};
+    std::atomic<XInputPowerOffControllerFn> power_off_controller{nullptr};
+    std::atomic<XInputGetBaseBusInformationFn> get_base_bus_information{nullptr};
+    std::atomic<XInputOrdinal109Fn> ordinal_109{nullptr};
 };
 
 HMODULE g_self_module = nullptr;
@@ -119,6 +121,7 @@ std::atomic<std::uint16_t> g_suppress_button_mask{0u};
 std::atomic<std::uint16_t> g_compat_suppress_button_mask{0u};
 std::atomic<std::uint32_t> g_suppress_epoch{0u};
 std::atomic<bool> g_xinput_enabled{true};
+std::atomic<bool> g_xinput_enable_pending{false};
 std::atomic<std::uint32_t> g_enable_epoch{0u};
 std::atomic<HMODULE> g_core_module{nullptr};
 std::atomic<ViseCoreShutdownFn> g_core_shutdown{nullptr};
@@ -165,29 +168,57 @@ FARPROC resolve_ordinal(HMODULE module, std::uint32_t ordinal) noexcept
         module, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(ordinal)));
 }
 
+void clear_real_xinput() noexcept
+{
+    g_real_xinput.get_state.store(nullptr, std::memory_order_release);
+    g_real_xinput.get_state_ex.store(nullptr, std::memory_order_release);
+    g_real_xinput.wait_for_guide_button.store(nullptr, std::memory_order_release);
+    g_real_xinput.cancel_guide_button_wait.store(nullptr, std::memory_order_release);
+    g_real_xinput.power_off_controller.store(nullptr, std::memory_order_release);
+    g_real_xinput.get_base_bus_information.store(nullptr, std::memory_order_release);
+    g_real_xinput.get_capabilities_ex.store(nullptr, std::memory_order_release);
+    g_real_xinput.ordinal_109.store(nullptr, std::memory_order_release);
+    g_real_xinput.set_state.store(nullptr, std::memory_order_release);
+    g_real_xinput.get_capabilities.store(nullptr, std::memory_order_release);
+    g_real_xinput.enable.store(nullptr, std::memory_order_release);
+    g_real_xinput.get_battery_information.store(nullptr, std::memory_order_release);
+    g_real_xinput.get_keystroke.store(nullptr, std::memory_order_release);
+    g_real_xinput.get_audio_device_ids.store(nullptr, std::memory_order_release);
+}
+
 void bind_real_xinput(HMODULE module) noexcept
 {
-    g_real_xinput.module = module;
-    g_real_xinput.get_state = resolve_proc<XInputGetStateFn>(module, "XInputGetState");
-    g_real_xinput.get_state_ex = reinterpret_cast<XInputGetStateFn>(resolve_ordinal(module, 100u));
-    g_real_xinput.wait_for_guide_button =
-        reinterpret_cast<XInputWaitForGuideButtonFn>(resolve_ordinal(module, 101u));
-    g_real_xinput.cancel_guide_button_wait =
-        reinterpret_cast<XInputCancelGuideButtonWaitFn>(resolve_ordinal(module, 102u));
-    g_real_xinput.power_off_controller =
-        reinterpret_cast<XInputPowerOffControllerFn>(resolve_ordinal(module, 103u));
-    g_real_xinput.get_base_bus_information =
-        reinterpret_cast<XInputGetBaseBusInformationFn>(resolve_ordinal(module, 104u));
-    g_real_xinput.get_capabilities_ex =
-        reinterpret_cast<XInputGetCapabilitiesExFn>(resolve_ordinal(module, 108u));
-    g_real_xinput.set_state = resolve_proc<XInputSetStateFn>(module, "XInputSetState");
-    g_real_xinput.get_capabilities = resolve_proc<XInputGetCapabilitiesFn>(module, "XInputGetCapabilities");
-    g_real_xinput.enable = resolve_proc<XInputEnableFn>(module, "XInputEnable");
-    g_real_xinput.get_battery_information =
-        resolve_proc<XInputGetBatteryInformationFn>(module, "XInputGetBatteryInformation");
-    g_real_xinput.get_keystroke = resolve_proc<XInputGetKeystrokeFn>(module, "XInputGetKeystroke");
-    g_real_xinput.get_audio_device_ids =
-        resolve_proc<XInputGetAudioDeviceIdsFn>(module, "XInputGetAudioDeviceIds");
+    const auto enable_fn = resolve_proc<XInputEnableFn>(module, "XInputEnable");
+    g_real_xinput.get_state.store(resolve_proc<XInputGetStateFn>(module, "XInputGetState"), std::memory_order_release);
+    g_real_xinput.get_state_ex.store(
+        reinterpret_cast<XInputGetStateFn>(resolve_ordinal(module, 100u)), std::memory_order_release);
+    g_real_xinput.wait_for_guide_button.store(
+        reinterpret_cast<XInputWaitForGuideButtonFn>(resolve_ordinal(module, 101u)), std::memory_order_release);
+    g_real_xinput.cancel_guide_button_wait.store(
+        reinterpret_cast<XInputCancelGuideButtonWaitFn>(resolve_ordinal(module, 102u)), std::memory_order_release);
+    g_real_xinput.power_off_controller.store(
+        reinterpret_cast<XInputPowerOffControllerFn>(resolve_ordinal(module, 103u)), std::memory_order_release);
+    g_real_xinput.get_base_bus_information.store(
+        reinterpret_cast<XInputGetBaseBusInformationFn>(resolve_ordinal(module, 104u)), std::memory_order_release);
+    g_real_xinput.get_capabilities_ex.store(
+        reinterpret_cast<XInputGetCapabilitiesExFn>(resolve_ordinal(module, 108u)), std::memory_order_release);
+    g_real_xinput.ordinal_109.store(
+        reinterpret_cast<XInputOrdinal109Fn>(resolve_ordinal(module, 109u)), std::memory_order_release);
+    g_real_xinput.set_state.store(resolve_proc<XInputSetStateFn>(module, "XInputSetState"), std::memory_order_release);
+    g_real_xinput.get_capabilities.store(
+        resolve_proc<XInputGetCapabilitiesFn>(module, "XInputGetCapabilities"), std::memory_order_release);
+    g_real_xinput.enable.store(enable_fn, std::memory_order_release);
+    g_real_xinput.get_battery_information.store(
+        resolve_proc<XInputGetBatteryInformationFn>(module, "XInputGetBatteryInformation"), std::memory_order_release);
+    g_real_xinput.get_keystroke.store(
+        resolve_proc<XInputGetKeystrokeFn>(module, "XInputGetKeystroke"), std::memory_order_release);
+    g_real_xinput.get_audio_device_ids.store(
+        resolve_proc<XInputGetAudioDeviceIdsFn>(module, "XInputGetAudioDeviceIds"), std::memory_order_release);
+    g_real_xinput.module.store(module, std::memory_order_release);
+
+    if (g_xinput_enable_pending.exchange(false, std::memory_order_acq_rel) && enable_fn != nullptr) {
+        enable_fn(g_xinput_enabled.load(std::memory_order_acquire) ? TRUE : FALSE);
+    }
 }
 
 void note_system32_chain() noexcept
@@ -486,12 +517,16 @@ bool ensure_real_xinput_loaded() noexcept
     // either case would deadlock an InitOnce waiter against initialization.
     if (g_real_xinput_loading.test_and_set(std::memory_order_acquire))
         return false;
-    if (!g_real_xinput_ready.load(std::memory_order_acquire)) {
+    bool loaded = g_real_xinput_ready.load(std::memory_order_acquire);
+    if (!loaded && !g_detaching.load(std::memory_order_acquire)) {
         (void)init_real_xinput(nullptr, nullptr, nullptr);
-        g_real_xinput_ready.store(true, std::memory_order_release);
+        loaded = (g_real_xinput.module.load(std::memory_order_acquire) != nullptr);
+        if (loaded) {
+            g_real_xinput_ready.store(true, std::memory_order_release);
+        }
     }
     g_real_xinput_loading.clear(std::memory_order_release);
-    return true;
+    return loaded;
 }
 
 bool is_cmd_whitespace(wchar_t ch) noexcept
@@ -903,7 +938,8 @@ DWORD WINAPI vise_proxy_XInputGetState(DWORD dwUserIndex, void* pState)
     if (g_detaching.load(std::memory_order_acquire)) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    return query_xinput_state_impl(g_real_xinput.get_state, dwUserIndex, pState, false);
+    return query_xinput_state_impl(
+        g_real_xinput.get_state.load(std::memory_order_acquire), dwUserIndex, pState, false);
 }
 
 DWORD WINAPI vise_proxy_XInputGetStateEx(DWORD dwUserIndex, void* pState)
@@ -916,9 +952,10 @@ DWORD WINAPI vise_proxy_XInputGetStateEx(DWORD dwUserIndex, void* pState)
     if (g_detaching.load(std::memory_order_acquire)) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    XInputGetStateFn fn = (g_real_xinput.get_state_ex != nullptr)
-        ? g_real_xinput.get_state_ex
-        : g_real_xinput.get_state;
+    XInputGetStateFn fn = g_real_xinput.get_state_ex.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+        fn = g_real_xinput.get_state.load(std::memory_order_acquire);
+    }
     return query_xinput_state_impl(fn, dwUserIndex, pState, true);
 }
 
@@ -935,10 +972,31 @@ DWORD WINAPI vise_proxy_XInputGetCapabilitiesEx(DWORD dwReserved, DWORD dwUserIn
     }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_detaching.load(std::memory_order_acquire) || g_real_xinput.get_capabilities_ex == nullptr) {
+    const auto fn = g_real_xinput.get_capabilities_ex.load(std::memory_order_acquire);
+    if (g_detaching.load(std::memory_order_acquire) || fn == nullptr) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    return g_real_xinput.get_capabilities_ex(dwReserved, dwUserIndex, dwFlags, pCapabilities);
+    return fn(dwReserved, dwUserIndex, dwFlags, pCapabilities);
+}
+
+DWORD WINAPI vise_proxy_XInputOrdinal109(DWORD dwUserIndex, void* pDeviceInfo)
+{
+    if (g_detaching.load(std::memory_order_acquire)) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (pDeviceInfo == nullptr) {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    if (dwUserIndex >= kMaxXInputSlots) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!ensure_real_xinput_loaded())
+        return ERROR_DEVICE_NOT_CONNECTED;
+    const auto fn = g_real_xinput.ordinal_109.load(std::memory_order_acquire);
+    if (g_detaching.load(std::memory_order_acquire) || fn == nullptr) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    return fn(dwUserIndex, pDeviceInfo);
 }
 
 void WINAPI vise_proxy_set_suppress_mask(std::uint16_t mask)
@@ -972,7 +1030,10 @@ DWORD WINAPI vise_proxy_get_compat_state(DWORD index, void* state)
         return ERROR_DEVICE_NOT_CONNECTED;
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    return query_xinput_state_impl(g_real_xinput.get_state, index, state, true, false);
+    if (g_detaching.load(std::memory_order_acquire))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    return query_xinput_state_impl(
+        g_real_xinput.get_state.load(std::memory_order_acquire), index, state, true, false);
 }
 
 DWORD WINAPI vise_proxy_get_raw_state(DWORD dwUserIndex, void* pState)
@@ -988,8 +1049,9 @@ DWORD WINAPI vise_proxy_get_raw_state(DWORD dwUserIndex, void* pState)
     }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.get_state != nullptr) {
-        const DWORD res = g_real_xinput.get_state(dwUserIndex, pState);
+    const auto fn = g_real_xinput.get_state.load(std::memory_order_acquire);
+    if (!g_detaching.load(std::memory_order_acquire) && fn != nullptr) {
+        const DWORD res = fn(dwUserIndex, pState);
         record_physical_poll(dwUserIndex, res);
         return res;
     }
@@ -1082,8 +1144,9 @@ DWORD WINAPI vise_proxy_XInputSetState(DWORD dwUserIndex, void* pVibration)
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
     DWORD res = ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.set_state != nullptr) {
-        res = g_real_xinput.set_state(dwUserIndex, pVibration);
+    const auto set_fn = g_real_xinput.set_state.load(std::memory_order_acquire);
+    if (!g_detaching.load(std::memory_order_acquire) && set_fn != nullptr) {
+        res = set_fn(dwUserIndex, pVibration);
         if (res == ERROR_SUCCESS) {
             return ERROR_SUCCESS;
         }
@@ -1111,8 +1174,9 @@ DWORD WINAPI vise_proxy_XInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, 
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
     DWORD res = ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.get_capabilities != nullptr) {
-        res = g_real_xinput.get_capabilities(dwUserIndex, dwFlags, pCapabilities);
+    const auto caps_fn = g_real_xinput.get_capabilities.load(std::memory_order_acquire);
+    if (!g_detaching.load(std::memory_order_acquire) && caps_fn != nullptr) {
+        res = caps_fn(dwUserIndex, dwFlags, pCapabilities);
         if (res == ERROR_SUCCESS) {
             return ERROR_SUCCESS;
         }
@@ -1147,10 +1211,13 @@ void WINAPI vise_proxy_XInputEnable(BOOL enable)
     if (prev_enabled != next_enabled) {
         g_enable_epoch.fetch_add(1u, std::memory_order_release);
     }
+    g_xinput_enable_pending.store(true, std::memory_order_release);
     if (!ensure_real_xinput_loaded())
         return;
-    if (g_real_xinput.enable != nullptr) {
-        g_real_xinput.enable(enable);
+    const auto enable_fn = g_real_xinput.enable.load(std::memory_order_acquire);
+    if (!g_detaching.load(std::memory_order_acquire) && enable_fn != nullptr) {
+        g_xinput_enable_pending.store(false, std::memory_order_release);
+        enable_fn(enable);
     }
 }
 
@@ -1167,8 +1234,9 @@ DWORD WINAPI vise_proxy_XInputGetBatteryInformation(DWORD dwUserIndex, BYTE devT
     }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.get_battery_information != nullptr) {
-        return g_real_xinput.get_battery_information(dwUserIndex, devType, pBatteryInformation);
+    const auto fn = g_real_xinput.get_battery_information.load(std::memory_order_acquire);
+    if (!g_detaching.load(std::memory_order_acquire) && fn != nullptr) {
+        return fn(dwUserIndex, devType, pBatteryInformation);
     }
     return ERROR_DEVICE_NOT_CONNECTED;
 }
@@ -1186,23 +1254,25 @@ DWORD WINAPI vise_proxy_XInputGetKeystroke(DWORD dwUserIndex, DWORD dwReserved, 
     }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.get_keystroke != nullptr) {
-        return g_real_xinput.get_keystroke(dwUserIndex, dwReserved, pKeystroke);
+    const auto fn = g_real_xinput.get_keystroke.load(std::memory_order_acquire);
+    if (!g_detaching.load(std::memory_order_acquire) && fn != nullptr) {
+        return fn(dwUserIndex, dwReserved, pKeystroke);
     }
     return ERROR_DEVICE_NOT_CONNECTED;
 }
 
-DWORD WINAPI vise_proxy_XInputWaitForGuideButton(DWORD dwUserIndex, DWORD dwFlags, void* pUnused)
+DWORD WINAPI vise_proxy_XInputWaitForGuideButton(DWORD dwUserIndex, std::uintptr_t dwFlagsOrHandle, void* pUnused)
 {
     if (g_detaching.load(std::memory_order_acquire)) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.wait_for_guide_button == nullptr) {
+    const auto fn = g_real_xinput.wait_for_guide_button.load(std::memory_order_acquire);
+    if (g_detaching.load(std::memory_order_acquire) || fn == nullptr) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    return g_real_xinput.wait_for_guide_button(dwUserIndex, dwFlags, pUnused);
+    return fn(dwUserIndex, dwFlagsOrHandle, pUnused);
 }
 
 DWORD WINAPI vise_proxy_XInputCancelGuideButtonWait(DWORD dwUserIndex)
@@ -1212,10 +1282,11 @@ DWORD WINAPI vise_proxy_XInputCancelGuideButtonWait(DWORD dwUserIndex)
     }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.cancel_guide_button_wait == nullptr) {
+    const auto fn = g_real_xinput.cancel_guide_button_wait.load(std::memory_order_acquire);
+    if (g_detaching.load(std::memory_order_acquire) || fn == nullptr) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    return g_real_xinput.cancel_guide_button_wait(dwUserIndex);
+    return fn(dwUserIndex);
 }
 
 DWORD WINAPI vise_proxy_XInputPowerOffController(DWORD dwUserIndex)
@@ -1225,10 +1296,11 @@ DWORD WINAPI vise_proxy_XInputPowerOffController(DWORD dwUserIndex)
     }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.power_off_controller == nullptr) {
+    const auto fn = g_real_xinput.power_off_controller.load(std::memory_order_acquire);
+    if (g_detaching.load(std::memory_order_acquire) || fn == nullptr) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    return g_real_xinput.power_off_controller(dwUserIndex);
+    return fn(dwUserIndex);
 }
 
 DWORD WINAPI vise_proxy_XInputGetBaseBusInformation(DWORD dwUserIndex, void* pBusInformation)
@@ -1236,12 +1308,16 @@ DWORD WINAPI vise_proxy_XInputGetBaseBusInformation(DWORD dwUserIndex, void* pBu
     if (g_detaching.load(std::memory_order_acquire)) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
+    if (pBusInformation == nullptr) {
+        return ERROR_BAD_ARGUMENTS;
+    }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.get_base_bus_information == nullptr) {
+    const auto fn = g_real_xinput.get_base_bus_information.load(std::memory_order_acquire);
+    if (g_detaching.load(std::memory_order_acquire) || fn == nullptr) {
         return ERROR_DEVICE_NOT_CONNECTED;
     }
-    return g_real_xinput.get_base_bus_information(dwUserIndex, pBusInformation);
+    return fn(dwUserIndex, pBusInformation);
 }
 
 const char* __cdecl vise_proxy_marker(void)
@@ -1281,8 +1357,9 @@ DWORD WINAPI vise_proxy_XInputGetAudioDeviceIds(
     }
     if (!ensure_real_xinput_loaded())
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (g_real_xinput.get_audio_device_ids != nullptr) {
-        return g_real_xinput.get_audio_device_ids(
+    const auto fn = g_real_xinput.get_audio_device_ids.load(std::memory_order_acquire);
+    if (!g_detaching.load(std::memory_order_acquire) && fn != nullptr) {
+        return fn(
             dwUserIndex,
             pRenderDeviceId,
             pRenderCount,
@@ -1345,9 +1422,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpv_reserved)
             }
         }
 
-        if (g_real_xinput.module != nullptr) {
-            HMODULE real_mod = g_real_xinput.module;
-            g_real_xinput = RealXInput{};
+        HMODULE real_mod = g_real_xinput.module.exchange(nullptr, std::memory_order_acq_rel);
+        g_real_xinput_ready.store(false, std::memory_order_release);
+        clear_real_xinput();
+        if (real_mod != nullptr) {
             FreeLibrary(real_mod);
         }
     }

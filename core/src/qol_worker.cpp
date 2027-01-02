@@ -93,8 +93,12 @@ struct JoyInfoEx {
 using JoyGetPosExFn = UINT(WINAPI*)(UINT, JoyInfoEx*);
 constexpr DWORD kJoyReturnAll = 0xFFu;
 
+using SdlWasInitFn = uint32_t (*)(uint32_t flags);
+using SdlLockJoysticksFn = void (*)();
+using SdlUnlockJoysticksFn = void (*)();
 using SdlGetGamepadsFn = uint32_t* (*)(int* count);
 using SdlGetGamepadFromIdFn = void* (*)(uint32_t instance_id);
+using SdlGamepadConnectedFn = bool (*)(void* gamepad);
 using SdlGetGamepadButtonFn = bool (*)(void* gamepad, int button);
 using SdlGetGamepadAxisFn = int16_t (*)(void* gamepad, int axis);
 using SdlFreeFn = void (*)(void* mem);
@@ -124,8 +128,7 @@ public:
 
     uint64_t signature() noexcept
     {
-        if (!sdl_get_gamepads_)
-            try_bind_sdl3();
+        try_bind_sdl3();
 
         uint64_t h = 0xcbf29ce484222325ull;
         auto mix = [&](uint64_t v) {
@@ -156,14 +159,22 @@ public:
         }
 
         // 2. SDL3 (DualSense, DualShock 4, Switch Pro, Steam Deck, Steam Controller, 8BitDo, etc.)
-        if (sdl_get_gamepads_ && sdl_from_id_ && sdl_btn_ && sdl_axis_ && sdl_free_) {
+        constexpr uint32_t kSdlInitGamepad = 0x00002000u;
+        if (sdl_was_init_ && sdl_lock_ && sdl_unlock_ &&
+            sdl_get_gamepads_ && sdl_from_id_ && sdl_btn_ && sdl_axis_ && sdl_free_ &&
+            (sdl_was_init_(kSdlInitGamepad) & kSdlInitGamepad) != 0u) {
+            sdl_lock_();
+            struct UnlockGuard {
+                SdlUnlockJoysticksFn fn;
+                ~UnlockGuard() { fn(); }
+            } guard{sdl_unlock_};
             int count = 0;
             uint32_t* ids = sdl_get_gamepads_(&count);
             if (ids) {
                 const int n = std::min(count, 4);
                 for (int i = 0; i < n; ++i) {
                     void* pad = sdl_from_id_(ids[i]);
-                    if (!pad)
+                    if (!pad || (sdl_connected_ && !sdl_connected_(pad)))
                         continue;
                     uint32_t btns = 0;
                     for (int b = 0; b < 21; ++b) {
@@ -209,13 +220,35 @@ public:
     }
 
 private:
+    void clear_sdl3() noexcept
+    {
+        sdl_module_ = nullptr;
+        sdl_was_init_ = nullptr;
+        sdl_lock_ = nullptr;
+        sdl_unlock_ = nullptr;
+        sdl_get_gamepads_ = nullptr;
+        sdl_from_id_ = nullptr;
+        sdl_connected_ = nullptr;
+        sdl_btn_ = nullptr;
+        sdl_axis_ = nullptr;
+        sdl_free_ = nullptr;
+    }
+
     void try_bind_sdl3() noexcept
     {
         HMODULE sdl = GetModuleHandleW(L"SDL3.dll");
+        if (sdl == sdl_module_)
+            return;
+        clear_sdl3();
         if (!sdl)
             return;
+        sdl_module_ = sdl;
+        sdl_was_init_ = reinterpret_cast<SdlWasInitFn>(GetProcAddress(sdl, "SDL_WasInit"));
+        sdl_lock_ = reinterpret_cast<SdlLockJoysticksFn>(GetProcAddress(sdl, "SDL_LockJoysticks"));
+        sdl_unlock_ = reinterpret_cast<SdlUnlockJoysticksFn>(GetProcAddress(sdl, "SDL_UnlockJoysticks"));
         sdl_get_gamepads_ = reinterpret_cast<SdlGetGamepadsFn>(GetProcAddress(sdl, "SDL_GetGamepads"));
         sdl_from_id_ = reinterpret_cast<SdlGetGamepadFromIdFn>(GetProcAddress(sdl, "SDL_GetGamepadFromID"));
+        sdl_connected_ = reinterpret_cast<SdlGamepadConnectedFn>(GetProcAddress(sdl, "SDL_GamepadConnected"));
         sdl_btn_ = reinterpret_cast<SdlGetGamepadButtonFn>(GetProcAddress(sdl, "SDL_GetGamepadButton"));
         sdl_axis_ = reinterpret_cast<SdlGetGamepadAxisFn>(GetProcAddress(sdl, "SDL_GetGamepadAxis"));
         sdl_free_ = reinterpret_cast<SdlFreeFn>(GetProcAddress(sdl, "SDL_free"));
@@ -223,8 +256,13 @@ private:
 
     XInputGetStateFn xinput_ = nullptr;
     JoyGetPosExFn joy_ = nullptr;
+    HMODULE sdl_module_ = nullptr;
+    SdlWasInitFn sdl_was_init_ = nullptr;
+    SdlLockJoysticksFn sdl_lock_ = nullptr;
+    SdlUnlockJoysticksFn sdl_unlock_ = nullptr;
     SdlGetGamepadsFn sdl_get_gamepads_ = nullptr;
     SdlGetGamepadFromIdFn sdl_from_id_ = nullptr;
+    SdlGamepadConnectedFn sdl_connected_ = nullptr;
     SdlGetGamepadButtonFn sdl_btn_ = nullptr;
     SdlGetGamepadAxisFn sdl_axis_ = nullptr;
     SdlFreeFn sdl_free_ = nullptr;
