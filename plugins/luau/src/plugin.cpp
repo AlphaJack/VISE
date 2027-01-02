@@ -13,6 +13,7 @@
 #include <vise/text_labels.hpp>
 #include <vise/vehicle_durability.hpp>
 #include <vise_story_script.h>
+#include <vise_vehicle_audio.h>
 #include <vise_luau.h>
 
 #include "anim_runtime.hpp"
@@ -313,6 +314,7 @@ std::atomic<std::uint64_t> g_next_modshop_owner_id{1u};
 std::atomic<std::uint64_t> g_next_durability_owner_id{1u};
 std::atomic<std::uint64_t> g_next_timecycle_owner_id{1u};
 std::atomic<std::uint64_t> g_next_weapon_tuning_owner_id{1u};
+std::atomic<std::uint64_t> g_next_vehicle_audio_owner_id{1u};
 
 constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 
@@ -392,6 +394,17 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
            api->add_crumple_rule && api->remove_crumple_rule && api->clear_owner_rules &&
            api->set_vehicle_dent_scale && api->set_glass_crash_safe &&
            api->set_windscreen_eject_safe && api->stats;
+}
+
+[[nodiscard]] bool vehicle_audio_api_usable(const vise_vehicle_audio_api_v1* api) noexcept
+{
+    return api && api->ctx && api->version == VISE_VEHICLE_AUDIO_API_VERSION &&
+           api->size >= sizeof(vise_vehicle_audio_api_v1) && api->is_available &&
+           api->capabilities && api->set_boot_storage && api->get_boot_storage &&
+           api->set_model_boot_storage && api->clear_model_boot_storage &&
+           api->set_engine_sound_alias && api->clear_engine_sound_alias &&
+           api->get_engine_sound_alias && api->set_stock_engine_muted &&
+           api->is_stock_engine_muted && api->clear_owner && api->stats;
 }
 
 [[nodiscard]] bool timecycle_api_usable(const vise_timecycle_api_v1* api) noexcept
@@ -2719,6 +2732,8 @@ public:
         timecycle_owner_id_ = g_next_timecycle_owner_id.fetch_add(1u, std::memory_order_relaxed);
         weapon_tuning_owner_id_ =
             g_next_weapon_tuning_owner_id.fetch_add(1u, std::memory_order_relaxed);
+        vehicle_audio_owner_id_ =
+            g_next_vehicle_audio_owner_id.fetch_add(1u, std::memory_order_relaxed);
         text_owner_id_ = g_next_text_owner_id.fetch_add(1u, std::memory_order_relaxed);
         if (shared_storage) {
             storage_ = shared_storage;
@@ -2746,6 +2761,7 @@ public:
         release_durability_entries();
         release_timecycle_entries();
         release_weapon_tuning_entries();
+        release_vehicle_audio_entries();
         // Sounds started while loading, by a script whose load then failed.
         vise::luau::spatial_stop_all(this);
         if (event_bus_)
@@ -2819,6 +2835,7 @@ public:
     void release_durability_entries() noexcept;
     void release_timecycle_entries() noexcept;
     void release_weapon_tuning_entries() noexcept;
+    void release_vehicle_audio_entries() noexcept;
     void set_replacing_script(Script* running) noexcept { replacing_script_ = running; }
     void commit_modshop_and_durability() noexcept;
     void rollback_core_overrides(Script* running) noexcept;
@@ -3099,6 +3116,17 @@ private:
     static int durability_set_windscreen_eject_safe(lua_State*);
     static int durability_stats(lua_State*);
     static std::optional<vise_vehicle_durability_api_v1> durability_api(lua_State* vm);
+    static int vehicle_set_boot_storage(lua_State*);
+    static int vehicle_get_boot_storage(lua_State*);
+    static int vehicle_set_model_boot_storage(lua_State*);
+    static int vehicle_clear_model_boot_storage(lua_State*);
+    static int vehicle_set_engine_sound_alias(lua_State*);
+    static int vehicle_clear_engine_sound_alias(lua_State*);
+    static int vehicle_get_engine_sound_alias(lua_State*);
+    static int vehicle_set_stock_engine_muted(lua_State*);
+    static int vehicle_is_stock_engine_muted(lua_State*);
+    static int vehicle_audio_stats(lua_State*);
+    static std::optional<vise_vehicle_audio_api_v1> vehicle_audio_api(lua_State* vm);
     static int timecycle_is_available(lua_State*);
     static int timecycle_status(lua_State*);
     static int timecycle_get_script_state(lua_State*);
@@ -3568,8 +3596,11 @@ private:
     bool durability_touched_ = false;
     bool timecycle_touched_ = false;
     bool weapon_tuning_touched_ = false;
+    bool vehicle_audio_touched_ = false;
     uint64_t timecycle_owner_id_ = 0u;
     uint64_t weapon_tuning_owner_id_ = 0u;
+    uint64_t vehicle_audio_owner_id_ = 0u;
+    std::vector<uint64_t> engine_bind_mute_owners_;
     bool durability_glass_safe_ = false;
     bool durability_windscreen_safe_ = false;
     Script* replacing_script_ = nullptr;
@@ -4399,9 +4430,31 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "modshop");
 
-    lua_createtable(vm, 0, 3);
+    lua_createtable(vm, 0, 13);
     lua_pushcfunction(vm, vehicle_get_gear, "vise.vehicle.get_gear");
     lua_setfield(vm, -2, "get_gear");
+    lua_pushcfunction(vm, vehicle_set_boot_storage, "vise.vehicle.set_boot_storage");
+    lua_setfield(vm, -2, "set_boot_storage");
+    lua_pushcfunction(vm, vehicle_get_boot_storage, "vise.vehicle.get_boot_storage");
+    lua_setfield(vm, -2, "get_boot_storage");
+    lua_pushcfunction(vm, vehicle_set_model_boot_storage, "vise.vehicle.set_model_boot_storage");
+    lua_setfield(vm, -2, "set_model_boot_storage");
+    lua_pushcfunction(vm, vehicle_clear_model_boot_storage,
+                      "vise.vehicle.clear_model_boot_storage");
+    lua_setfield(vm, -2, "clear_model_boot_storage");
+    lua_pushcfunction(vm, vehicle_set_engine_sound_alias, "vise.vehicle.set_engine_sound_alias");
+    lua_setfield(vm, -2, "set_engine_sound_alias");
+    lua_pushcfunction(vm, vehicle_clear_engine_sound_alias,
+                      "vise.vehicle.clear_engine_sound_alias");
+    lua_setfield(vm, -2, "clear_engine_sound_alias");
+    lua_pushcfunction(vm, vehicle_get_engine_sound_alias, "vise.vehicle.get_engine_sound_alias");
+    lua_setfield(vm, -2, "get_engine_sound_alias");
+    lua_pushcfunction(vm, vehicle_set_stock_engine_muted, "vise.vehicle.set_stock_engine_muted");
+    lua_setfield(vm, -2, "set_stock_engine_muted");
+    lua_pushcfunction(vm, vehicle_is_stock_engine_muted, "vise.vehicle.is_stock_engine_muted");
+    lua_setfield(vm, -2, "is_stock_engine_muted");
+    lua_pushcfunction(vm, vehicle_audio_stats, "vise.vehicle.audio_stats");
+    lua_setfield(vm, -2, "audio_stats");
     lua_pushcfunction(vm, durability_is_available, "vise.vehicle.durability_available");
     lua_setfield(vm, -2, "durability_available");
     lua_createtable(vm, 0, 8);
@@ -4582,7 +4635,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "storage");
 
-    lua_createtable(vm, 0, 11);
+    lua_createtable(vm, 0, 13);
     lua_pushcfunction(vm, audio_play, "vise.audio.play");
     lua_setfield(vm, -2, "play");
     lua_pushcfunction(vm, audio_play_at, "vise.audio.play_at");
@@ -4605,6 +4658,10 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "engine_bind");
     lua_pushcfunction(vm, audio_engine_unbind, "vise.audio.engine_unbind");
     lua_setfield(vm, -2, "engine_unbind");
+    lua_pushcfunction(vm, vehicle_set_stock_engine_muted, "vise.audio.set_stock_engine_muted");
+    lua_setfield(vm, -2, "set_stock_engine_muted");
+    lua_pushcfunction(vm, vehicle_is_stock_engine_muted, "vise.audio.is_stock_engine_muted");
+    lua_setfield(vm, -2, "is_stock_engine_muted");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "audio");
 
@@ -9905,6 +9962,7 @@ void Script::unload(UnloadReason reason)
     release_durability_entries();
     release_timecycle_entries();
     release_weapon_tuning_entries();
+    release_vehicle_audio_entries();
     stop_script_audio();
     vise::luau::engine_audio_release(this, host_, engine_audio_);
     vise::luau::spatial_stop_all(this);
@@ -11415,6 +11473,16 @@ struct Runtime {
         }
     }
 
+    void release_vehicle_audio_resources() noexcept
+    {
+        if (active)
+            active->release_vehicle_audio_entries();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->release_vehicle_audio_entries();
+        }
+    }
+
     std::optional<vise_modshop_api_v1> resolve_modshop_api() const noexcept
     {
         std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
@@ -11464,6 +11532,32 @@ struct Runtime {
     {
         std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
         return durability_api;
+    }
+
+    std::optional<vise_vehicle_audio_api_v1> resolve_vehicle_audio_api() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        if (shutting_down)
+            return std::nullopt;
+        if (vehicle_audio_api.has_value())
+            return vehicle_audio_api;
+        const CoreGetApiFn getter =
+            resolve_core_api_getter("vise_core_get_vehicle_audio_api_v1");
+        if (!getter)
+            return std::nullopt;
+        vise_vehicle_audio_api_v1 local{};
+        if (getter(&local, static_cast<uint32_t>(sizeof(local))) == 0)
+            return std::nullopt;
+        if (!vehicle_audio_api_usable(&local))
+            return std::nullopt;
+        vehicle_audio_api = local;
+        return vehicle_audio_api;
+    }
+
+    std::optional<vise_vehicle_audio_api_v1> cached_vehicle_audio_api() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
+        return vehicle_audio_api;
     }
 
     std::optional<vise_timecycle_api_v1> resolve_timecycle_api() const noexcept
@@ -11521,6 +11615,7 @@ struct Runtime {
         std::lock_guard<std::mutex> lock(pulled_bridges_mutex);
         modshop_api.reset();
         durability_api.reset();
+        vehicle_audio_api.reset();
         timecycle_api.reset();
         weapon_tuning_api.reset();
         story_script_api.reset();
@@ -11621,6 +11716,7 @@ struct Runtime {
     mutable std::mutex pulled_bridges_mutex;
     mutable std::optional<vise_modshop_api_v1> modshop_api;
     mutable std::optional<vise_vehicle_durability_api_v1> durability_api;
+    mutable std::optional<vise_vehicle_audio_api_v1> vehicle_audio_api;
     mutable std::optional<vise_timecycle_api_v1> timecycle_api;
     mutable std::optional<vise_weapon_tuning_api_v1> weapon_tuning_api;
     mutable std::optional<vise_story_script_api_v1> story_script_api;
@@ -12527,6 +12623,14 @@ int Script::audio_engine_bind(lua_State* vm)
         opts.throttle_control = check_audio_hash_arg(vm, -1, "audio.engine_bind", "throttle_control");
     lua_pop(vm, 1);
 
+    lua_getfield(vm, 2, "mute_stock_engine");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TBOOLEAN)
+            luaL_errorL(vm, "audio.engine_bind mute_stock_engine must be a boolean");
+        opts.mute_stock_engine = lua_toboolean(vm, -1) != 0;
+    }
+    lua_pop(vm, 1);
+
     lua_getfield(vm, 2, "loops");
     if (lua_type(vm, -1) != LUA_TTABLE)
         luaL_errorL(vm, "audio.engine_bind requires opts.loops table");
@@ -12602,12 +12706,31 @@ int Script::audio_engine_bind(lua_State* vm)
         decoded.push_back(vise::luau::EngineLoopAsset{std::move(*wav), spec.rpm});
     }
 
-    const std::uint32_t id =
-        vise::luau::engine_audio_bind(&self, self.engine_audio_, vehicle, std::move(decoded), opts);
-    if (id == 0u)
+    uint64_t mute_owner_tag = 0u;
+    if (opts.mute_stock_engine) {
+        mute_owner_tag =
+            g_next_vehicle_audio_owner_id.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    const std::uint32_t id = vise::luau::engine_audio_bind(
+        &self, self.engine_audio_, vehicle, std::move(decoded), opts, mute_owner_tag);
+    if (id == 0u) {
         lua_pushnil(vm);
-    else
-        lua_pushnumber(vm, static_cast<double>(id));
+        return 1;
+    }
+    if (opts.mute_stock_engine && mute_owner_tag != 0u) {
+        if (const auto api = vehicle_audio_api(vm)) {
+            if (api->set_stock_engine_muted(api->ctx, mute_owner_tag, vehicle.lo, vehicle.hi, 1) ==
+                VISE_OK) {
+                self.vehicle_audio_touched_ = true;
+                try {
+                    self.engine_bind_mute_owners_.push_back(mute_owner_tag);
+                } catch (...) {
+                }
+            }
+        }
+    }
+    lua_pushnumber(vm, static_cast<double>(id));
     return 1;
 }
 
@@ -12615,7 +12738,15 @@ int Script::audio_engine_unbind(lua_State* vm)
 {
     auto& self = script(vm);
     const std::optional<std::uint32_t> id = check_sound_id(vm);
-    lua_pushboolean(vm, id && vise::luau::engine_audio_unbind(&self, self.engine_audio_, *id) ? 1 : 0);
+    vise::luau::EngineUnbindInfo info{};
+    const bool removed =
+        id && vise::luau::engine_audio_unbind(&self, self.engine_audio_, *id, &info);
+    if (removed && info.mute_stock_engine && info.mute_owner_tag != 0u) {
+        if (const auto api = vehicle_audio_api(vm))
+            (void)api->clear_owner(api->ctx, info.mute_owner_tag);
+        std::erase(self.engine_bind_mute_owners_, info.mute_owner_tag);
+    }
+    lua_pushboolean(vm, removed ? 1 : 0);
     return 1;
 }
 
@@ -18218,6 +18349,31 @@ void Script::release_weapon_tuning_entries() noexcept
     (void)api->clear_owner(api->ctx, weapon_tuning_owner_id_);
 }
 
+std::optional<vise_vehicle_audio_api_v1> Script::vehicle_audio_api(lua_State* vm)
+{
+    auto& self = script(vm);
+    return self.runtime_ ? self.runtime_->resolve_vehicle_audio_api()
+                         : std::optional<vise_vehicle_audio_api_v1>{};
+}
+
+void Script::release_vehicle_audio_entries() noexcept
+{
+    if (!vehicle_audio_touched_ && engine_bind_mute_owners_.empty())
+        return;
+    vehicle_audio_touched_ = false;
+    const auto api = runtime_ ? runtime_->cached_vehicle_audio_api()
+                              : std::optional<vise_vehicle_audio_api_v1>{};
+    if (api && api->clear_owner) {
+        if (vehicle_audio_owner_id_ != 0u)
+            (void)api->clear_owner(api->ctx, vehicle_audio_owner_id_);
+        for (const uint64_t bind_owner : engine_bind_mute_owners_) {
+            if (bind_owner != 0u)
+                (void)api->clear_owner(api->ctx, bind_owner);
+        }
+    }
+    engine_bind_mute_owners_.clear();
+}
+
 void Script::commit_modshop_and_durability() noexcept
 {
     suspended_modshop_parts_.clear();
@@ -18230,6 +18386,7 @@ void Script::rollback_core_overrides(Script* running) noexcept
     release_durability_entries();
     release_timecycle_entries();
     release_weapon_tuning_entries();
+    release_vehicle_audio_entries();
 
     if (running != nullptr) {
         if (!suspended_modshop_parts_.empty()) {
@@ -19000,6 +19157,350 @@ int Script::vehicle_get_gear(lua_State* vm)
             return 2;
         }
     }
+    return 1;
+}
+
+namespace {
+
+[[nodiscard]] bool read_vehicle_model_hash64(lua_State* vm, int index, uint64_t& out) noexcept
+{
+    out = 0u;
+    const int type = lua_type(vm, index);
+    if (type == LUA_TNUMBER) {
+        uint64_t v = 0u;
+        if (!read_exact_u64(vm, index, v) || v == 0u)
+            return false;
+        out = v;
+        return true;
+    }
+    if (type == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, index, &len);
+        if (text == nullptr || len == 0u || len > 128u || std::memchr(text, '\0', len) != nullptr)
+            return false;
+        const std::string_view view(text, len);
+        if (view.size() > 2u && view[0] == '0' && (view[1] == 'x' || view[1] == 'X')) {
+            uint64_t v = 0u;
+            if (!parse_u64_string(view, v) || v == 0u)
+                return false;
+            out = v;
+            return true;
+        }
+        const uint64_t h = vise::luau::model_hash64(view);
+        if (h == 0u)
+            return false;
+        out = h;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool read_vehicle_sound_hash32(lua_State* vm, int index, uint32_t& out,
+                                             bool allow_zero) noexcept
+{
+    out = 0u;
+    const int type = lua_type(vm, index);
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, index);
+        if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0 ||
+            std::floor(value) != value) {
+            return false;
+        }
+        out = static_cast<uint32_t>(value);
+        return allow_zero || out != 0u;
+    }
+    if (type == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, index, &len);
+        if (text == nullptr || len == 0u || len > 128u || std::memchr(text, '\0', len) != nullptr)
+            return false;
+        const std::string_view view(text, len);
+        if (view.size() > 2u && view[0] == '0' && (view[1] == 'x' || view[1] == 'X')) {
+            uint64_t v = 0u;
+            if (!parse_u64_string(view, v) || v > 0xFFFFFFFFull)
+                return false;
+            out = static_cast<uint32_t>(v);
+            return allow_zero || out != 0u;
+        }
+        out = compute_joaat(view);
+        return allow_zero || out != 0u;
+    }
+    return false;
+}
+
+} // namespace
+
+int Script::vehicle_set_boot_storage(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+
+    uint64_t guid_lo = 0u;
+    uint64_t guid_hi = 0u;
+    if (!read_durability_vehicle_handle(vm, 1, guid_lo, guid_hi))
+        return push_api_fail(vm, "invalid_vehicle");
+
+    if (lua_type(vm, 2) != LUA_TBOOLEAN)
+        return push_api_fail(vm, "invalid_enabled");
+    const bool enabled = lua_toboolean(vm, 2) != 0;
+
+    uint32_t layout_hash = 0u;
+    if (!lua_isnoneornil(vm, 3)) {
+        if (!read_vehicle_sound_hash32(vm, 3, layout_hash, true))
+            return push_api_fail(vm, "invalid_layout");
+    }
+
+    const vise_status_t st =
+        api->set_boot_storage(api->ctx, guid_lo, guid_hi, enabled ? 1 : 0, layout_hash);
+    if (st == VISE_OK) {
+        lua_pushboolean(vm, 1);
+        return 1;
+    }
+    if (st == VISE_ERR_NOT_FOUND)
+        return push_api_fail(vm, "vehicle_unresolved");
+    return push_api_fail(vm, vise_status_name(st));
+}
+
+int Script::vehicle_get_boot_storage(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, "unavailable");
+        return 2;
+    }
+    uint64_t guid_lo = 0u;
+    uint64_t guid_hi = 0u;
+    if (!read_durability_vehicle_handle(vm, 1, guid_lo, guid_hi)) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, "invalid_vehicle");
+        return 2;
+    }
+    int32_t enabled = 0;
+    uint32_t layout_hash = 0u;
+    const vise_status_t st =
+        api->get_boot_storage(api->ctx, guid_lo, guid_hi, &enabled, &layout_hash);
+    if (st != VISE_OK) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, st == VISE_ERR_NOT_FOUND ? "vehicle_unresolved" : vise_status_name(st));
+        return 2;
+    }
+    lua_pushboolean(vm, enabled != 0 ? 1 : 0);
+    lua_pushnumber(vm, static_cast<double>(layout_hash));
+    return 2;
+}
+
+int Script::vehicle_set_model_boot_storage(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+
+    uint64_t model_hash = 0u;
+    if (!read_vehicle_model_hash64(vm, 1, model_hash))
+        return push_api_fail(vm, "invalid_model");
+
+    if (lua_type(vm, 2) != LUA_TBOOLEAN)
+        return push_api_fail(vm, "invalid_enabled");
+    const bool enabled = lua_toboolean(vm, 2) != 0;
+
+    uint32_t layout_hash = 0u;
+    if (!lua_isnoneornil(vm, 3)) {
+        if (!read_vehicle_sound_hash32(vm, 3, layout_hash, true))
+            return push_api_fail(vm, "invalid_layout");
+    }
+
+    auto& self = script(vm);
+    const vise_status_t st = api->set_model_boot_storage(
+        api->ctx, self.vehicle_audio_owner_id_, model_hash, enabled ? 1 : 0, layout_hash);
+    if (st == VISE_OK) {
+        self.vehicle_audio_touched_ = true;
+        lua_pushboolean(vm, 1);
+        return 1;
+    }
+    return push_api_fail(vm, vise_status_name(st));
+}
+
+int Script::vehicle_clear_model_boot_storage(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+
+    uint64_t model_hash = 0u;
+    if (!read_vehicle_model_hash64(vm, 1, model_hash))
+        return push_api_fail(vm, "invalid_model");
+
+    auto& self = script(vm);
+    const vise_status_t st =
+        api->clear_model_boot_storage(api->ctx, self.vehicle_audio_owner_id_, model_hash);
+    if (st == VISE_OK) {
+        lua_pushboolean(vm, 1);
+        return 1;
+    }
+    return push_api_fail(vm, vise_status_name(st));
+}
+
+int Script::vehicle_set_engine_sound_alias(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+
+    uint64_t model_hash = 0u;
+    if (!read_vehicle_model_hash64(vm, 1, model_hash))
+        return push_api_fail(vm, "invalid_model");
+
+    auto& self = script(vm);
+    if (lua_isnoneornil(vm, 2)) {
+        const vise_status_t st =
+            api->clear_engine_sound_alias(api->ctx, self.vehicle_audio_owner_id_, model_hash);
+        if (st == VISE_OK || st == VISE_ERR_NOT_FOUND) {
+            lua_pushboolean(vm, 1);
+            return 1;
+        }
+        return push_api_fail(vm, vise_status_name(st));
+    }
+
+    uint32_t sound_hash = 0u;
+    if (!read_vehicle_sound_hash32(vm, 2, sound_hash, true))
+        return push_api_fail(vm, "invalid_stock_model");
+
+    const vise_status_t st = api->set_engine_sound_alias(
+        api->ctx, self.vehicle_audio_owner_id_, model_hash, sound_hash);
+    if (st == VISE_OK || (sound_hash == 0u && st == VISE_ERR_NOT_FOUND)) {
+        if (sound_hash != 0u)
+            self.vehicle_audio_touched_ = true;
+        lua_pushboolean(vm, 1);
+        return 1;
+    }
+    return push_api_fail(vm, vise_status_name(st));
+}
+
+int Script::vehicle_clear_engine_sound_alias(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+
+    uint64_t model_hash = 0u;
+    if (!read_vehicle_model_hash64(vm, 1, model_hash))
+        return push_api_fail(vm, "invalid_model");
+
+    auto& self = script(vm);
+    const vise_status_t st =
+        api->clear_engine_sound_alias(api->ctx, self.vehicle_audio_owner_id_, model_hash);
+    if (st == VISE_OK) {
+        lua_pushboolean(vm, 1);
+        return 1;
+    }
+    return push_api_fail(vm, vise_status_name(st));
+}
+
+int Script::vehicle_get_engine_sound_alias(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    uint64_t model_hash = 0u;
+    if (!read_vehicle_model_hash64(vm, 1, model_hash)) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    uint32_t sound_hash = 0u;
+    if (api->get_engine_sound_alias(api->ctx, model_hash, &sound_hash) != VISE_OK ||
+        sound_hash == 0u) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(sound_hash));
+    return 1;
+}
+
+int Script::vehicle_set_stock_engine_muted(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api)
+        return push_api_fail(vm, "unavailable");
+
+    uint64_t guid_lo = 0u;
+    uint64_t guid_hi = 0u;
+    if (!read_durability_vehicle_handle(vm, 1, guid_lo, guid_hi))
+        return push_api_fail(vm, "invalid_vehicle");
+
+    if (lua_type(vm, 2) != LUA_TBOOLEAN)
+        return push_api_fail(vm, "invalid_muted");
+    const bool muted = lua_toboolean(vm, 2) != 0;
+
+    auto& self = script(vm);
+    const vise_status_t st = api->set_stock_engine_muted(
+        api->ctx, self.vehicle_audio_owner_id_, guid_lo, guid_hi, muted ? 1 : 0);
+    if (st == VISE_OK) {
+        self.vehicle_audio_touched_ = true;
+        lua_pushboolean(vm, 1);
+        return 1;
+    }
+    if (st == VISE_ERR_NOT_FOUND)
+        return push_api_fail(vm, "vehicle_unresolved");
+    return push_api_fail(vm, vise_status_name(st));
+}
+
+int Script::vehicle_is_stock_engine_muted(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    uint64_t guid_lo = 0u;
+    uint64_t guid_hi = 0u;
+    if (!read_durability_vehicle_handle(vm, 1, guid_lo, guid_hi)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    int32_t muted = 0;
+    const vise_status_t st = api->is_stock_engine_muted(api->ctx, guid_lo, guid_hi, &muted);
+    lua_pushboolean(vm, (st == VISE_OK && muted != 0) ? 1 : 0);
+    return 1;
+}
+
+int Script::vehicle_audio_stats(lua_State* vm)
+{
+    const auto api = vehicle_audio_api(vm);
+    if (!api) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    vise_vehicle_audio_stats_v1 st{};
+    st.size = static_cast<uint32_t>(sizeof(st));
+    if (api->stats(api->ctx, &st) != VISE_OK) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_createtable(vm, 0, 10);
+    lua_pushnumber(vm, static_cast<double>(st.caps_mask));
+    lua_setfield(vm, -2, "caps_mask");
+    lua_pushnumber(vm, static_cast<double>(st.hooks_mask));
+    lua_setfield(vm, -2, "hooks_mask");
+    lua_pushnumber(vm, static_cast<double>(st.boot_storage_rules));
+    lua_setfield(vm, -2, "boot_storage_rules");
+    lua_pushnumber(vm, static_cast<double>(st.engine_aliases));
+    lua_setfield(vm, -2, "engine_aliases");
+    lua_pushnumber(vm, static_cast<double>(st.muted_vehicles));
+    lua_setfield(vm, -2, "muted_vehicles");
+    lua_pushnumber(vm, static_cast<double>(st.alias_hits));
+    lua_setfield(vm, -2, "alias_hits");
+    lua_pushnumber(vm, static_cast<double>(st.alias_preserved));
+    lua_setfield(vm, -2, "alias_preserved");
+    lua_pushnumber(vm, static_cast<double>(st.muted_calls));
+    lua_setfield(vm, -2, "muted_calls");
+    lua_pushnumber(vm, static_cast<double>(st.boot_storage_applied));
+    lua_setfield(vm, -2, "boot_storage_applied");
+    lua_pushnumber(vm, static_cast<double>(st.faults));
+    lua_setfield(vm, -2, "faults");
     return 1;
 }
 
@@ -20744,6 +21245,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->release_durability_resources();
         runtime->release_timecycle_resources();
         runtime->release_weapon_tuning_resources();
+        runtime->release_vehicle_audio_resources();
         runtime->clear_pulled_bridges();
         runtime->item_api.store(nullptr, std::memory_order_release);
         runtime->weapon_api.store(nullptr, std::memory_order_release);

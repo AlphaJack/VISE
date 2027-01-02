@@ -7300,6 +7300,9 @@ type ViseBuiltinNativeName =
     | "VISE::_SOCIAL_REMOVE"
     | "VISE::_SOCIAL_SET_IMAGE"
     | "VISE::_SOCIAL_SET_INTERACT"
+    | "VISE::_SET_VEHICLE_BOOT_STORAGE"
+    | "VISE::_SET_VEHICLE_STOCK_ENGINE_MUTED"
+    | "VISE::_SET_VEHICLE_ENGINE_SOUND_ALIAS"
 
 -- Any canonical 'NAMESPACE::NAME' in profiles/natives.1.0.2.1.json,
 -- VISE built-in native ('VISE::...'), or 64-bit hex hash literal ('0x...').
@@ -7521,6 +7524,10 @@ type ViseEngineAudioOptions = {
     near: number?,
     -- Spatial silence distance in metres (> near, default 60).
     far: number?,
+    -- When true, mutes the vehicle's stock engine/exhaust audio while bound
+    -- (keeping tires, wind, collisions, radio, and live RPM) and restores it
+    -- automatically on engine_unbind or script unload.
+    mute_stock_engine: boolean?,
 }
 
 type ViseAudioApi = {
@@ -7568,6 +7575,11 @@ type ViseAudioApi = {
     engine_bind: (vehicle: ViseHandle | number, opts: ViseEngineAudioOptions) -> number?,
     -- Unbinds and stops all looping voices for an active engine_bind id.
     engine_unbind: (id: number) -> boolean,
+    -- Mutes or unmutes the stock engine/exhaust audio on one live vehicle
+    -- without affecting tires, wind, collisions, radio, or live RPM.
+    set_stock_engine_muted: (vehicle: ViseHandle | number, muted: boolean) -> (boolean, string?),
+    -- Returns true while the vehicle's stock engine audio is muted by any owner.
+    is_stock_engine_muted: (vehicle: ViseHandle | number) -> boolean,
 }
 
 type ViseUiApi = {
@@ -8754,6 +8766,19 @@ type ViseVehicleDurabilityApi = {
     stats: () -> ViseDurabilityStats,
 }
 
+type ViseVehicleAudioStats = {
+    caps_mask: number,
+    hooks_mask: number,
+    boot_storage_rules: number,
+    engine_aliases: number,
+    muted_vehicles: number,
+    alias_hits: number,
+    alias_preserved: number,
+    muted_calls: number,
+    boot_storage_applied: number,
+    faults: number,
+}
+
 type ViseVehicleApi = {
     -- Returns the vehicle's current gear (0 = reverse, 1.. = forward gears) and
     -- total available gear count, or nil when the vehicle has no gearbox or the
@@ -8762,6 +8787,33 @@ type ViseVehicleApi = {
     -- { vehicle = handle, from = number, to = number, gears = number } whenever
     -- the player's current vehicle changes gear.
     get_gear: (vehicle: ViseHandle | number) -> (number?, number?),
+    -- Enables or disables native boot (trunk) storage on a live vehicle.
+    -- Optional layout_hash defaults to 0x92FF53C0 (sedan layout) when the
+    -- vehicle has a boot door and CVehicleModelInfo+0x36C is 0.
+    set_boot_storage: (vehicle: ViseHandle | number, enabled: boolean, layout_hash: (string | number)?) -> (boolean, string?),
+    -- Returns (enabled, layout_hash) for a live vehicle, or (nil, reason).
+    get_boot_storage: (vehicle: ViseHandle | number) -> (boolean?, (number | string)?),
+    -- Registers a runtime per-model boot storage rule applied automatically to
+    -- newly spawned vehicles matching model (name or "0x..." 64-bit hash).
+    set_model_boot_storage: (model: string | number, enabled: boolean, layout_hash: (string | number)?) -> (boolean, string?),
+    -- Clears a runtime per-model boot storage rule owned by this script.
+    clear_model_boot_storage: (model: string | number) -> (boolean, string?),
+    -- Aliases an add-on vehicle model (name or "0x..." 64-bit hash) to a stock
+    -- vehicle's engine/exhaust sound (stock model name, "0x..." 32-bit hash, or
+    -- uint32). Pass nil or 0 as stock_model to clear this script's alias.
+    set_engine_sound_alias: (model: string | number, stock_model: (string | number)?) -> (boolean, string?),
+    -- Clears a runtime engine sound alias owned by this script (restoring any
+    -- package-level alias for that model).
+    clear_engine_sound_alias: (model: string | number) -> (boolean, string?),
+    -- Returns the effective JOAAT32 engine sound hash aliased for model, or nil.
+    get_engine_sound_alias: (model: string | number) -> number?,
+    -- Mutes or unmutes the stock engine/exhaust audio on one live vehicle
+    -- without affecting tires, wind, collisions, radio, or live RPM.
+    set_stock_engine_muted: (vehicle: ViseHandle | number, muted: boolean) -> (boolean, string?),
+    -- Returns true while the vehicle's stock engine audio is muted by any owner.
+    is_stock_engine_muted: (vehicle: ViseHandle | number) -> boolean,
+    -- Returns telemetry and hook status for VISE's vehicle boot & audio runtime.
+    audio_stats: () -> ViseVehicleAudioStats?,
     -- Convenience alias for vise.vehicle.durability.is_available().
     durability_available: () -> boolean,
     durability: ViseVehicleDurabilityApi,

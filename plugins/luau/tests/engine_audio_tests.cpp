@@ -243,6 +243,20 @@ void test_native_bank_and_telemetry_helpers()
     CHECK(state.owned_banks.empty());
     CHECK(mock.unregister_calls.size() == 1u && mock.unregister_calls[0] == kBank);
     CHECK(!vise::luau::engine_audio_bank_loaded(host, kBank));
+
+    // EngineUnbindInfo returns stored mute metadata when unbinding a bind record.
+    vise::luau::EngineAudioBind mock_bind{};
+    mock_bind.id = 7u;
+    mock_bind.vehicle = vise::NativeHandle{42u, 99u};
+    mock_bind.mute_stock_engine = true;
+    mock_bind.mute_owner_tag = 0xCAFE0001u;
+    state.binds.push_back(mock_bind);
+    vise::luau::EngineUnbindInfo info{};
+    CHECK(vise::luau::engine_audio_unbind(&dummy_owner, state, 7u, &info));
+    CHECK(info.vehicle.lo == 42u && info.vehicle.hi == 99u);
+    CHECK(info.mute_stock_engine);
+    CHECK(info.mute_owner_tag == 0xCAFE0001u);
+    CHECK(!vise::luau::engine_audio_unbind(&dummy_owner, state, 7u, &info));
 }
 
 } // namespace

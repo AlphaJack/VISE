@@ -6,6 +6,7 @@
 #include <vise/vehicle_durability.hpp>
 #include <vise/weapon_tuning.hpp>
 #include <vise_story_script.h>
+#include <vise_vehicle_audio.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -174,6 +175,42 @@ struct FakeCoreState {
     uint32_t last_script = 0u;
     uint32_t last_payload = 0u;
     uint32_t last_stage = 0u;
+
+    bool veh_audio_enabled = true;
+    bool veh_audio_available = true;
+    uint32_t veh_audio_api_size = static_cast<uint32_t>(sizeof(vise_vehicle_audio_api_v1));
+    uint32_t veh_audio_version = VISE_VEHICLE_AUDIO_API_VERSION;
+    uint32_t veh_audio_caps = VISE_VEH_AUDIO_CAP_BOOT_STORAGE | VISE_VEH_AUDIO_CAP_ENGINE_ALIAS |
+                              VISE_VEH_AUDIO_CAP_ENGINE_MUTE;
+    uint32_t veh_audio_hooks = 0u;
+    struct VaBootVehicle {
+        uint64_t guid_lo = 0u;
+        uint64_t guid_hi = 0u;
+        bool enabled = false;
+        uint32_t layout = 0u;
+    };
+    struct VaBootRule {
+        uint64_t owner = 0u;
+        uint64_t model = 0u;
+        bool enabled = false;
+        uint32_t layout = 0u;
+    };
+    struct VaAlias {
+        uint64_t owner = 0u;
+        uint64_t model = 0u;
+        uint32_t sound = 0u;
+    };
+    struct VaMute {
+        uint64_t owner = 0u;
+        uint64_t guid_lo = 0u;
+        uint64_t guid_hi = 0u;
+    };
+    std::vector<VaBootVehicle> va_boot_vehicles;
+    std::vector<VaBootRule> va_boot_rules;
+    std::vector<VaAlias> va_aliases;
+    std::vector<VaMute> va_mutes;
+    uint32_t veh_audio_clear_owner_calls = 0u;
+    uint64_t va_boot_applied = 0u;
 };
 
 FakeCoreState& state()
@@ -1408,6 +1445,20 @@ FAKE_CORE_EXPORT void VISE_CALL fake_core_reset(void)
     st.last_script = 0u;
     st.last_payload = 0u;
     st.last_stage = 0u;
+
+    st.veh_audio_enabled = true;
+    st.veh_audio_available = true;
+    st.veh_audio_api_size = static_cast<uint32_t>(sizeof(vise_vehicle_audio_api_v1));
+    st.veh_audio_version = VISE_VEHICLE_AUDIO_API_VERSION;
+    st.veh_audio_caps = VISE_VEH_AUDIO_CAP_BOOT_STORAGE | VISE_VEH_AUDIO_CAP_ENGINE_ALIAS |
+                        VISE_VEH_AUDIO_CAP_ENGINE_MUTE;
+    st.veh_audio_hooks = 0u;
+    st.va_boot_vehicles.clear();
+    st.va_boot_rules.clear();
+    st.va_aliases.clear();
+    st.va_mutes.clear();
+    st.veh_audio_clear_owner_calls = 0u;
+    st.va_boot_applied = 0u;
 }
 
 FAKE_CORE_EXPORT int VISE_CALL vise_core_get_story_script_api_v1(void* out_api, uint32_t api_size)
@@ -1854,6 +1905,326 @@ FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_weapon_tuning_clear_owner_calls(vo
     auto& st = state();
     std::lock_guard<std::mutex> lock(st.mutex);
     return st.weapon_tuning_clear_owner_calls;
+}
+
+} // extern "C"
+
+namespace {
+
+int32_t VISE_CALL va_is_available(void* ctx)
+{
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.veh_audio_available ? 1 : 0;
+}
+
+uint32_t VISE_CALL va_capabilities(void* ctx)
+{
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.veh_audio_available ? st.veh_audio_caps : VISE_VEH_AUDIO_CAP_NONE;
+}
+
+vise_status_t VISE_CALL va_set_boot_storage(void* ctx, uint64_t guid_lo, uint64_t guid_hi,
+                                            int32_t enabled, uint32_t layout_hash)
+{
+    if (!ctx || (guid_lo == 0u && guid_hi == 0u))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.veh_audio_available || (st.veh_audio_caps & VISE_VEH_AUDIO_CAP_BOOT_STORAGE) == 0u)
+        return VISE_ERR_UNAVAILABLE;
+    for (auto& v : st.va_boot_vehicles) {
+        if (v.guid_lo == guid_lo && v.guid_hi == guid_hi) {
+            v.enabled = enabled != 0;
+            if (enabled != 0 && v.layout == 0u)
+                v.layout = layout_hash != 0u ? layout_hash : VISE_BOOT_STORAGE_DEFAULT_LAYOUT;
+            ++st.va_boot_applied;
+            return VISE_OK;
+        }
+    }
+    FakeCoreState::VaBootVehicle row{};
+    row.guid_lo = guid_lo;
+    row.guid_hi = guid_hi;
+    row.enabled = enabled != 0;
+    row.layout = enabled != 0 ? (layout_hash != 0u ? layout_hash : VISE_BOOT_STORAGE_DEFAULT_LAYOUT) : 0u;
+    st.va_boot_vehicles.push_back(row);
+    ++st.va_boot_applied;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL va_get_boot_storage(void* ctx, uint64_t guid_lo, uint64_t guid_hi,
+                                            int32_t* out_enabled, uint32_t* out_layout)
+{
+    if (!ctx || (guid_lo == 0u && guid_hi == 0u))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.veh_audio_available || (st.veh_audio_caps & VISE_VEH_AUDIO_CAP_BOOT_STORAGE) == 0u)
+        return VISE_ERR_UNAVAILABLE;
+    for (const auto& v : st.va_boot_vehicles) {
+        if (v.guid_lo == guid_lo && v.guid_hi == guid_hi) {
+            if (out_enabled)
+                *out_enabled = v.enabled ? 1 : 0;
+            if (out_layout)
+                *out_layout = v.layout;
+            return VISE_OK;
+        }
+    }
+    if (out_enabled)
+        *out_enabled = 0;
+    if (out_layout)
+        *out_layout = 0u;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL va_set_model_boot_storage(void* ctx, uint64_t owner, uint64_t model,
+                                                  int32_t enabled, uint32_t layout_hash)
+{
+    if (!ctx || owner == 0u || model == 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    for (auto& r : st.va_boot_rules) {
+        if (r.owner == owner && r.model == model) {
+            r.enabled = enabled != 0;
+            r.layout = layout_hash;
+            return VISE_OK;
+        }
+    }
+    st.va_boot_rules.push_back(FakeCoreState::VaBootRule{owner, model, enabled != 0, layout_hash});
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL va_clear_model_boot_storage(void* ctx, uint64_t owner, uint64_t model)
+{
+    if (!ctx || owner == 0u || model == 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    for (auto it = st.va_boot_rules.begin(); it != st.va_boot_rules.end(); ++it) {
+        if (it->owner == owner && it->model == model) {
+            st.va_boot_rules.erase(it);
+            return VISE_OK;
+        }
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
+vise_status_t VISE_CALL va_set_engine_sound_alias(void* ctx, uint64_t owner, uint64_t model,
+                                                  uint32_t sound_joaat32)
+{
+    if (!ctx || owner == 0u || model == 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (sound_joaat32 == 0u) {
+        for (auto it = st.va_aliases.begin(); it != st.va_aliases.end(); ++it) {
+            if (it->owner == owner && it->model == model) {
+                st.va_aliases.erase(it);
+                return VISE_OK;
+            }
+        }
+        return VISE_ERR_NOT_FOUND;
+    }
+    st.veh_audio_hooks |= VISE_VEH_AUDIO_HOOK_ENGINE_ALIAS;
+    for (auto& a : st.va_aliases) {
+        if (a.owner == owner && a.model == model) {
+            a.sound = sound_joaat32;
+            return VISE_OK;
+        }
+    }
+    st.va_aliases.push_back(FakeCoreState::VaAlias{owner, model, sound_joaat32});
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL va_clear_engine_sound_alias(void* ctx, uint64_t owner, uint64_t model)
+{
+    return va_set_engine_sound_alias(ctx, owner, model, 0u);
+}
+
+vise_status_t VISE_CALL va_get_engine_sound_alias(void* ctx, uint64_t model, uint32_t* out_sound)
+{
+    if (!ctx || model == 0u || !out_sound)
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    for (auto it = st.va_aliases.rbegin(); it != st.va_aliases.rend(); ++it) {
+        if (it->model == model) {
+            *out_sound = it->sound;
+            return VISE_OK;
+        }
+    }
+    *out_sound = 0u;
+    return VISE_ERR_NOT_FOUND;
+}
+
+vise_status_t VISE_CALL va_set_stock_engine_muted(void* ctx, uint64_t owner, uint64_t guid_lo,
+                                                  uint64_t guid_hi, int32_t muted)
+{
+    if (!ctx || owner == 0u || (guid_lo == 0u && guid_hi == 0u))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.veh_audio_available || (st.veh_audio_caps & VISE_VEH_AUDIO_CAP_ENGINE_MUTE) == 0u)
+        return VISE_ERR_UNAVAILABLE;
+    if (muted != 0) {
+        st.veh_audio_hooks |= VISE_VEH_AUDIO_HOOK_ENGINE_MUTE;
+        for (const auto& m : st.va_mutes) {
+            if (m.owner == owner && m.guid_lo == guid_lo && m.guid_hi == guid_hi)
+                return VISE_OK;
+        }
+        st.va_mutes.push_back(FakeCoreState::VaMute{owner, guid_lo, guid_hi});
+        return VISE_OK;
+    }
+    st.va_mutes.erase(std::remove_if(st.va_mutes.begin(), st.va_mutes.end(),
+                                     [owner, guid_lo, guid_hi](const FakeCoreState::VaMute& m) {
+                                         return m.owner == owner && m.guid_lo == guid_lo &&
+                                                m.guid_hi == guid_hi;
+                                     }),
+                      st.va_mutes.end());
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL va_is_stock_engine_muted(void* ctx, uint64_t guid_lo, uint64_t guid_hi,
+                                                 int32_t* out_muted)
+{
+    if (!ctx || !out_muted || (guid_lo == 0u && guid_hi == 0u))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    for (const auto& m : st.va_mutes) {
+        if (m.guid_lo == guid_lo && m.guid_hi == guid_hi) {
+            *out_muted = 1;
+            return VISE_OK;
+        }
+    }
+    *out_muted = 0;
+    return VISE_OK;
+}
+
+uint32_t VISE_CALL va_clear_owner(void* ctx, uint64_t owner)
+{
+    if (!ctx || owner == 0u)
+        return 0u;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    ++st.veh_audio_clear_owner_calls;
+    const std::size_t before = st.va_boot_rules.size() + st.va_aliases.size() + st.va_mutes.size();
+    st.va_boot_rules.erase(std::remove_if(st.va_boot_rules.begin(), st.va_boot_rules.end(),
+                                          [owner](const FakeCoreState::VaBootRule& r) {
+                                              return r.owner == owner;
+                                          }),
+                           st.va_boot_rules.end());
+    st.va_aliases.erase(std::remove_if(st.va_aliases.begin(), st.va_aliases.end(),
+                                       [owner](const FakeCoreState::VaAlias& a) {
+                                           return a.owner == owner;
+                                       }),
+                        st.va_aliases.end());
+    st.va_mutes.erase(std::remove_if(st.va_mutes.begin(), st.va_mutes.end(),
+                                     [owner](const FakeCoreState::VaMute& m) {
+                                         return m.owner == owner;
+                                     }),
+                      st.va_mutes.end());
+    const std::size_t after = st.va_boot_rules.size() + st.va_aliases.size() + st.va_mutes.size();
+    return static_cast<uint32_t>(before - after);
+}
+
+vise_status_t VISE_CALL va_stats(void* ctx, vise_vehicle_audio_stats_v1* out)
+{
+    if (!ctx || !out || out->size < sizeof(vise_vehicle_audio_stats_v1))
+        return VISE_ERR_INVALID_ARG;
+    auto& st = *static_cast<FakeCoreState*>(ctx);
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const uint32_t caller_size = out->size;
+    std::memset(out, 0, sizeof(*out));
+    out->size = caller_size;
+    out->caps_mask = st.veh_audio_available ? st.veh_audio_caps : 0u;
+    out->hooks_mask = st.veh_audio_hooks;
+    out->boot_storage_rules = static_cast<uint32_t>(st.va_boot_rules.size());
+    out->engine_aliases = static_cast<uint32_t>(st.va_aliases.size());
+    std::set<std::pair<uint64_t, uint64_t>> distinct;
+    for (const auto& m : st.va_mutes)
+        distinct.insert({m.guid_lo, m.guid_hi});
+    out->muted_vehicles = static_cast<uint32_t>(distinct.size());
+    out->boot_storage_applied = st.va_boot_applied;
+    return VISE_OK;
+}
+
+} // namespace
+
+extern "C" {
+
+FAKE_CORE_EXPORT int VISE_CALL vise_core_get_vehicle_audio_api_v1(void* out_api, uint32_t api_size)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.veh_audio_enabled || !out_api ||
+        api_size < offsetof(vise_vehicle_audio_api_v1, ctx) + sizeof(void*)) {
+        return 0;
+    }
+    vise_vehicle_audio_api_v1 live{};
+    live.size = st.veh_audio_api_size;
+    live.version = st.veh_audio_version;
+    live.ctx = &st;
+    live.is_available = &va_is_available;
+    live.capabilities = &va_capabilities;
+    live.set_boot_storage = &va_set_boot_storage;
+    live.get_boot_storage = &va_get_boot_storage;
+    live.set_model_boot_storage = &va_set_model_boot_storage;
+    live.clear_model_boot_storage = &va_clear_model_boot_storage;
+    live.set_engine_sound_alias = &va_set_engine_sound_alias;
+    live.clear_engine_sound_alias = &va_clear_engine_sound_alias;
+    live.get_engine_sound_alias = &va_get_engine_sound_alias;
+    live.set_stock_engine_muted = &va_set_stock_engine_muted;
+    live.is_stock_engine_muted = &va_is_stock_engine_muted;
+    live.clear_owner = &va_clear_owner;
+    live.stats = &va_stats;
+    const uint32_t max_copy = std::min<uint32_t>(api_size, static_cast<uint32_t>(sizeof(live)));
+    const uint32_t copy_bytes = std::min<uint32_t>(max_copy, live.size);
+    std::memcpy(out_api, &live, copy_bytes);
+    std::memcpy(out_api, &copy_bytes, sizeof(copy_bytes));
+    return 1;
+}
+
+FAKE_CORE_EXPORT void VISE_CALL fake_core_set_vehicle_audio_config(int enabled, int available,
+                                                                   uint32_t api_size,
+                                                                   uint32_t version)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.veh_audio_enabled = enabled != 0;
+    st.veh_audio_available = available != 0;
+    st.veh_audio_api_size = api_size;
+    st.veh_audio_version = version;
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_vehicle_audio_alias_count(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return static_cast<uint32_t>(st.va_aliases.size());
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_vehicle_audio_mute_count(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return static_cast<uint32_t>(st.va_mutes.size());
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_vehicle_audio_boot_rule_count(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return static_cast<uint32_t>(st.va_boot_rules.size());
+}
+
+FAKE_CORE_EXPORT uint32_t VISE_CALL fake_core_vehicle_audio_clear_owner_calls(void)
+{
+    auto& st = state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return st.veh_audio_clear_owner_calls;
 }
 
 } // extern "C"

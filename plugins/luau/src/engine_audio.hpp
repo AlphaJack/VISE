@@ -69,6 +69,7 @@ struct EngineBindOptions {
     float ref_rpm_override = 0.0f; // <= 0 uses each band's own rpm as pitch=1
     std::uint32_t throttle_control = 0u;
     Reach reach{3.0, 60.0, 1.0};
+    bool mute_stock_engine = false; // mute stock engine audio on the bound vehicle (#793)
 };
 
 struct EngineLoopVoice {
@@ -82,7 +83,15 @@ struct EngineAudioBind {
     float ref_rpm_override = 0.0f;
     std::uint32_t throttle_control = 0u;
     float last_rpm = -1.0f;
+    bool mute_stock_engine = false;
+    std::uint64_t mute_owner_tag = 0u;
     std::vector<EngineLoopVoice> layers;
+};
+
+struct EngineUnbindInfo {
+    vise::NativeHandle vehicle{};
+    bool mute_stock_engine = false;
+    std::uint64_t mute_owner_tag = 0u;
 };
 
 struct EngineAudioScriptState {
@@ -111,10 +120,12 @@ struct EngineAudioScriptState {
 // Binds 1..4 decoded WAV loop layers to `vehicle`. Returns non-zero bind id, or 0 on failure.
 [[nodiscard]] std::uint32_t engine_audio_bind(const void* owner, EngineAudioScriptState& state,
                                               vise::NativeHandle vehicle, std::vector<EngineLoopAsset> loops,
-                                              const EngineBindOptions& opts) noexcept;
+                                              const EngineBindOptions& opts,
+                                              std::uint64_t mute_owner_tag = 0u) noexcept;
 
 // Unbinds and stops all voices for `bind_id`. Returns true if found.
-bool engine_audio_unbind(const void* owner, EngineAudioScriptState& state, std::uint32_t bind_id) noexcept;
+bool engine_audio_unbind(const void* owner, EngineAudioScriptState& state, std::uint32_t bind_id,
+                         EngineUnbindInfo* out_info = nullptr) noexcept;
 
 // Updates RPM, throttle, position, crossfade gains, and pitch ratios on the script thread.
 void engine_audio_tick(const void* owner, vise::Host& host, EngineAudioScriptState& state) noexcept;

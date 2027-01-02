@@ -23059,6 +23059,186 @@ bool story_script_tests()
     return true;
 }
 
+bool vehicle_boot_and_audio_tests()
+{
+    TempDir dir("vehicle-boot-and-audio");
+    CHECK(!dir.path.empty());
+
+    // Offline behavior when vise_core export is absent.
+    {
+        Host offline;
+        CHECK(offline.start());
+        constexpr std::string_view kOffline = R"(
+            local h = string.char(7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            local ok, err = vise.vehicle.set_boot_storage(h, true)
+            assert(ok == false and err == "unavailable")
+            local en, get_err = vise.vehicle.get_boot_storage(h)
+            assert(en == nil and get_err == "unavailable")
+            local aok, aerr = vise.vehicle.set_engine_sound_alias("rx7fd", "banshee")
+            assert(aok == false and aerr == "unavailable")
+            assert(vise.vehicle.get_engine_sound_alias("rx7fd") == nil)
+            local mok, merr = vise.audio.set_stock_engine_muted(h, true)
+            assert(mok == false and merr == "unavailable")
+            assert(vise.audio.is_stock_engine_muted(h) == false)
+            assert(vise.vehicle.audio_stats() == nil)
+            vise.log("vehicle_boot_audio_offline_ok")
+        )";
+        if (!run_logged(offline, kOffline, "vehicle_boot_audio_offline_ok"))
+            return false;
+        offline.plugin.stop();
+    }
+
+    GlobalTestModule fake_core{std::filesystem::path(luau_fake_vise_core_path)};
+    CHECK(fake_core.loaded());
+    using ResetFn = void(VISE_CALL*)(void);
+    using SetCfgFn = void(VISE_CALL*)(int, int, uint32_t, uint32_t);
+    using U32Fn = uint32_t(VISE_CALL*)(void);
+    const auto reset = fake_core.symbol<ResetFn>("fake_core_reset");
+    const auto set_cfg = fake_core.symbol<SetCfgFn>("fake_core_set_vehicle_audio_config");
+    const auto alias_count = fake_core.symbol<U32Fn>("fake_core_vehicle_audio_alias_count");
+    const auto mute_count = fake_core.symbol<U32Fn>("fake_core_vehicle_audio_mute_count");
+    const auto rule_count = fake_core.symbol<U32Fn>("fake_core_vehicle_audio_boot_rule_count");
+    const auto clear_calls = fake_core.symbol<U32Fn>("fake_core_vehicle_audio_clear_owner_calls");
+    CHECK(reset && set_cfg && alias_count && mute_count && rule_count && clear_calls);
+
+    // Undersized / version-mismatched table must be safely rejected.
+    reset();
+    set_cfg(1, 1, 8u, 99u);
+    {
+        Host rejected;
+        CHECK(rejected.start());
+        constexpr std::string_view kRejected = R"(
+            local h = string.char(7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            local ok, err = vise.vehicle.set_boot_storage(h, true)
+            assert(ok == false and err == "unavailable")
+            vise.log("vehicle_boot_audio_rejected_ok")
+        )";
+        if (!run_logged(rejected, kRejected, "vehicle_boot_audio_rejected_ok"))
+            return false;
+        rejected.plugin.stop();
+    }
+
+    // Full live pull-API test: #783 boot storage, #774 engine alias, #793 stock engine mute,
+    // engine_bind mute_stock_engine validation, and automatic unload cleanup via clear_owner.
+    reset();
+    {
+        // Minimal valid WAV loop for optional engine_bind mute test.
+        std::string wav = "RIFF";
+        const auto put32 = [&wav](std::uint32_t v) {
+            for (int i = 0; i < 4; ++i)
+                wav.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+        };
+        const auto put16 = [&wav](std::uint16_t v) {
+            wav.push_back(static_cast<char>(v & 0xFFu));
+            wav.push_back(static_cast<char>(v >> 8));
+        };
+        put32(36u + 9600u);
+        wav += "WAVEfmt ";
+        put32(16u);
+        put16(1u);
+        put16(1u);
+        put32(48000u);
+        put32(96000u);
+        put16(2u);
+        put16(16u);
+        wav += "data";
+        put32(9600u);
+        wav.append(9600u, '\0');
+        CHECK(dir.write("idle.wav", wav));
+
+        Host live;
+        CHECK(live.start());
+        CHECK(dir.write("live_va.luau", R"(
+            local h1 = string.char(11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            local h2 = string.char(22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+            -- #783 boot storage: default layout fallback and disable.
+            assert(vise.vehicle.set_boot_storage(h1, true) == true)
+            local en1, lay1 = vise.vehicle.get_boot_storage(h1)
+            assert(en1 == true and lay1 == 0x92FF53C0)
+            assert(vise.vehicle.set_boot_storage(h1, false) == true)
+            local en2, lay2 = vise.vehicle.get_boot_storage(h1)
+            assert(en2 == false and lay2 == 0x92FF53C0)
+
+            -- #783 custom layout + per-model boot storage rule.
+            assert(vise.vehicle.set_boot_storage(h2, true, 0x11223344) == true)
+            local en3, lay3 = vise.vehicle.get_boot_storage(h2)
+            assert(en3 == true and lay3 == 0x11223344)
+            assert(vise.vehicle.set_model_boot_storage("skyline_r34", true) == true)
+            assert(vise.vehicle.set_model_boot_storage("rx7_fd", true, 0x92FF53C0) == true)
+            assert(vise.vehicle.clear_model_boot_storage("rx7_fd") == true)
+
+            -- #774 engine sound alias: name, hex, nil clear.
+            assert(vise.vehicle.set_engine_sound_alias("rx7_fd", "banshee") == true)
+            local got = vise.vehicle.get_engine_sound_alias("rx7_fd")
+            assert(got == vise.joaat("banshee"))
+            assert(vise.vehicle.set_engine_sound_alias("rx7_fd", nil) == true)
+            assert(vise.vehicle.get_engine_sound_alias("rx7_fd") == nil)
+            assert(vise.vehicle.set_engine_sound_alias("0x1122334455667788", "0xAABBCCDD") == true)
+            assert(vise.vehicle.get_engine_sound_alias("0x1122334455667788") == 0xAABBCCDD)
+
+            -- #793 per-vehicle stock engine mute on both vise.audio and vise.vehicle.
+            assert(vise.audio.is_stock_engine_muted(h1) == false)
+            assert(vise.audio.set_stock_engine_muted(h1, true) == true)
+            assert(vise.audio.is_stock_engine_muted(h1) == true)
+            assert(vise.vehicle.is_stock_engine_muted(h1) == true)
+            assert(vise.vehicle.set_stock_engine_muted(h1, false) == true)
+            assert(vise.audio.is_stock_engine_muted(h1) == false)
+            -- Leave h2 muted so unload cleanup verifies clear_owner releases it.
+            assert(vise.audio.set_stock_engine_muted(h2, true) == true)
+
+            -- engine_bind rejects non-boolean mute_stock_engine.
+            local bad_ok = pcall(vise.audio.engine_bind, h1, {
+                loops = { { path = "idle.wav", rpm = 800 } },
+                mute_stock_engine = "yes",
+            })
+            assert(bad_ok == false)
+
+            -- If an XAudio2 device exists, verify engine_bind mute_stock_engine auto-mutes & unmutes.
+            local bind_id = vise.audio.engine_bind(h1, {
+                loops = { { path = "idle.wav", rpm = 800 } },
+                volume = 0.0,
+                mute_stock_engine = true,
+            })
+            if bind_id ~= nil then
+                assert(vise.audio.is_stock_engine_muted(h1) == true)
+                assert(vise.audio.engine_unbind(bind_id) == true)
+                assert(vise.audio.is_stock_engine_muted(h1) == false)
+            end
+
+            local st = vise.vehicle.audio_stats()
+            assert(st ~= nil)
+            assert(st.caps_mask == 7)
+            assert(st.boot_storage_rules == 1)
+            assert(st.engine_aliases == 1)
+            assert(st.muted_vehicles == 1)
+            assert(st.boot_storage_applied == 3)
+            vise.log("vehicle_boot_audio_live_ok")
+        )"));
+        CHECK(live.watch(dir.path) == VISE_OK);
+        CHECK(live.core.dispatch(0.0) == VISE_OK);
+        CHECK(live.core.dispatch(0.25) == VISE_OK);
+        CHECK(live.logs.reload_failures == 0 && live.logs.tick_failures == 0);
+        CHECK(has_info(live.logs, "vehicle_boot_audio_live_ok"));
+        CHECK(rule_count() == 1u);
+        CHECK(alias_count() == 1u);
+        CHECK(mute_count() == 1u);
+
+        // Removing the script must call clear_owner and release all owned rules/aliases/mutes.
+        std::error_code rm_ec;
+        std::filesystem::remove(dir.path / "live_va.luau", rm_ec);
+        CHECK(!rm_ec);
+        CHECK(live.core.dispatch(0.25) == VISE_OK);
+        CHECK(live.core.dispatch(0.25) == VISE_OK);
+        CHECK(clear_calls() >= 1u);
+        CHECK(rule_count() == 0u);
+        CHECK(alias_count() == 0u);
+        CHECK(mute_count() == 0u);
+        live.plugin.stop();
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -23186,8 +23366,10 @@ int main(int argc, char** argv)
         return timecycle_weapon_tuning_tests() ? 0 : 1;
     if (scenario == "story_script")
         return story_script_tests() ? 0 : 1;
+    if (scenario == "vehicle_boot_and_audio")
+        return vehicle_boot_and_audio_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, modshop_and_durability, timecycle_weapon_tuning, or story_script\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, modshop_and_durability, timecycle_weapon_tuning, story_script, or vehicle_boot_and_audio\n",
         stderr);
     return 2;
 }

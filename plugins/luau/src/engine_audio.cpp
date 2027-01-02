@@ -224,7 +224,8 @@ bool engine_audio_bank_unregister(vise::Host& host, EngineAudioScriptState& stat
 }
 
 std::uint32_t engine_audio_bind(const void* owner, EngineAudioScriptState& state, vise::NativeHandle vehicle,
-                                std::vector<EngineLoopAsset> loops, const EngineBindOptions& opts) noexcept
+                                std::vector<EngineLoopAsset> loops, const EngineBindOptions& opts,
+                                std::uint64_t mute_owner_tag) noexcept
 {
     if (owner == nullptr || !vehicle.valid() || state.binds.size() >= max_engine_binds)
         return 0u;
@@ -265,6 +266,8 @@ std::uint32_t engine_audio_bind(const void* owner, EngineAudioScriptState& state
     bind.ref_rpm_override = opts.ref_rpm_override;
     bind.throttle_control = opts.throttle_control;
     bind.last_rpm = -1.0f;
+    bind.mute_stock_engine = opts.mute_stock_engine;
+    bind.mute_owner_tag = mute_owner_tag;
 
     try {
         state.binds.push_back(std::move(bind));
@@ -276,11 +279,17 @@ std::uint32_t engine_audio_bind(const void* owner, EngineAudioScriptState& state
     return state.binds.back().id;
 }
 
-bool engine_audio_unbind(const void* owner, EngineAudioScriptState& state, std::uint32_t bind_id) noexcept
+bool engine_audio_unbind(const void* owner, EngineAudioScriptState& state, std::uint32_t bind_id,
+                         EngineUnbindInfo* out_info) noexcept
 {
     for (auto it = state.binds.begin(); it != state.binds.end(); ++it) {
         if (it->id != bind_id)
             continue;
+        if (out_info != nullptr) {
+            out_info->vehicle = it->vehicle;
+            out_info->mute_stock_engine = it->mute_stock_engine;
+            out_info->mute_owner_tag = it->mute_owner_tag;
+        }
         for (const EngineLoopVoice& layer : it->layers)
             (void)spatial_stop(owner, layer.voice_id);
         state.binds.erase(it);
