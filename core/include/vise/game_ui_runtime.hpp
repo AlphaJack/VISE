@@ -1366,6 +1366,32 @@ struct GameUiRuntime {
     bool radio_registry_ok = false; // audRadioAudioEntity symbols verified
     uint32_t radio_published = 0u;  // registry slots replaced by our stations
 
+    // Per-station radio wheel display bindings (#683). Private artwork lives
+    // here instead of consuming shared phone/HUD `pictures[]` slots.
+    struct RadioDisplayBinding {
+        bool active = false;
+        uint32_t generation = 0u;
+        uint32_t station_hash = 0u;
+        uint32_t title_label_hash = 0u;
+        uint32_t artist_label_hash = 0u;
+        uint64_t tile_asset_key = 0u;
+        uint64_t fallback_picture_key = 0u;
+        uint32_t local_view = 0u;
+        uint64_t track_revision = 0u;
+        uint64_t artwork_revision = 0u;
+        uint64_t pending_artwork_revision = 0u;
+        uint64_t artwork_picture_key = 0u;
+        uint32_t artwork_texture_hash = 0u;
+        uint32_t artwork_width = 0u;
+        uint32_t artwork_height = 0u;
+        bool artwork_ready = false;
+        std::array<char, VISE_GAMEUI_RADIO_TEXT_MAX> title{};
+        std::array<char, VISE_GAMEUI_RADIO_TEXT_MAX> artist{};
+    };
+    mutable std::mutex radio_display_mutex;
+    std::array<RadioDisplayBinding, VISE_GAMEUI_RADIO_DISPLAY_SLOTS> radio_displays{};
+    std::atomic<uint64_t> radio_display_view_generation{1u};
+
     std::atomic<uint32_t> phone_screen_x_bits{0x3F466666u}; // 0.775f
     std::atomic<uint32_t> phone_screen_y_bits{0x3EE3D70Au}; // 0.445f
     std::atomic<uint32_t> phone_screen_w_bits{0x3E333333u}; // 0.175f

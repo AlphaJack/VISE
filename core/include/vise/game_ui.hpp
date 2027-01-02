@@ -357,6 +357,65 @@ typedef struct vise_gameui_sprite_budget_v1 {
     uint32_t other;    /* the two non-script sprite hashes this frame */
 } vise_gameui_sprite_budget_v1;
 
+/* Per-station native radio wheel display provider (#683).
+ * Decouples third-party station artwork and live synchronized track metadata
+ * from stock station replacement and from the shared phone/HUD picture table. */
+#define VISE_GAMEUI_RADIO_TEXT_MAX      256u
+#define VISE_GAMEUI_RADIO_DISPLAY_SLOTS 32u
+
+typedef struct vise_gameui_radio_display_desc_v1 {
+    uint32_t size;                 /* sizeof(vise_gameui_radio_display_desc_v1) */
+    uint32_t version;              /* 1 */
+    uint32_t station_hash;         /* non-zero station identifier (e.g. JOAAT) */
+    uint32_t title_label_hash;     /* optional TextHook hash for track title (0 = none) */
+    uint32_t artist_label_hash;    /* optional TextHook hash for track artist (0 = none) */
+    uint32_t reserved0;
+    uint64_t tile_asset_key;       /* optional 64-bit wheel tile asset key (0 = none) */
+    uint64_t fallback_picture_key; /* optional fallback picture key until private art is ready */
+} vise_gameui_radio_display_desc_v1;
+
+typedef struct vise_gameui_radio_track_v1 {
+    uint32_t size;       /* sizeof(vise_gameui_radio_track_v1) */
+    uint32_t version;    /* 1 */
+    uint64_t view;       /* must match the binding's active view token */
+    uint64_t revision;   /* strictly monotonic (> current track_revision) */
+    const char* title;   /* UTF-8 <= 255 bytes; NULL or "" clears BOTH lines atomically */
+    const char* artist;  /* optional UTF-8 <= 255 bytes; cleared when title is empty */
+} vise_gameui_radio_track_v1;
+
+typedef struct vise_gameui_radio_artwork_v1 {
+    uint32_t size;          /* sizeof(vise_gameui_radio_artwork_v1) */
+    uint32_t version;       /* 1 */
+    uint64_t view;          /* must match the binding's active view token */
+    uint64_t revision;      /* monotonic: > pending_revision for new upload, or == pending_revision when marking ready */
+    uint64_t picture_key;   /* private station texture key (0 = revert to fallback) */
+    uint32_t texture_hash;  /* renderer texture hash (0 when picture_key == 0) */
+    uint32_t width;         /* pixel width (1..picture_override_max_side when picture_key != 0) */
+    uint32_t height;        /* pixel height (1..picture_override_max_side when picture_key != 0) */
+    uint8_t ready;          /* 0 = uploading (keep fallback), 1 = GPU-ready for sampling */
+    uint8_t reserved[3];
+} vise_gameui_radio_artwork_v1;
+
+typedef struct vise_gameui_radio_display_snapshot_v1 {
+    uint32_t size;                     /* sizeof(vise_gameui_radio_display_snapshot_v1) */
+    uint32_t version;                  /* 1 */
+    vise_handle_t binding;             /* current binding handle (id=0 if unbound) */
+    uint32_t station_hash;
+    uint32_t active;                   /* 1 if bound, 0 otherwise */
+    uint64_t view;                     /* current active view token */
+    uint64_t track_revision;
+    uint64_t artwork_revision;         /* latest ready private artwork revision (0 = fallback) */
+    uint64_t pending_artwork_revision; /* latest requested artwork revision */
+    uint64_t active_picture_key;       /* private key when artwork_ready, else fallback_picture_key */
+    uint32_t active_texture_hash;
+    uint32_t active_width;
+    uint32_t active_height;
+    uint8_t artwork_ready;             /* 1 if private artwork is ready & active, 0 if on fallback */
+    uint8_t reserved[7];
+    char title[VISE_GAMEUI_RADIO_TEXT_MAX];
+    char artist[VISE_GAMEUI_RADIO_TEXT_MAX];
+} vise_gameui_radio_display_snapshot_v1;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -1155,6 +1214,36 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* on_save_loaded)(
         void* ctx, vise_gameui_save_loaded_fn callback, void* user, uint64_t* out_id);
     vise_status_t (VISE_CALL* off_save_loaded)(void* ctx, uint64_t id);
+
+    /* Check size before use. Per-station native radio wheel display provider
+     * (#683). Works for any station hash (including third-party appended
+     * stations) without replacing stock stations or consuming shared phone/HUD
+     * picture slots. Phone open/close and save transitions bump the global view
+     * generation so stale track/artwork updates from a retired view are dropped. */
+    vise_status_t (VISE_CALL* radio_display_bind)(
+        void* ctx,
+        const vise_gameui_radio_display_desc_v1* desc,
+        vise_handle_t* out_binding,
+        uint64_t* out_view);
+    vise_status_t (VISE_CALL* radio_display_unbind)(
+        void* ctx,
+        vise_handle_t binding);
+    vise_status_t (VISE_CALL* radio_display_set_track)(
+        void* ctx,
+        vise_handle_t binding,
+        const vise_gameui_radio_track_v1* track);
+    vise_status_t (VISE_CALL* radio_display_set_artwork)(
+        void* ctx,
+        vise_handle_t binding,
+        const vise_gameui_radio_artwork_v1* artwork);
+    vise_status_t (VISE_CALL* radio_display_advance_view)(
+        void* ctx,
+        vise_handle_t binding,
+        uint64_t* out_view);
+    vise_status_t (VISE_CALL* radio_display_snapshot)(
+        void* ctx,
+        uint32_t station_hash,
+        vise_gameui_radio_display_snapshot_v1* out_snapshot);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

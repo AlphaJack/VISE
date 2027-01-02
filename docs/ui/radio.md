@@ -80,6 +80,16 @@ supports up to 100. ViceRadio writes the following fields on the same `audRadioA
 
 `radio.station()` / `radio.genre()` read-only paths are unchanged.
 
+### Per-station artwork and live track metadata (`#683`)
+
+Third-party radio mods (such as Better Radio / ViceRadio) that append their own stations beside stock ones can publish per-station artwork and synchronized `(title, artist)` metadata through the additive `vise_gameui_api_v1::radio_display_*` C ABI and `vise.gameui.radio.display_*` Luau stdlib **without replacing stock stations** and **without consuming shared phone/HUD `pictures[]` slots**:
+
+- **Dedicated per-station slots (`VISE_GAMEUI_RADIO_DISPLAY_SLOTS = 32`):** each bound station stores its own private artwork metadata `(picture_key, texture_hash, width, height, ready)` inside `GameUiRuntime::radio_displays`. `game_ui_asset_override`, `game_ui_picture_ready`, and `game_ui_picture_size` check `radio_displays` first before falling back to the shared `pictures[]` pool.
+- **Fallback-until-ready artwork gate:** submitting an in-flight upload (`ready = false/0`) records `pending_artwork_revision` and keeps serving `fallback_picture_key` (or stock artwork if `0`) until GPU completion (`ready = true/1`) arrives for that exact revision. Late completions for superseded revisions are rejected (`VISE_ERR_UNAVAILABLE`).
+- **Atomic `(title, artist)` pairs & monotonic revisions:** `radio_display_set_track` validates both strings (UTF-8, `<= 255` bytes, no control bytes) before mutating state and requires `revision > current_track_revision`. Passing an empty `title` clears both `title` and `artist` (and clears both `TextHook` hashes when configured).
+- **UI transition view fencing:** each binding carries an effective 64-bit `view` token combining the process-wide `radio_display_view_generation` and per-binding `local_view`. Phone open/close (`phone_lifecycle_on_home_register` / `unregister`), save loads, and explicit `radio_display_advance_view` calls advance the view token so late updates from a retired wheel/UI session are dropped instead of mutating the new view.
+- **Automatic Luau ownership cleanup:** every binding created via `vise.gameui.radio.display_bind` is owned by its script and automatically unbound (clearing its `TextHook` labels and private artwork override) on reload, unload, or shutdown.
+
 
 
 `vise.gameui` exists whenever the plugin loads, even with no bridge (offline). Calls then return
@@ -137,6 +147,12 @@ vise.gameui.settings.row_remove(id) -> true | false, reason
 vise.gameui.radio.station_add(label, picture?) -> id | false, reason
 vise.gameui.radio.station_remove(id) -> true | false, reason
 vise.gameui.radio.tile_set(station_id, picture) -> true | false, reason
+vise.gameui.radio.display_bind(opts) -> binding_key, view_key | false, reason
+vise.gameui.radio.display_unbind(binding_key) -> true | false, reason
+vise.gameui.radio.display_set_track(binding_key, view_key, revision, title?, artist?) -> true | false, reason
+vise.gameui.radio.display_set_artwork(binding_key, view_key, revision, opts) -> true | false, reason
+vise.gameui.radio.display_advance_view(binding_key?) -> view_key | false, reason
+vise.gameui.radio.display_snapshot(station_hash_or_name) -> table | nil, reason
 ```
 
 `kind` is `"tip"`, `"toast"`, `"banner"`, `"big"`, `"card"` or `"choice"` (or 0..5). `hud(type, ...)`

@@ -3324,6 +3324,12 @@ private:
     static int gameui_radio_station_add(lua_State*);
     static int gameui_radio_station_remove(lua_State*);
     static int gameui_radio_tile_set(lua_State*);
+    static int gameui_radio_display_bind(lua_State*);
+    static int gameui_radio_display_unbind(lua_State*);
+    static int gameui_radio_display_set_track(lua_State*);
+    static int gameui_radio_display_set_artwork(lua_State*);
+    static int gameui_radio_display_advance_view(lua_State*);
+    static int gameui_radio_display_snapshot(lua_State*);
     static int physics_snapshot(lua_State*);
     static int physics_activate(lua_State*);
     static int physics_reset(lua_State*);
@@ -3474,6 +3480,7 @@ private:
     std::vector<uint32_t> owned_pause_rows_;
     std::vector<uint32_t> owned_groups_;
     std::vector<uint64_t> owned_pages_;
+    std::vector<uint64_t> owned_radio_displays_;
     std::vector<uint32_t> owned_phone_apps_;
     // Label watches this script holds. The core counts holders and puts forced
     // rows back when the last one lets go, so a reloaded script keeps them.
@@ -4904,13 +4911,25 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "settings");
 
-    lua_createtable(vm, 0, 3);
+    lua_createtable(vm, 0, 9);
     lua_pushcfunction(vm, gameui_radio_station_add, "vise.gameui.radio.station_add");
     lua_setfield(vm, -2, "station_add");
     lua_pushcfunction(vm, gameui_radio_station_remove, "vise.gameui.radio.station_remove");
     lua_setfield(vm, -2, "station_remove");
     lua_pushcfunction(vm, gameui_radio_tile_set, "vise.gameui.radio.tile_set");
     lua_setfield(vm, -2, "tile_set");
+    lua_pushcfunction(vm, gameui_radio_display_bind, "vise.gameui.radio.display_bind");
+    lua_setfield(vm, -2, "display_bind");
+    lua_pushcfunction(vm, gameui_radio_display_unbind, "vise.gameui.radio.display_unbind");
+    lua_setfield(vm, -2, "display_unbind");
+    lua_pushcfunction(vm, gameui_radio_display_set_track, "vise.gameui.radio.display_set_track");
+    lua_setfield(vm, -2, "display_set_track");
+    lua_pushcfunction(vm, gameui_radio_display_set_artwork, "vise.gameui.radio.display_set_artwork");
+    lua_setfield(vm, -2, "display_set_artwork");
+    lua_pushcfunction(vm, gameui_radio_display_advance_view, "vise.gameui.radio.display_advance_view");
+    lua_setfield(vm, -2, "display_advance_view");
+    lua_pushcfunction(vm, gameui_radio_display_snapshot, "vise.gameui.radio.display_snapshot");
+    lua_setfield(vm, -2, "display_snapshot");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "radio");
 
@@ -14847,6 +14866,7 @@ void Script::release_gameui_entries() noexcept
     }
     if (!vm_ || (owned_prompts_.empty() && owned_pause_rows_.empty() &&
                  owned_groups_.empty() && owned_pages_.empty() &&
+                 owned_radio_displays_.empty() &&
                  owned_phone_contacts_.empty() && owned_callable_contacts_.empty() &&
                  owned_phone_apps_.empty() &&
                  owned_label_watches_.empty() && owned_select_watches_.empty() &&
@@ -14874,6 +14894,17 @@ void Script::release_gameui_entries() noexcept
             (void)bridge->page_close(bridge->ctx, handle);
     }
     owned_pages_.clear();
+    if (bridge &&
+        gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, radio_display_unbind),
+                          sizeof(bridge->radio_display_unbind)) &&
+        bridge->radio_display_unbind) {
+        for (const auto packed : owned_radio_displays_) {
+            const vise_handle_t h{static_cast<uint32_t>(packed & 0xFFFFFFFFu),
+                                  static_cast<uint32_t>(packed >> 32u)};
+            (void)bridge->radio_display_unbind(bridge->ctx, h);
+        }
+    }
+    owned_radio_displays_.clear();
     if (bridge && bridge->phone_app_remove) {
         for (const auto id : owned_phone_apps_)
             (void)bridge->phone_app_remove(bridge->ctx, id);
@@ -15633,6 +15664,348 @@ int push_gameui_picture_key(lua_State* vm, uint64_t key)
     std::snprintf(text.data(), text.size(), "0x%016llX",
                   static_cast<unsigned long long>(key));
     lua_pushstring(vm, text.data());
+    return 1;
+}
+
+namespace {
+
+uint64_t pack_radio_display_handle(vise_handle_t h) noexcept
+{
+    return (static_cast<uint64_t>(h.generation) << 32u) | static_cast<uint64_t>(h.id);
+}
+
+vise_handle_t unpack_radio_display_handle(uint64_t packed) noexcept
+{
+    return vise_handle_t{static_cast<uint32_t>(packed & 0xFFFFFFFFu),
+                         static_cast<uint32_t>(packed >> 32u)};
+}
+
+bool read_radio_station_hash(lua_State* vm, int index, uint32_t& out) noexcept
+{
+    if (lua_type(vm, index) == LUA_TNUMBER) {
+        const double d = lua_tonumber(vm, index);
+        if (!std::isfinite(d) || d <= 0.0 || d > 4294967295.0 || std::floor(d) != d)
+            return false;
+        out = static_cast<uint32_t>(d);
+        return out != 0u;
+    }
+    if (lua_type(vm, index) == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* s = lua_tolstring(vm, index, &len);
+        if (!s || len == 0u)
+            return false;
+        // Hash station names with JOAAT (lowercase ASCII), matching native radio hashes.
+        uint32_t h = 0u;
+        for (std::size_t i = 0; i < len; ++i) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<unsigned char>(c + ('a' - 'A'));
+            h += c;
+            h += (h << 10u);
+            h ^= (h >> 6u);
+        }
+        h += (h << 3u);
+        h ^= (h >> 11u);
+        h += (h << 15u);
+        out = h;
+        return out != 0u;
+    }
+    return false;
+}
+
+} // namespace
+
+int Script::gameui_radio_display_bind(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, radio_display_bind),
+                           sizeof(bridge->radio_display_bind)) ||
+        !bridge->radio_display_bind)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    luaL_checktype(vm, 1, LUA_TTABLE);
+    vise_gameui_radio_display_desc_v1 desc{};
+    desc.size = sizeof(desc);
+    desc.version = 1u;
+
+    lua_getfield(vm, 1, "station_hash");
+    const bool has_station = read_radio_station_hash(vm, -1, desc.station_hash);
+    lua_pop(vm, 1);
+    if (!has_station) {
+        lua_pushboolean(vm, 0);
+        lua_pushliteral(vm, "station_hash must be a non-zero u32 or string");
+        return 2;
+    }
+
+    lua_getfield(vm, 1, "title_label_hash");
+    if (!lua_isnil(vm, -1)) {
+        if (!read_radio_station_hash(vm, -1, desc.title_label_hash)) {
+            lua_pop(vm, 1);
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        }
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 1, "artist_label_hash");
+    if (!lua_isnil(vm, -1)) {
+        if (!read_radio_station_hash(vm, -1, desc.artist_label_hash)) {
+            lua_pop(vm, 1);
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        }
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 1, "tile_asset_key");
+    if (!lua_isnil(vm, -1)) {
+        if (!read_gameui_u64(vm, -1, desc.tile_asset_key)) {
+            lua_pop(vm, 1);
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        }
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 1, "fallback_picture_key");
+    if (!lua_isnil(vm, -1)) {
+        if (!read_gameui_u64(vm, -1, desc.fallback_picture_key)) {
+            lua_pop(vm, 1);
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        }
+    }
+    lua_pop(vm, 1);
+
+    auto& owned = script(vm).owned_radio_displays_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
+
+    vise_handle_t binding{};
+    uint64_t view = 0u;
+    const vise_status_t status = bridge->radio_display_bind(bridge->ctx, &desc, &binding, &view);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+
+    const uint64_t packed = pack_radio_display_handle(binding);
+    owned.push_back(packed);
+    push_gameui_picture_key(vm, packed);
+    push_gameui_picture_key(vm, view);
+    return 2;
+}
+
+int Script::gameui_radio_display_unbind(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, radio_display_unbind),
+                           sizeof(bridge->radio_display_unbind)) ||
+        !bridge->radio_display_unbind)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint64_t packed = 0u;
+    if (!read_gameui_u64(vm, 1, packed) || packed == 0u)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    auto& owned = script(vm).owned_radio_displays_;
+    const auto it = std::find(owned.begin(), owned.end(), packed);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    const vise_status_t status =
+        bridge->radio_display_unbind(bridge->ctx, unpack_radio_display_handle(packed));
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owned.erase(it);
+    return push_gameui_ok(vm, status);
+}
+
+int Script::gameui_radio_display_set_track(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, radio_display_set_track),
+                           sizeof(bridge->radio_display_set_track)) ||
+        !bridge->radio_display_set_track)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint64_t packed = 0u;
+    uint64_t view = 0u;
+    uint64_t revision = 0u;
+    if (!read_gameui_u64(vm, 1, packed) || packed == 0u ||
+        !read_gameui_u64(vm, 2, view) || view == 0u ||
+        !read_gameui_u64(vm, 3, revision) || revision == 0u)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    const auto& owned = script(vm).owned_radio_displays_;
+    if (std::find(owned.begin(), owned.end(), packed) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    const char* title = lua_isnoneornil(vm, 4) ? nullptr : luaL_checkstring(vm, 4);
+    const char* artist = lua_isnoneornil(vm, 5) ? nullptr : luaL_checkstring(vm, 5);
+
+    vise_gameui_radio_track_v1 track{};
+    track.size = sizeof(track);
+    track.version = 1u;
+    track.view = view;
+    track.revision = revision;
+    track.title = title;
+    track.artist = artist;
+    return push_gameui_ok(
+        vm, bridge->radio_display_set_track(bridge->ctx, unpack_radio_display_handle(packed), &track));
+}
+
+int Script::gameui_radio_display_set_artwork(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, radio_display_set_artwork),
+                           sizeof(bridge->radio_display_set_artwork)) ||
+        !bridge->radio_display_set_artwork)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint64_t packed = 0u;
+    uint64_t view = 0u;
+    uint64_t revision = 0u;
+    if (!read_gameui_u64(vm, 1, packed) || packed == 0u ||
+        !read_gameui_u64(vm, 2, view) || view == 0u ||
+        !read_gameui_u64(vm, 3, revision) || revision == 0u)
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    const auto& owned = script(vm).owned_radio_displays_;
+    if (std::find(owned.begin(), owned.end(), packed) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    luaL_checktype(vm, 4, LUA_TTABLE);
+    vise_gameui_radio_artwork_v1 art{};
+    art.size = sizeof(art);
+    art.version = 1u;
+    art.view = view;
+    art.revision = revision;
+
+    lua_getfield(vm, 4, "picture_key");
+    if (!lua_isnil(vm, -1)) {
+        if (!read_gameui_u64(vm, -1, art.picture_key)) {
+            lua_pop(vm, 1);
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        }
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 4, "texture_hash");
+    if (!lua_isnil(vm, -1)) {
+        const double d = lua_tonumber(vm, -1);
+        if (!std::isfinite(d) || d < 0.0 || d > 4294967295.0) {
+            lua_pop(vm, 1);
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        }
+        art.texture_hash = static_cast<uint32_t>(d);
+    }
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 4, "width");
+    if (!lua_isnil(vm, -1))
+        art.width = static_cast<uint32_t>(luaL_checkinteger(vm, -1));
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 4, "height");
+    if (!lua_isnil(vm, -1))
+        art.height = static_cast<uint32_t>(luaL_checkinteger(vm, -1));
+    lua_pop(vm, 1);
+
+    lua_getfield(vm, 4, "ready");
+    art.ready = (!lua_isnil(vm, -1) && lua_toboolean(vm, -1) != 0) ? 1u : 0u;
+    lua_pop(vm, 1);
+
+    return push_gameui_ok(
+        vm, bridge->radio_display_set_artwork(bridge->ctx, unpack_radio_display_handle(packed), &art));
+}
+
+int Script::gameui_radio_display_advance_view(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, radio_display_advance_view),
+                           sizeof(bridge->radio_display_advance_view)) ||
+        !bridge->radio_display_advance_view)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    vise_handle_t handle{};
+    if (!lua_isnoneornil(vm, 1)) {
+        uint64_t packed = 0u;
+        if (!read_gameui_u64(vm, 1, packed) || packed == 0u)
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        const auto& owned = script(vm).owned_radio_displays_;
+        if (std::find(owned.begin(), owned.end(), packed) == owned.end())
+            return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+        handle = unpack_radio_display_handle(packed);
+    }
+
+    uint64_t view = 0u;
+    const vise_status_t status = bridge->radio_display_advance_view(bridge->ctx, handle, &view);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    push_gameui_picture_key(vm, view);
+    return 1;
+}
+
+int Script::gameui_radio_display_snapshot(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, radio_display_snapshot),
+                           sizeof(bridge->radio_display_snapshot)) ||
+        !bridge->radio_display_snapshot)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t station_hash = 0u;
+    if (!read_radio_station_hash(vm, 1, station_hash))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    vise_gameui_radio_display_snapshot_v1 snap{};
+    snap.size = sizeof(snap);
+    snap.version = 1u;
+    const vise_status_t status = bridge->radio_display_snapshot(bridge->ctx, station_hash, &snap);
+    if (status != VISE_OK) {
+        lua_pushnil(vm);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+
+    lua_createtable(vm, 0, 13);
+    lua_pushboolean(vm, snap.active != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "active");
+    lua_pushnumber(vm, static_cast<double>(snap.station_hash));
+    lua_setfield(vm, -2, "station_hash");
+    push_gameui_picture_key(vm, pack_radio_display_handle(snap.binding));
+    lua_setfield(vm, -2, "binding");
+    push_gameui_picture_key(vm, snap.view);
+    lua_setfield(vm, -2, "view");
+    lua_pushnumber(vm, static_cast<double>(snap.track_revision));
+    lua_setfield(vm, -2, "track_revision");
+    lua_pushnumber(vm, static_cast<double>(snap.artwork_revision));
+    lua_setfield(vm, -2, "artwork_revision");
+    lua_pushnumber(vm, static_cast<double>(snap.pending_artwork_revision));
+    lua_setfield(vm, -2, "pending_artwork_revision");
+    lua_pushboolean(vm, snap.artwork_ready != 0u ? 1 : 0);
+    lua_setfield(vm, -2, "artwork_ready");
+    push_gameui_picture_key(vm, snap.active_picture_key);
+    lua_setfield(vm, -2, "active_picture_key");
+    lua_pushnumber(vm, static_cast<double>(snap.active_texture_hash));
+    lua_setfield(vm, -2, "active_texture_hash");
+    lua_pushnumber(vm, static_cast<double>(snap.active_width));
+    lua_setfield(vm, -2, "active_width");
+    lua_pushnumber(vm, static_cast<double>(snap.active_height));
+    lua_setfield(vm, -2, "active_height");
+    lua_pushstring(vm, snap.title);
+    lua_setfield(vm, -2, "title");
+    lua_pushstring(vm, snap.artist);
+    lua_setfield(vm, -2, "artist");
     return 1;
 }
 

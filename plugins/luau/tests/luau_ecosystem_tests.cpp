@@ -23546,11 +23546,95 @@ bool physics_tests()
         std::error_code ec;
         std::filesystem::remove(unload_dir.path / "ephemeral.luau", ec);
         CHECK(!ec);
-        CHECK(unload_host.core.dispatch(0.25) == VISE_OK);
-        CHECK(unload_host.core.dispatch(0.25) == VISE_OK);
-        CHECK(world.delete_calls == 1u && !world.exists);
-        unload_host.plugin.stop();
+    CHECK(unload_host.core.dispatch(0.25) == VISE_OK);
+    CHECK(unload_host.core.dispatch(0.25) == VISE_OK);
+    CHECK(world.delete_calls == 1u && !world.exists);
+    unload_host.plugin.stop();
     }
+    return true;
+}
+
+bool radio_display_tests()
+{
+    auto runtime = std::make_unique<vise::core::GameUiRuntime>();
+    runtime->thread_ready = []() noexcept { return true; };
+    runtime->picture_ready = true;
+    vise::core::game_ui_set_override_ready(*runtime, true);
+    const auto* api = vise::core::make_game_ui_api(*runtime);
+
+    TempDir dir("radio-display");
+    CHECK(!dir.path.empty());
+    CHECK(dir.write("better_radio.luau", R"(
+        local binding, view = vise.gameui.radio.display_bind({
+            station_hash = "BETTER_RADIO_FM",
+            tile_asset_key = "0x0000BEEF00000001",
+            title_label_hash = 0x55667701,
+            artist_label_hash = 0x55667702,
+        })
+        assert(binding ~= false and view ~= nil)
+
+        assert(vise.gameui.radio.display_set_artwork(binding, view, 1, {
+            picture_key = "0x0000CAFE00000099",
+            texture_hash = 0x7777,
+            width = 256,
+            height = 256,
+            ready = false,
+        }) == true)
+        local s0 = vise.gameui.radio.display_snapshot("BETTER_RADIO_FM")
+        assert(s0 ~= nil and s0.artwork_ready == false and s0.pending_artwork_revision == 1)
+
+        assert(vise.gameui.radio.display_set_artwork(binding, view, 1, {
+            picture_key = "0x0000CAFE00000099",
+            texture_hash = 0x7777,
+            width = 256,
+            height = 256,
+            ready = true,
+        }) == true)
+
+        assert(vise.gameui.radio.display_set_track(binding, view, 1, "Vice Nights", "Retro Club") == true)
+        local s1 = vise.gameui.radio.display_snapshot("BETTER_RADIO_FM")
+        assert(s1 ~= nil and s1.artwork_ready == true and s1.active_width == 256)
+        assert(s1.title == "Vice Nights" and s1.artist == "Retro Club" and s1.track_revision == 1)
+
+        -- Stale revision rejected
+        local ok_stale = vise.gameui.radio.display_set_track(binding, view, 1, "Old", "Old")
+        assert(ok_stale == false)
+
+        -- Advance view invalidates old view
+        local next_view = vise.gameui.radio.display_advance_view(binding)
+        assert(next_view ~= false and next_view ~= view)
+        local ok_old_view = vise.gameui.radio.display_set_track(binding, view, 2, "Stale", "View")
+        assert(ok_old_view == false)
+        assert(vise.gameui.radio.display_set_track(binding, next_view, 2, "Ocean Blvd", "Sunset") == true)
+        vise.log("radio_display_ok")
+    )"));
+
+    Host host;
+    CHECK(host.start());
+    CHECK(host.set_gameui_bridge(api) == VISE_OK);
+    CHECK(host.watch(dir.path) == VISE_OK);
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(host.logs.last_info() == "radio_display_ok");
+
+    // Verify private artwork resolves via game_ui_picture_size without touching pictures[].
+    float dims[2] = {0.0f, 0.0f};
+    vise::core::game_ui_picture_size(dims, 0x0000BEEF00000001ull);
+    CHECK(dims[0] == 256.0f && dims[1] == 256.0f);
+    for (const auto& pic : runtime->pictures)
+        CHECK(pic.key == 0u);
+
+    // Stopping plugin must auto-unbind owned radio display and clear TextHook entries.
+    host.plugin.stop();
+    vise_gameui_radio_display_snapshot_v1 snap{};
+    snap.size = sizeof(snap);
+    // JOAAT("better_radio_fm") should now be unbound; verify all slots inactive.
+    for (const auto& slot : runtime->radio_displays)
+        CHECK(!slot.active);
+    CHECK(vise::core::game_ui_text_lookup_entry(0x55667701u) == nullptr);
+    CHECK(vise::core::game_ui_text_lookup_entry(0x55667702u) == nullptr);
+    vise::core::game_ui_text_reset();
     return true;
 }
 
@@ -23685,6 +23769,8 @@ int main(int argc, char** argv)
         return vehicle_boot_and_audio_tests() ? 0 : 1;
     if (scenario == "physics")
         return physics_tests() ? 0 : 1;
+    if (scenario == "radio_display")
+        return radio_display_tests() ? 0 : 1;
     std::fputs(
         "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, packages, unload, audio_opus, audio_spatial, audio_engine, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, script_basics, hot_reload, exports, game_ui_map, v070, anim, vehicle_addons, weapon_catalog, modshop_and_durability, timecycle_weapon_tuning, story_script, or vehicle_boot_and_audio\n",
         stderr);

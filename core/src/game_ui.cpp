@@ -5621,6 +5621,353 @@ vise_status_t radio_tile_set_impl(
 }
 
 // ---------------------------------------------------------------------------
+// Per-station radio wheel display provider (#683).
+// Decouples station artwork and live synchronized track metadata from stock
+// station replacement and from the shared phone/HUD `pictures[]` pool.
+// ---------------------------------------------------------------------------
+
+bool radio_display_validate_text(const char* text, std::string_view& out) noexcept
+{
+    if (!text) {
+        out = {};
+        return true;
+    }
+    std::size_t len = 0u;
+    while (len < VISE_GAMEUI_RADIO_TEXT_MAX && text[len] != '\0') {
+        const auto byte = static_cast<unsigned char>(text[len]);
+        if (byte < 0x20u || byte == 0x7Fu)
+            return false;
+        ++len;
+    }
+    if (len >= VISE_GAMEUI_RADIO_TEXT_MAX)
+        return false;
+    out = std::string_view(text, len);
+    return true;
+}
+
+uint64_t radio_display_effective_view(
+    const GameUiRuntime& runtime, const GameUiRuntime::RadioDisplayBinding& slot) noexcept
+{
+    const uint64_t global_gen =
+        runtime.radio_display_view_generation.load(std::memory_order_acquire);
+    return (global_gen << 32u) | static_cast<uint64_t>(slot.local_view);
+}
+
+GameUiRuntime::RadioDisplayBinding* radio_display_slot_locked(
+    GameUiRuntime& runtime, vise_handle_t binding) noexcept
+{
+    if (binding.id == 0u || binding.generation == 0u ||
+        binding.id > runtime.radio_displays.size())
+        return nullptr;
+    auto& slot = runtime.radio_displays[binding.id - 1u];
+    if (!slot.active || slot.generation != binding.generation)
+        return nullptr;
+    return &slot;
+}
+
+vise_status_t VISE_CALL api_radio_display_bind(
+    void* ctx,
+    const vise_gameui_radio_display_desc_v1* desc,
+    vise_handle_t* out_binding,
+    uint64_t* out_view) noexcept
+{
+    if (!ctx || !desc || !out_binding)
+        return VISE_ERR_INVALID_ARG;
+    if (desc->size < sizeof(*desc) || desc->version != 1u || desc->station_hash == 0u)
+        return VISE_ERR_INVALID_ARG;
+
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    std::lock_guard<std::mutex> guard(runtime.radio_display_mutex);
+
+    for (const auto& existing : runtime.radio_displays) {
+        if (!existing.active)
+            continue;
+        if (existing.station_hash == desc->station_hash)
+            return VISE_ERR_ALREADY_REGISTERED;
+        if (desc->tile_asset_key != 0u && existing.tile_asset_key == desc->tile_asset_key)
+            return VISE_ERR_ALREADY_REGISTERED;
+    }
+
+    for (std::size_t i = 0; i < runtime.radio_displays.size(); ++i) {
+        auto& slot = runtime.radio_displays[i];
+        if (slot.active)
+            continue;
+        slot.generation = (slot.generation + 1u == 0u) ? 1u : (slot.generation + 1u);
+        slot.local_view = (slot.local_view + 1u == 0u) ? 1u : (slot.local_view + 1u);
+        slot.active = true;
+        slot.station_hash = desc->station_hash;
+        slot.title_label_hash = desc->title_label_hash;
+        slot.artist_label_hash = desc->artist_label_hash;
+        slot.tile_asset_key = desc->tile_asset_key;
+        slot.fallback_picture_key = desc->fallback_picture_key;
+        slot.track_revision = 0u;
+        slot.artwork_revision = 0u;
+        slot.pending_artwork_revision = 0u;
+        slot.artwork_picture_key = 0u;
+        slot.artwork_texture_hash = 0u;
+        slot.artwork_width = 0u;
+        slot.artwork_height = 0u;
+        slot.artwork_ready = false;
+        slot.title.fill('\0');
+        slot.artist.fill('\0');
+
+        *out_binding = vise_handle_t{static_cast<uint32_t>(i + 1u), slot.generation};
+        if (out_view)
+            *out_view = radio_display_effective_view(runtime, slot);
+        return VISE_OK;
+    }
+    return VISE_ERR_OUT_OF_MEMORY;
+}
+
+vise_status_t VISE_CALL api_radio_display_unbind(void* ctx, vise_handle_t binding) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    uint32_t title_hash = 0u;
+    uint32_t artist_hash = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime.radio_display_mutex);
+        auto* slot = radio_display_slot_locked(runtime, binding);
+        if (!slot)
+            return VISE_ERR_NOT_FOUND;
+        title_hash = slot->title_label_hash;
+        artist_hash = slot->artist_label_hash;
+        slot->active = false;
+        slot->generation = (slot->generation + 1u == 0u) ? 1u : (slot->generation + 1u);
+        slot->station_hash = 0u;
+        slot->title_label_hash = 0u;
+        slot->artist_label_hash = 0u;
+        slot->tile_asset_key = 0u;
+        slot->fallback_picture_key = 0u;
+        slot->track_revision = 0u;
+        slot->artwork_revision = 0u;
+        slot->pending_artwork_revision = 0u;
+        slot->artwork_picture_key = 0u;
+        slot->artwork_texture_hash = 0u;
+        slot->artwork_width = 0u;
+        slot->artwork_height = 0u;
+        slot->artwork_ready = false;
+        slot->title.fill('\0');
+        slot->artist.fill('\0');
+    }
+    if (title_hash != 0u)
+        (void)TextHook::instance().clear(title_hash);
+    if (artist_hash != 0u)
+        (void)TextHook::instance().clear(artist_hash);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_radio_display_set_track(
+    void* ctx,
+    vise_handle_t binding,
+    const vise_gameui_radio_track_v1* track) noexcept
+{
+    if (!ctx || !track)
+        return VISE_ERR_INVALID_ARG;
+    if (track->size < sizeof(*track) || track->version != 1u ||
+        track->view == 0u || track->revision == 0u)
+        return VISE_ERR_INVALID_ARG;
+
+    std::string_view title_sv{};
+    std::string_view artist_sv{};
+    if (!radio_display_validate_text(track->title, title_sv) ||
+        !radio_display_validate_text(track->artist, artist_sv))
+        return VISE_ERR_INVALID_ARG;
+
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    std::lock_guard<std::mutex> guard(runtime.radio_display_mutex);
+    auto* slot = radio_display_slot_locked(runtime, binding);
+    if (!slot)
+        return VISE_ERR_NOT_FOUND;
+
+    if (track->view != radio_display_effective_view(runtime, *slot))
+        return VISE_ERR_UNAVAILABLE;
+    if (track->revision <= slot->track_revision)
+        return VISE_ERR_UNAVAILABLE;
+
+    slot->track_revision = track->revision;
+    slot->title.fill('\0');
+    slot->artist.fill('\0');
+    if (!title_sv.empty()) {
+        std::memcpy(slot->title.data(), title_sv.data(), title_sv.size());
+        if (!artist_sv.empty())
+            std::memcpy(slot->artist.data(), artist_sv.data(), artist_sv.size());
+    }
+
+    // Keep TextHook synchronized under radio_display_mutex so concurrent
+    // revisions can never reorder native label updates.
+    if (slot->title_label_hash != 0u) {
+        if (!title_sv.empty())
+            (void)TextHook::instance().set(slot->title_label_hash, title_sv, nullptr, true, true);
+        else
+            (void)TextHook::instance().clear(slot->title_label_hash);
+    }
+    if (slot->artist_label_hash != 0u) {
+        if (!title_sv.empty() && !artist_sv.empty())
+            (void)TextHook::instance().set(slot->artist_label_hash, artist_sv, nullptr, true, true);
+        else
+            (void)TextHook::instance().clear(slot->artist_label_hash);
+    }
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_radio_display_set_artwork(
+    void* ctx,
+    vise_handle_t binding,
+    const vise_gameui_radio_artwork_v1* artwork) noexcept
+{
+    if (!ctx || !artwork)
+        return VISE_ERR_INVALID_ARG;
+    if (artwork->size < sizeof(*artwork) || artwork->version != 1u ||
+        artwork->view == 0u || artwork->revision == 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (artwork->picture_key != 0u &&
+        (artwork->width == 0u || artwork->height == 0u ||
+         artwork->width > picture_override_max_side ||
+         artwork->height > picture_override_max_side))
+        return VISE_ERR_INVALID_ARG;
+
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    std::lock_guard<std::mutex> guard(runtime.radio_display_mutex);
+    auto* slot = radio_display_slot_locked(runtime, binding);
+    if (!slot)
+        return VISE_ERR_NOT_FOUND;
+
+    if (artwork->view != radio_display_effective_view(runtime, *slot))
+        return VISE_ERR_UNAVAILABLE;
+
+    if (artwork->picture_key == 0u) {
+        if (artwork->revision <= slot->pending_artwork_revision)
+            return VISE_ERR_UNAVAILABLE;
+        slot->pending_artwork_revision = artwork->revision;
+        slot->artwork_revision = 0u;
+        slot->artwork_picture_key = 0u;
+        slot->artwork_texture_hash = 0u;
+        slot->artwork_width = 0u;
+        slot->artwork_height = 0u;
+        slot->artwork_ready = false;
+        return VISE_OK;
+    }
+
+    if (artwork->ready == 0u) {
+        // Queuing a newer upload supersedes any previous ready artwork so we
+        // keep showing the fallback until the latest upload completes.
+        if (artwork->revision <= slot->pending_artwork_revision)
+            return VISE_ERR_UNAVAILABLE;
+        slot->pending_artwork_revision = artwork->revision;
+        slot->artwork_ready = false;
+        return VISE_OK;
+    }
+
+    // Completion must match the latest requested revision (or advance past it
+    // directly) and must be strictly newer than the last ready revision.
+    if (artwork->revision < slot->pending_artwork_revision ||
+        artwork->revision <= slot->artwork_revision)
+        return VISE_ERR_UNAVAILABLE;
+
+    slot->pending_artwork_revision = artwork->revision;
+    slot->artwork_revision = artwork->revision;
+    slot->artwork_picture_key = artwork->picture_key;
+    slot->artwork_texture_hash = artwork->texture_hash;
+    slot->artwork_width = artwork->width;
+    slot->artwork_height = artwork->height;
+    slot->artwork_ready = true;
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_radio_display_advance_view(
+    void* ctx,
+    vise_handle_t binding,
+    uint64_t* out_view) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+
+    if (binding.id == 0u && binding.generation == 0u) {
+        const uint64_t next_gen =
+            runtime.radio_display_view_generation.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        if (out_view)
+            *out_view = next_gen << 32u;
+        return VISE_OK;
+    }
+
+    std::lock_guard<std::mutex> guard(runtime.radio_display_mutex);
+    auto* slot = radio_display_slot_locked(runtime, binding);
+    if (!slot)
+        return VISE_ERR_NOT_FOUND;
+
+    slot->local_view = (slot->local_view + 1u == 0u) ? 1u : (slot->local_view + 1u);
+    if (out_view)
+        *out_view = radio_display_effective_view(runtime, *slot);
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL api_radio_display_snapshot(
+    void* ctx,
+    uint32_t station_hash,
+    vise_gameui_radio_display_snapshot_v1* out_snapshot) noexcept
+{
+    if (!ctx || station_hash == 0u || !out_snapshot || out_snapshot->size < sizeof(*out_snapshot))
+        return VISE_ERR_INVALID_ARG;
+
+    const uint32_t out_size = out_snapshot->size;
+    std::memset(out_snapshot, 0, sizeof(*out_snapshot));
+    out_snapshot->size = out_size;
+    out_snapshot->version = 1u;
+    out_snapshot->station_hash = station_hash;
+
+    auto& runtime = *static_cast<GameUiRuntime*>(ctx);
+    uint64_t fallback_key = 0u;
+    bool need_fallback_lookup = false;
+    {
+        std::lock_guard<std::mutex> guard(runtime.radio_display_mutex);
+        for (std::size_t i = 0; i < runtime.radio_displays.size(); ++i) {
+            const auto& slot = runtime.radio_displays[i];
+            if (!slot.active || slot.station_hash != station_hash)
+                continue;
+            out_snapshot->binding = vise_handle_t{static_cast<uint32_t>(i + 1u), slot.generation};
+            out_snapshot->active = 1u;
+            out_snapshot->view = radio_display_effective_view(runtime, slot);
+            out_snapshot->track_revision = slot.track_revision;
+            out_snapshot->artwork_revision = slot.artwork_ready ? slot.artwork_revision : 0u;
+            out_snapshot->pending_artwork_revision = slot.pending_artwork_revision;
+            out_snapshot->artwork_ready = slot.artwork_ready ? 1u : 0u;
+            if (slot.artwork_ready && slot.artwork_picture_key != 0u) {
+                out_snapshot->active_picture_key = slot.artwork_picture_key;
+                out_snapshot->active_texture_hash = slot.artwork_texture_hash;
+                out_snapshot->active_width = slot.artwork_width;
+                out_snapshot->active_height = slot.artwork_height;
+            } else {
+                out_snapshot->active_picture_key = slot.fallback_picture_key;
+                fallback_key = slot.fallback_picture_key;
+                need_fallback_lookup = (fallback_key != 0u);
+            }
+            std::memcpy(out_snapshot->title, slot.title.data(), sizeof(out_snapshot->title));
+            std::memcpy(out_snapshot->artist, slot.artist.data(), sizeof(out_snapshot->artist));
+            break;
+        }
+    }
+    if (!out_snapshot->active)
+        return VISE_ERR_NOT_FOUND;
+
+    if (need_fallback_lookup) {
+        uint64_t found_key = 0u;
+        uint32_t found_hash = 0u;
+        uint32_t found_w = 0u;
+        uint32_t found_h = 0u;
+        if (find_picture_by_key(runtime, fallback_key, found_key, found_hash, found_w, found_h)) {
+            out_snapshot->active_picture_key = found_key;
+            out_snapshot->active_texture_hash = found_hash;
+            out_snapshot->active_width = found_w;
+            out_snapshot->active_height = found_h;
+        }
+    }
+    return VISE_OK;
+}
+
+// ---------------------------------------------------------------------------
 // Pause menu rows and Settings rows (layout-source / native rows paths).
 // ---------------------------------------------------------------------------
 
@@ -8658,6 +9005,7 @@ uint64_t phone_lifecycle_on_home_register(GameUiRuntime& runtime, uint64_t home)
         phone_lifecycle_clear_overlay_locked(lc);
         phone_lifecycle_clear_focus_locked(lc);
         ++lc.home_change_generation;
+        runtime.radio_display_view_generation.fetch_add(1u, std::memory_order_acq_rel);
     }
     return previous;
 }
@@ -8673,6 +9021,7 @@ void phone_lifecycle_on_home_unregister(GameUiRuntime& runtime) noexcept
     phone_lifecycle_clear_overlay_locked(lc);
     phone_lifecycle_clear_focus_locked(lc);
     ++lc.home_change_generation;
+    runtime.radio_display_view_generation.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 // Save loading can destroy Home without UnregisterObject. Never walk that old
@@ -8695,6 +9044,7 @@ void phone_sync_save_session(GameUiRuntime& runtime) noexcept
     phone_lifecycle_clear_overlay_locked(runtime.phone_lifecycle);
     phone_lifecycle_clear_focus_locked(runtime.phone_lifecycle);
     ++runtime.phone_lifecycle.home_change_generation;
+    runtime.radio_display_view_generation.fetch_add(1u, std::memory_order_acq_rel);
     runtime.phone_nav_paused.store(false, std::memory_order_release);
     runtime.phone_nav_paused_home.store(0u, std::memory_order_release);
     runtime.phone_nav_paused_app.store(0u, std::memory_order_release);
@@ -22926,6 +23276,39 @@ void override_store_thunk(void* user)
     }
 }
 
+enum class RadioDisplayPictureMatch : uint8_t { none, ready, fallback };
+
+RadioDisplayPictureMatch find_radio_display_picture(
+    GameUiRuntime& runtime,
+    uint64_t key,
+    uint64_t& picture,
+    uint32_t& hash,
+    uint32_t& width,
+    uint32_t& height,
+    uint64_t& fallback_key) noexcept
+{
+    if (key == 0u)
+        return RadioDisplayPictureMatch::none;
+    std::lock_guard<std::mutex> guard(runtime.radio_display_mutex);
+    for (const auto& slot : runtime.radio_displays) {
+        if (!slot.active)
+            continue;
+        if (slot.artwork_ready && slot.artwork_picture_key != 0u &&
+            (key == slot.tile_asset_key || key == slot.artwork_picture_key)) {
+            picture = slot.artwork_picture_key;
+            hash = slot.artwork_texture_hash;
+            width = slot.artwork_width;
+            height = slot.artwork_height;
+            return RadioDisplayPictureMatch::ready;
+        }
+        if (slot.tile_asset_key != 0u && key == slot.tile_asset_key) {
+            fallback_key = slot.fallback_picture_key;
+            return RadioDisplayPictureMatch::fallback;
+        }
+    }
+    return RadioDisplayPictureMatch::none;
+}
+
 bool find_override_picture(
     GameUiRuntime* runtime, uint64_t key, uint64_t& picture, uint32_t& hash,
     uint32_t& width, uint32_t& height) noexcept
@@ -22935,9 +23318,26 @@ bool find_override_picture(
     // A per-side cap of 512 left those keys unresolved, so the phone drew grey.
     constexpr uint64_t wallpaper = 0xC58E8A5D46542B25ull;
     constexpr uint64_t blurred_wallpaper = 0x54F160E4511CF7A3ull;
-    return runtime && runtime->picture_override.load(std::memory_order_acquire) &&
-           key != wallpaper && key != blurred_wallpaper &&
-           find_picture_by_key(*runtime, key, picture, hash, width, height) &&
+    if (!runtime || !runtime->picture_override.load(std::memory_order_acquire) ||
+        key == wallpaper || key == blurred_wallpaper)
+        return false;
+
+    uint64_t fallback_key = 0u;
+    const auto radio_match =
+        find_radio_display_picture(*runtime, key, picture, hash, width, height, fallback_key);
+    if (radio_match == RadioDisplayPictureMatch::ready) {
+        return width > 0u && height > 0u && width <= picture_override_max_side &&
+               height <= picture_override_max_side;
+    }
+    if (radio_match == RadioDisplayPictureMatch::fallback) {
+        if (fallback_key == 0u)
+            return false;
+        return find_picture_by_key(*runtime, fallback_key, picture, hash, width, height) &&
+               width > 0u && height > 0u && width <= picture_override_max_side &&
+               height <= picture_override_max_side;
+    }
+
+    return find_picture_by_key(*runtime, key, picture, hash, width, height) &&
            width > 0u && height > 0u && width <= picture_override_max_side &&
            height <= picture_override_max_side;
 }
@@ -28057,6 +28457,15 @@ GameUiRuntime::~GameUiRuntime() noexcept
     opened_poller_stop.store(true, std::memory_order_release);
     if (opened_poller.joinable())
         opened_poller.detach();
+    for (auto& slot : radio_displays) {
+        if (!slot.active)
+            continue;
+        if (slot.title_label_hash != 0u)
+            (void)TextHook::instance().clear(slot.title_label_hash);
+        if (slot.artist_label_hash != 0u)
+            (void)TextHook::instance().clear(slot.artist_label_hash);
+        slot.active = false;
+    }
 }
 
 void game_ui_set_phone_key_source(GameUiPhoneKeyFn fn) noexcept
@@ -28912,6 +29321,12 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.on_settings_page_closed = &api_on_settings_page_closed;
     api.on_save_loaded = &api_on_save_loaded;
     api.off_save_loaded = &api_off_save_loaded;
+    api.radio_display_bind = &api_radio_display_bind;
+    api.radio_display_unbind = &api_radio_display_unbind;
+    api.radio_display_set_track = &api_radio_display_set_track;
+    api.radio_display_set_artwork = &api_radio_display_set_artwork;
+    api.radio_display_advance_view = &api_radio_display_advance_view;
+    api.radio_display_snapshot = &api_radio_display_snapshot;
     api.settings_section_add = &api_settings_section_add;
     api.settings_section_remove = &api_settings_section_remove;
     api.settings_row_add = &api_settings_row_add;

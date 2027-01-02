@@ -266,11 +266,175 @@ void test_game_ui_boundary()
     CHECK(station.icon_key == 1u && icon.texture_hash == 11u);
     game_ui_text_reset();
 }
+
+void test_radio_display_provider()
+{
+    game_ui_text_reset();
+    auto runtime = std::make_unique<GameUiRuntime>();
+    runtime->thread_ready = []() noexcept { return true; };
+    runtime->picture_ready = true;
+    game_ui_set_override_ready(*runtime, true);
+    const auto* api = make_game_ui_api(*runtime);
+    CHECK(api->radio_display_bind && api->radio_display_unbind &&
+          api->radio_display_set_track && api->radio_display_set_artwork &&
+          api->radio_display_advance_view && api->radio_display_snapshot);
+
+    // Saturate EVERY shared phone/HUD picture slot. Per-station radio artwork
+    // must still bind and resolve using zero shared picture slots.
+    auto& pictures = runtime->pictures;
+    for (std::size_t i = 0; i < pictures.size(); ++i) {
+        pictures[i].key = 100u + i;
+        pictures[i].texture_hash = static_cast<uint32_t>(500u + i);
+        pictures[i].width = 128u;
+        pictures[i].height = 128u;
+    }
+
+    constexpr uint32_t kStationHash = 0xB3773B01u;
+    constexpr uint32_t kTitleHash = 0xB3773B10u;
+    constexpr uint32_t kArtistHash = 0xB3773B11u;
+    constexpr uint64_t kTileAssetKey = 0xCAFEBABE00000001ull;
+    constexpr uint64_t kFallbackKey = 100u; // existing shared picture slot
+    constexpr uint64_t kPrivateArtKey = 0xDEADBEEF00000077ull;
+
+    vise_gameui_radio_display_desc_v1 desc{};
+    desc.size = sizeof(desc);
+    desc.version = 1u;
+    desc.station_hash = kStationHash;
+    desc.title_label_hash = kTitleHash;
+    desc.artist_label_hash = kArtistHash;
+    desc.tile_asset_key = kTileAssetKey;
+    desc.fallback_picture_key = kFallbackKey;
+
+    vise_handle_t binding{};
+    uint64_t view = 0u;
+    CHECK(api->radio_display_bind(api->ctx, &desc, &binding, &view) == VISE_OK);
+    CHECK(binding.id != 0u && binding.generation != 0u && view != 0u);
+
+    // Duplicate station_hash or tile_asset_key must be rejected.
+    vise_handle_t dup{};
+    CHECK(api->radio_display_bind(api->ctx, &desc, &dup, nullptr) == VISE_ERR_ALREADY_REGISTERED);
+
+    // Before private art is ready, tile_asset_key resolves to fallback (128x128).
+    struct FakePictureRef { uint64_t pad; uint64_t key; };
+    FakePictureRef tile_ref{0u, kTileAssetKey};
+    float dims[2] = {0.0f, 0.0f};
+    CHECK(game_ui_picture_ready(&tile_ref) == 1u);
+    game_ui_picture_size(dims, kTileAssetKey);
+    CHECK(dims[0] == 128.0f && dims[1] == 128.0f);
+
+    // Queue rev 1 (uploading), supersede with rev 2 (uploading), reject late rev 1 completion.
+    vise_gameui_radio_artwork_v1 art{};
+    art.size = sizeof(art);
+    art.version = 1u;
+    art.view = view;
+    art.revision = 1u;
+    art.picture_key = kPrivateArtKey;
+    art.texture_hash = 0x9911u;
+    art.width = 256u;
+    art.height = 256u;
+    art.ready = 0u;
+    CHECK(api->radio_display_set_artwork(api->ctx, binding, &art) == VISE_OK);
+    art.revision = 2u;
+    CHECK(api->radio_display_set_artwork(api->ctx, binding, &art) == VISE_OK);
+
+    // Superseded completion for rev 1 must fail and keep fallback active.
+    art.revision = 1u;
+    art.ready = 1u;
+    CHECK(api->radio_display_set_artwork(api->ctx, binding, &art) == VISE_ERR_UNAVAILABLE);
+    game_ui_picture_size(dims, kTileAssetKey);
+    CHECK(dims[0] == 128.0f && dims[1] == 128.0f);
+
+    // Completing rev 2 switches tile_asset_key immediately to 256x256 private art.
+    art.revision = 2u;
+    art.ready = 1u;
+    CHECK(api->radio_display_set_artwork(api->ctx, binding, &art) == VISE_OK);
+    CHECK(game_ui_picture_ready(&tile_ref) == 1u);
+    game_ui_picture_size(dims, kTileAssetKey);
+    CHECK(dims[0] == 256.0f && dims[1] == 256.0f);
+
+    // Shared phone/HUD picture table must remain 100% untouched.
+    for (std::size_t i = 0; i < pictures.size(); ++i)
+        CHECK(pictures[i].key == 100u + i && pictures[i].width == 128u);
+
+    // Atomic synchronized (title, artist) updates + TextHook serving.
+    vise_gameui_radio_track_v1 tr{};
+    tr.size = sizeof(tr);
+    tr.version = 1u;
+    tr.view = view;
+    tr.revision = 1u;
+    tr.title = "Midnight Drive";
+    tr.artist = "Synth Wave";
+    CHECK(api->radio_display_set_track(api->ctx, binding, &tr) == VISE_OK);
+    CHECK(game_ui_text_lookup_entry(kTitleHash) != nullptr);
+    CHECK(game_ui_text_lookup_entry(kArtistHash) != nullptr);
+
+    // Stale revision rejected; malformed text rejected without partial leak.
+    CHECK(api->radio_display_set_track(api->ctx, binding, &tr) == VISE_ERR_UNAVAILABLE);
+    tr.revision = 2u;
+    tr.title = "Valid Title";
+    tr.artist = "Bad\nArtist";
+    CHECK(api->radio_display_set_track(api->ctx, binding, &tr) == VISE_ERR_INVALID_ARG);
+
+    vise_gameui_radio_display_snapshot_v1 snap{};
+    snap.size = sizeof(snap);
+    CHECK(api->radio_display_snapshot(api->ctx, kStationHash, &snap) == VISE_OK);
+    CHECK(snap.active == 1u && snap.track_revision == 1u && snap.artwork_ready == 1u &&
+          snap.artwork_revision == 2u && snap.active_picture_key == kPrivateArtKey);
+    CHECK(std::string_view(snap.title) == "Midnight Drive");
+    CHECK(std::string_view(snap.artist) == "Synth Wave");
+
+    // A -> B -> A transition.
+    tr.revision = 2u;
+    tr.title = "Neon Coast";
+    tr.artist = "Palm Boys";
+    CHECK(api->radio_display_set_track(api->ctx, binding, &tr) == VISE_OK);
+    tr.revision = 3u;
+    tr.title = "Midnight Drive";
+    tr.artist = "Synth Wave";
+    CHECK(api->radio_display_set_track(api->ctx, binding, &tr) == VISE_OK);
+
+    // Clearing title atomically clears BOTH title and artist and TextHook entries.
+    tr.revision = 4u;
+    tr.title = "";
+    tr.artist = "MustBeCleared";
+    CHECK(api->radio_display_set_track(api->ctx, binding, &tr) == VISE_OK);
+    CHECK(game_ui_text_lookup_entry(kTitleHash) == nullptr);
+    CHECK(game_ui_text_lookup_entry(kArtistHash) == nullptr);
+    CHECK(api->radio_display_snapshot(api->ctx, kStationHash, &snap) == VISE_OK);
+    CHECK(snap.title[0] == '\0' && snap.artist[0] == '\0' && snap.track_revision == 4u);
+
+    // Global UI transition (e.g. phone open/close or wheel close/reopen) invalidates old view.
+    uint64_t global_view = 0u;
+    CHECK(api->radio_display_advance_view(api->ctx, vise_handle_t{0u, 0u}, &global_view) == VISE_OK);
+    CHECK(global_view != 0u);
+    tr.revision = 5u;
+    tr.title = "Stale View Track";
+    tr.artist = "Old";
+    CHECK(api->radio_display_set_track(api->ctx, binding, &tr) == VISE_ERR_UNAVAILABLE);
+
+    // Re-syncing view from snapshot allows publishing on the new view cleanly.
+    CHECK(api->radio_display_snapshot(api->ctx, kStationHash, &snap) == VISE_OK);
+    CHECK(snap.view != view);
+    tr.view = snap.view;
+    tr.title = "Fresh Track";
+    tr.artist = "Fresh Artist";
+    CHECK(api->radio_display_set_track(api->ctx, binding, &tr) == VISE_OK);
+
+    // Unbind clears TextHook, stops serving private artwork, and invalidates handle.
+    CHECK(api->radio_display_unbind(api->ctx, binding) == VISE_OK);
+    CHECK(api->radio_display_unbind(api->ctx, binding) == VISE_ERR_NOT_FOUND);
+    CHECK(game_ui_text_lookup_entry(kTitleHash) == nullptr);
+    CHECK(game_ui_text_lookup_entry(kArtistHash) == nullptr);
+    CHECK(api->radio_display_snapshot(api->ctx, kStationHash, &snap) == VISE_ERR_NOT_FOUND);
+    CHECK(game_ui_picture_ready(&tile_ref) == 0u);
+    game_ui_text_reset();
+}
 } // namespace
 
 int main()
 {
     test_final_read();
     test_game_ui_boundary();
+    test_radio_display_provider();
     return 0;
 }
