@@ -2497,6 +2497,7 @@ vise_status_t VISE_CALL Core::Plugin::host_info(void* ctx, vise_host_info_v1* ou
     out_info->reserved = 0u;
     out_info->version = view_of(info.version);
     out_info->runner_root = view_of(info.runner_root);
+    out_info->game_dir = view_of(info.game_dir);
     out_info->config_file = view_of(info.config_file);
     out_info->plugins_dir = view_of(info.plugins_dir);
     out_info->scripts_dir = view_of(info.scripts_dir);

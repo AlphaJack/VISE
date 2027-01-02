@@ -1270,8 +1270,12 @@ private:
                 auto manifest = vise::core::read_bundle_manifest(root_path / "vise-bundle.json");
                 vise::core::HostInfo host_info;
                 host_info.version = std::move(manifest.version);
+#ifdef VISE_RELEASE_VERSION
+                host_info.version = VISE_RELEASE_VERSION; // The release this core was built as.
+#endif
                 host_info.features = std::move(manifest.features);
                 host_info.runner_root = vise::core::host_folder_utf8(root_path);
+                host_info.game_dir = vise::core::host_folder_utf8(vise::core::title_dir_from_env());
                 host_info.config_file = vise::core::host_folder_utf8(root_path / "vise.ini");
                 host_info.plugins_dir =
                     vise::core::host_folder_utf8(root_path / utf8_to_path(config.plugins_dir));

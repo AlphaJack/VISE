@@ -43,8 +43,8 @@ _Static_assert(offsetof(vise_host_api_v1, register_hook) == 216, "x64 ABI 1.6 re
 _Static_assert(offsetof(vise_host_api_v1, unregister_hook) == 224, "x64 ABI 1.6 unregister_hook offset");
 _Static_assert(offsetof(vise_host_api_v1, read_log) == 232, "x64 ABI 1.7 read_log offset");
 _Static_assert(offsetof(vise_host_api_v1, host_info) == 240, "x64 ABI 1.12 host_info offset");
-_Static_assert(sizeof(vise_host_info_v1) == 152, "x64 host info layout");
-_Static_assert(offsetof(vise_host_info_v1, features) == 136, "x64 host info feature list offset");
+_Static_assert(sizeof(vise_host_info_v1) == 168, "x64 host info layout");
+_Static_assert(offsetof(vise_host_info_v1, features) == 152, "x64 host info feature list offset");
 _Static_assert(sizeof(vise_plugin_info_v1) == 56, "x64 plugin info layout");
 _Static_assert(offsetof(vise_anim_pose_override_v1, scale_x) == 56, "pose scale follows ttl_ms");
 _Static_assert(sizeof(vise_anim_pose_override_v1) == 72, "x64 pose override with scale");

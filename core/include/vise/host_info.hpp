@@ -4,6 +4,8 @@
 // version and the feature list of the installed vise-bundle.json.
 
 #include <cstddef>
+#include <cstdlib>
+#include <system_error>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -16,6 +18,7 @@ namespace vise::core {
 struct HostInfo {
     std::string version;
     std::string runner_root;
+    std::string game_dir;
     std::string config_file;
     std::string plugins_dir;
     std::string scripts_dir;
@@ -158,6 +161,23 @@ inline BundleManifest read_bundle_manifest(const std::filesystem::path& file)
         raw.append(buffer, static_cast<std::size_t>(in.gcount()));
     }
     return parse_bundle_manifest(raw);
+}
+
+// Whether folder is the title's folder, as vise-vfs and vise-textures accept it: it has data/ttdb.
+inline bool has_title_data(const std::filesystem::path& folder)
+{
+    std::error_code ec;
+    return folder.is_absolute() && std::filesystem::is_directory(folder / "data" / "ttdb", ec) && !ec;
+}
+
+// The title's folder from VISE_GAME_DIR, as vise-vfs finds it outside Windows; empty when it is not one.
+inline std::filesystem::path title_dir_from_env()
+{
+    const char* env = std::getenv("VISE_GAME_DIR");
+    if (env == nullptr || env[0] == '\0')
+        return {};
+    std::filesystem::path dir(env);
+    return has_title_data(dir) ? dir : std::filesystem::path{};
 }
 
 // UTF-8 form of an absolute folder without a trailing separator.

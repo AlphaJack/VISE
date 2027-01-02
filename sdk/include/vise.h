@@ -406,7 +406,10 @@ typedef struct vise_target_image_info_v1 {
 /* Where this VISE keeps its files, its version and its feature list
  * (ABI 1.12, "host_info" capability), as the host itself uses them.
  *
- * Every view is UTF-8, not NUL-terminated, and stays valid for the life of
+ * version is the release the host was built as. game_dir is found as
+ * vise-vfs and vise-textures find it: on Windows the runner's search
+ * (VISE_GAME_DIR, the game's folder, game-dir.txt, launcher settings), on
+ * Linux VISE_GAME_DIR. Every view is UTF-8, not NUL-terminated, and stays valid for the life of
  * the host session. Folder views are absolute paths without a trailing
  * separator. A view the host does not know is empty (data NULL, len 0).
  * features points at feature_count views, the "features" of the installed
@@ -416,6 +419,7 @@ typedef struct vise_host_info_v1 {
     uint32_t reserved;              /* Must be 0 */
     vise_str_view_t version;        /* VISE release, such as "1.3.0" */
     vise_str_view_t runner_root;    /* Folder with vise.ini and vise.log */
+    vise_str_view_t game_dir;       /* The title's folder (with data/ttdb), as VISE's plugins find it */
     vise_str_view_t config_file;    /* vise.ini the host read its settings from */
     vise_str_view_t plugins_dir;    /* Native plugins (plugins_dir in vise.ini) */
     vise_str_view_t scripts_dir;    /* Luau scripts (scripts_dir in vise.ini) */

@@ -109,6 +109,7 @@
 #endif
 #include <windows.h>
 #include <malloc.h>
+#include "../../plugins/runner_paths.hpp"
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 #  include <imgui.h>
 #endif
@@ -11526,7 +11527,27 @@ private:
                     host_info.version = bundle_manifest_.version;
                     host_info.features = bundle_manifest_.features;
                 }
+#ifdef VISE_RELEASE_VERSION
+                host_info.version = VISE_RELEASE_VERSION; // The release this core was built as.
+#endif
                 host_info.runner_root = vise::core::host_folder_utf8(root_path);
+                {
+                    // The title's folder as vise-vfs and vise-textures find it.
+                    wchar_t exe[MAX_PATH * 4u]{};
+                    const DWORD exe_len =
+                        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+                    const std::filesystem::path exe_dir =
+                        (exe_len == 0u || exe_len >= std::size(exe))
+                            ? std::filesystem::path{}
+                            : std::filesystem::path(exe).parent_path();
+                    std::string tried;
+                    const auto title_dir = vise::launcher::find_game_root(
+                        root_path, exe_dir,
+                        [](const std::filesystem::path& dir) { return vise::core::has_title_data(dir); },
+                        tried);
+                    if (vise::core::has_title_data(title_dir))
+                        host_info.game_dir = vise::core::host_folder_utf8(title_dir);
+                }
                 host_info.config_file = vise::core::host_folder_utf8(root_path / L"vise.ini");
                 host_info.plugins_dir =
                     vise::core::host_folder_utf8(root_path / utf8_to_path(config.plugins_dir));

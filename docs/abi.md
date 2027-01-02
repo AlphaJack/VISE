@@ -145,8 +145,9 @@ ABI 1.12 appends `host_info` directly after `read_log` on `vise_host_api_v1` (`"
 
 | Field | Meaning |
 | --- | --- |
-| `version` | VISE release from the installed `vise-bundle.json`, such as `"1.3.0"` (empty when the file is missing) |
+| `version` | The VISE release the host was built as, such as `"1.3.0"` |
 | `runner_root` | The folder VISE started from: `vise.ini`, `vise.log` and `vise-bundle.json` live here |
+| `game_dir` | The title's folder (the one with `data/ttdb`), found as vise-vfs and vise-textures find it: on Windows `VISE_GAME_DIR`, `LARP_GAME_DIR` or `VICTORY_GAME_EXE`, the game's folder, the runner folder, `game-dir.txt` and the VODKA/Tequila launcher settings; on Linux `VISE_GAME_DIR`. Empty when none is found |
 | `config_file` | The `vise.ini` VISE read its settings from |
 | `plugins_dir`, `scripts_dir`, `profiles_dir` | The folders VISE uses, after `plugins_dir`, `scripts_dir` and `profiles_dir` in `vise.ini` |
 | `packages_dir` | The package root VISE scans for `packages/<id>/` (on Windows beside the scripts folder, see [launcher integration](launcher-integration.md)) |

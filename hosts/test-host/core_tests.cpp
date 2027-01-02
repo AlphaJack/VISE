@@ -3227,6 +3227,7 @@ bool abi_112_host_info()
         vise::core::HostInfo set;
         set.version = "1.3.0";
         set.runner_root = "/games/runner";
+        set.game_dir = "/games/title";
         set.config_file = "/games/runner/vise.ini";
         set.plugins_dir = "/games/runner/plugins";
         set.scripts_dir = "/games/runner/scripts";
@@ -3251,6 +3252,7 @@ bool abi_112_host_info()
         vise_host_info_v1 info{};
         CHECK(api.host_info(&info) == VISE_OK); // size 0 is filled in by the wrapper
         CHECK(info_text(info.runner_root) == "/games/runner");
+        CHECK(info_text(info.game_dir) == "/games/title");
         CHECK(info_text(info.config_file) == "/games/runner/vise.ini");
         CHECK(info_text(info.plugins_dir) == "/games/runner/plugins");
         CHECK(info_text(info.scripts_dir) == "/games/runner/scripts");
@@ -3286,6 +3288,7 @@ bool abi_112_host_info()
         info.size = sizeof(info);
         CHECK(vise::Host(first_api).host_info(&info) == VISE_OK);
         CHECK(info.version.data == nullptr && info.version.len == 0u);
+        CHECK(info.game_dir.data == nullptr && info.game_dir.len == 0u);
         CHECK(info.features == nullptr && info.feature_count == 0u);
         CHECK(info_text(info.runner_root) == "/r");
     }
