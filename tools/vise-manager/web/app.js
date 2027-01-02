@@ -79,6 +79,7 @@
       } else {
         renderMods();
         if (state.modsFilter === "patches") renderPresets();
+        else if (state.modsFilter === "conflicts") renderConflicts();
       }
     } else if (state.page === "profiles") {
       renderLibraryPreservingDraft();
@@ -182,6 +183,8 @@
     hubSearchTimer: null,
     presets: { presets: [], conflicts: [] },
     conflictsExpanded: false,
+    conflicts: { counts: {}, conflicts: [], limits: null },
+    conflictsKind: "all",
     config: null,
     configSubtab: "guided",
     guidedDraft: {},
@@ -261,8 +264,8 @@
       .replace(/"/g, "&quot;");
   }
 
-  function showToast(message, tone = "info") {
-    if (state.page === "profiles" && tone === "success") {
+  function showToast(message, tone = "info", action = null) {
+    if (state.page === "profiles" && tone === "success" && !action) {
       const status = $("#library-status");
       status.textContent = message;
       clearTimeout(state.libraryStatusTimer);
@@ -272,9 +275,22 @@
     const stack = $("#toast-stack");
     const el = document.createElement("div");
     el.className = `toast ${tone}`;
-    el.textContent = message;
+    const span = document.createElement("span");
+    span.textContent = message;
+    el.appendChild(span);
+    if (action && action.label && typeof action.onClick === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action";
+      btn.textContent = action.label;
+      btn.onclick = () => {
+        action.onClick();
+        el.remove();
+      };
+      el.appendChild(btn);
+    }
     stack.appendChild(el);
-    const duration = tone === "error" ? 5500 : 3200;
+    const duration = tone === "error" ? 5500 : action ? 6500 : 3200;
     setTimeout(() => {
       el.style.opacity = "0";
       el.style.transition = "opacity 180ms ease";
@@ -427,7 +443,13 @@
     }
     paintHubBadge();
     applyModsView(false);
-    $("#dot-conflicts").hidden = !(data.conflict_count > 0);
+    const conflictCount = Number(data.conflict_count || 0);
+    $("#dot-conflicts").hidden = !(conflictCount > 0);
+    const supConflicts = $("#sup-mod-conflicts");
+    if (supConflicts) {
+      supConflicts.textContent = String(conflictCount);
+      supConflicts.hidden = conflictCount < 1;
+    }
     $("#dot-dirty").hidden = !state.configDirty;
 
     // Activity & HUD status
@@ -564,6 +586,9 @@
       }
       if (state.modsFilter === "patches") {
         return [view, ...$$("#patch-panel .preset-tile, #conflict-toggle, #btn-open-presets-folder")].filter(isVisibleFocusable);
+      }
+      if (state.modsFilter === "conflicts") {
+        return [view, ...$$("#conflicts-panel button")].filter(isVisibleFocusable);
       }
       return [
         view,
@@ -747,7 +772,7 @@
       if (needsUpdate) runUpdate(active.id, false);
       else showReleaseNotes();
     } else if (state.page === "mods" && state.modsView === "installed") {
-      const order = ["all", "user", "script", "assets", "core", "patches"];
+      const order = ["all", "user", "script", "assets", "core", "patches", "conflicts"];
       const next = order[(order.indexOf(state.modsFilter) + 1) % order.length];
       const btn = document.querySelector(`#mods-filter .sub-tab[data-filter="${next}"]`);
       if (btn) btn.click();
@@ -992,10 +1017,26 @@
 
     const { line1, line2 } = splitHeroTitle(active);
     const launcherClean = String(active.launcher || "").replace(/\s+native$/i, "");
-    const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, t("play.launcher_tag", { launcher: launcherClean })];
-    if (active.is_native_mode) kickerParts.push(t("play.native_build"));
+    const profileLabel = active.profile_name || launcherClean;
+    const kickerParts = [`GTA VI ${active.target_build || "1.0.2.1"}`, t("play.launcher_tag", { launcher: profileLabel })];
+    if (active.profile_variant && active.profile_variant !== "Standard") {
+      kickerParts.push(active.profile_variant);
+    } else if (active.is_native_mode) {
+      kickerParts.push(t("play.native_build"));
+    }
     if (active.is_default) kickerParts.push(t("common.default"));
     if (active.is_custom && launcherClean !== "Custom") kickerParts.push(t("play.added_manually"));
+
+    const healthStatus = data.health_status || "healthy";
+    const healthSum = data.health_summary || {};
+    const healthTone = healthStatus === "error" ? "error" : healthStatus === "warning" ? "warn" : "ok";
+    const healthBadgeText =
+      healthStatus === "error"
+        ? t("play.health_error", { count: healthSum.error || 1 })
+        : healthStatus === "warning"
+        ? t("play.health_warning", { count: healthSum.warn || 1 })
+        : t("play.health_healthy");
+    const prelaunchConflicts = Number(data.conflict_count || 0);
 
     const needsUpdate = !active.installed || active.needs_update;
     const isRepair = Boolean(active.installed && active.needs_update && rel && active.version === rel.version);
@@ -1070,6 +1111,7 @@
       ${active.is_script_hook ? `<div class="hero-note">${hookNoteHtml}</div>` : ""}
 
       ${!active.is_script_hook && !data.game_dir_valid ? `<div class="hero-warning">${esc(t("play.game_dir_missing"))}</div>` : ""}
+      ${prelaunchConflicts > 0 ? `<button type="button" class="hero-warning hero-warning-btn" id="hero-conflicts-btn">${esc(t("play.prelaunch_conflicts_banner", { count: prelaunchConflicts }))}</button>` : ""}
 
       <div class="hero-cta-row">${ctaButtons}</div>
       <div class="sub-tabs view-switch" id="launch-mode" role="group" aria-label="${esc(t("play.launch_mode_aria"))}" hidden></div>
@@ -1082,6 +1124,10 @@
             <span class="geo-track"></span>
           </span>
         </label>`}
+        <button type="button" class="hero-util-link hero-health-pill" id="hero-health-btn">
+          <span class="status-dot ${healthTone}"></span>
+          <span>${esc(t("play.runner_health"))}: ${esc(healthBadgeText)}</span>
+        </button>
         ${!active.is_script_hook ? `<button type="button" class="hero-util-link" id="hero-game" title="${esc(data.game_dir_valid ? t("play.game_folder_title_set", { path: data.game_dir }) : t("play.game_folder_title_unset"))}">${esc(data.game_dir_valid ? t("play.game_folder") : t("play.set_game_folder"))}</button>` : ""}
         <button type="button" class="hero-util-link" id="hero-notes-btn" ${!rel ? "disabled" : ""}>${esc(t("play.release_notes"))}</button>
         <button type="button" class="hero-util-link" id="hero-reinstall-btn" ${!active.installed || data.busy ? "disabled" : ""}>${esc(t("play.reinstall"))}</button>
@@ -1142,6 +1188,16 @@
         if (active.hook_dll_path) callApi("reveal_file", active.hook_dll_path);
       };
     }
+    const healthBtn = $("#hero-health-btn");
+    if (healthBtn) healthBtn.onclick = openRunnerHealthModal;
+    const heroConflictsBtn = $("#hero-conflicts-btn");
+    if (heroConflictsBtn) {
+      heroConflictsBtn.onclick = async () => {
+        state.modsFilter = "conflicts";
+        $$("#mods-filter .sub-tab").forEach((b) => b.classList.toggle("active", b.dataset.filter === "conflicts"));
+        await switchPage("mods");
+      };
+    }
     $("#hero-notes-btn").onclick = showReleaseNotes;
     $("#hero-reinstall-btn").onclick = () => runUpdate(active.id, true);
     $("#hero-uninstall-btn").onclick = () => confirmUninstall(active);
@@ -1161,7 +1217,7 @@
           <div style="display:flex;align-items:center"><button type="button" style="flex:1;min-width:0" class="install-item ${isSel ? "selected" : ""}" data-select-runner="${esc(inst.id)}" role="option" aria-selected="${isSel}">
             <div class="inst-left">
               <div class="inst-name">${esc(inst.title)}</div>
-              <div class="inst-launcher">${esc(inst.launcher)}${inst.is_default ? ` · ${esc(t("common.default"))}` : ""}</div>
+              <div class="inst-launcher">${esc(inst.profile_name || inst.launcher)}${inst.profile_variant && inst.profile_variant !== "Standard" ? ` · ${esc(inst.profile_variant)}` : ""}${inst.is_default ? ` · ${esc(t("common.default"))}` : ""}</div>
             </div>
             <div class="inst-right">
               <span class="inst-ver ${verCls}">${esc(verLabel)}</span>
@@ -1188,7 +1244,7 @@
       <button type="button" class="qstat" data-jump="mods" data-mod-filter="assets">
         <strong>${assets}</strong><span>${esc(t("play.stat_assets"))}</span>
       </button>
-      <button type="button" class="qstat" data-jump="mods" data-mod-filter="patches">
+      <button type="button" class="qstat" data-jump="mods" data-mod-filter="conflicts">
         <strong class="${conflicts > 0 ? "warn" : ""}">${conflicts}</strong><span>${esc(t("play.stat_conflicts"))}</span>
       </button>
     `;
@@ -1201,6 +1257,7 @@
   async function loadMods() {
     renderMods();
     if (state.modsFilter === "patches") return loadPresets();
+    if (state.modsFilter === "conflicts") return loadConflicts();
     const res = await callApi("get_mods");
     if (res.ok) {
       state.mods = {
@@ -1222,6 +1279,8 @@
     patch: "PATCH",
     script: "LUAU",
     plugin: "ASI",
+    label: "LABEL",
+    modshop: "MODSHOP",
     asset: "ASSET",
   };
 
@@ -1393,6 +1452,8 @@
       "stream",
       "patches",
       "overrides",
+      "labels",
+      "modshop",
       "assets",
     ];
     const parts = [];
@@ -1520,6 +1581,7 @@
               <div class="mod-title-line">
                 <span class="mod-name">${esc(item.name)}</span>
                 ${versionTag ? `<span class="mod-core-mark">${esc(versionTag)}</span>` : ""}
+                ${contents.core_over_cap || contents.asset_over_cap ? `<span class="mod-warn-tag is-error" title="${esc(contents.cap_warning || t("mods.over_cap"))}">${esc(t("mods.over_cap"))}</span>` : ""}
                 ${undeclaredCount > 0 ? `<span class="mod-warn-tag" title="${esc(t("mods.undeclared_count_title", { count: undeclaredCount }))}">${esc(t("mods.undeclared_count", { count: undeclaredCount }))}</span>` : ""}
               </div>
               <div class="mod-sub-summary">${esc(formatPackageSummary(contents))}</div>
@@ -2090,10 +2152,12 @@
   function renderMods() {
     const active = activeRunner();
     const patches = state.modsFilter === "patches";
+    const conflicts = state.modsFilter === "conflicts";
     $("#patch-panel").hidden = !patches;
-    $("#mod-list").hidden = patches;
-    $("#mods-foot").hidden = patches;
-    $("#mods-search").closest(".search-wrap").hidden = patches;
+    $("#conflicts-panel").hidden = !conflicts;
+    $("#mod-list").hidden = patches || conflicts;
+    $("#mods-foot").hidden = patches || conflicts;
+    $("#mods-search").closest(".search-wrap").hidden = patches || conflicts;
     const userPlugins = state.mods.plugins.filter((p) => !p.is_core);
     const corePlugins = state.mods.plugins.filter((p) => p.is_core);
     const scripts = state.mods.scripts;
@@ -2115,7 +2179,7 @@
       ? subParts.join("  ·  ")
       : t("mods.sub_select_install");
 
-    if (patches) return;
+    if (patches || conflicts) return;
 
     const q = state.modsQuery.trim().toLowerCase();
     const matchesFlat = (item) =>
@@ -2290,6 +2354,220 @@
           </div>`;
       })
       .join("");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mods: Pre-Launch Mod Conflict Detector & Cap Validation
+  // ---------------------------------------------------------------------------
+
+  async function loadConflicts() {
+    const res = await callApi("get_conflicts");
+    if (res.ok) {
+      state.conflicts = {
+        counts: res.counts || {},
+        conflicts: res.conflicts || [],
+        limits: res.limits || null,
+      };
+      renderConflicts();
+    }
+  }
+
+  function renderConflicts() {
+    const listEl = $("#conflicts-list");
+    const stripEl = $("#limits-strip");
+    if (!listEl || !stripEl) return;
+
+    const counts = state.conflicts.counts || {};
+    const allItems = state.conflicts.conflicts || [];
+    const limits = state.conflicts.limits;
+
+    // Update category filter tab counts
+    const countMap = {
+      all: counts.total || 0,
+      plugin: counts.plugins || 0,
+      override: counts.overrides || 0,
+      modshop: counts.modshop || 0,
+      label: counts.labels || 0,
+      patch: counts.patches || 0,
+    };
+    $$("#conflicts-kind-filter .sub-tab").forEach((btn) => {
+      const k = btn.dataset.ckind;
+      btn.classList.toggle("active", k === state.conflictsKind);
+      const base = t(`conflicts.filter_${k}`);
+      const n = countMap[k] || 0;
+      btn.textContent = n > 0 ? `${base} (${n})` : base;
+    });
+
+    // Render VISE 1.4.0 512 MiB package / 512 script cap status strip
+    if (limits) {
+      const scriptTone = limits.scripts_over_hard_cap
+        ? "is-error"
+        : limits.scripts_over_configured || limits.configured_over_hard_cap
+        ? "is-warn"
+        : "is-ok";
+      const overPkgs = limits.over_cap_packages || [];
+      const pkgTone = overPkgs.length > 0 ? "is-error" : "is-ok";
+      const pkgMsg = overPkgs.length > 0
+        ? t("conflicts.limits_packages_over", { count: overPkgs.length, names: overPkgs.join(", ") })
+        : t("conflicts.limits_packages_ok", { count: (limits.packages || []).length });
+      stripEl.innerHTML = `
+        <span class="limit-pill ${scriptTone}">${esc(t("conflicts.limits_scripts", { active: limits.active_script_count || 0, configured: limits.configured_max_scripts || 64, max: limits.max_scripts_cap || 512 }))}</span>
+        <span class="limit-pill ${pkgTone}">${esc(pkgMsg)}</span>
+      `;
+    } else {
+      stripEl.innerHTML = "";
+    }
+
+    const filtered = state.conflictsKind === "all"
+      ? allItems
+      : allItems.filter((c) => c.kind === state.conflictsKind);
+
+    if (!allItems.length) {
+      listEl.innerHTML = `<div class="empty-block"><strong>${esc(t("conflicts.empty_title"))}</strong>${esc(t("conflicts.empty_desc"))}</div>`;
+      return;
+    }
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="empty-block"><strong>${esc(t("conflicts.empty_filter_title"))}</strong>${esc(t("conflicts.empty_filter_desc"))}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((c) => {
+        const kindLbl = t(`conflicts.kind_${c.kind}`);
+        const isErr = c.severity === "error";
+        const contendersHtml = (c.contenders || [])
+          .map((ct) => {
+            const ord = ct.load_order != null ? `<span class="conflict-order">order ${ct.load_order}</span>` : "";
+            const preview = ct.value_preview ? `<span class="conflict-preview">${esc(ct.value_preview)}</span>` : "";
+            return `
+              <div class="conflict-contender ${ct.is_winner ? "is-winner" : ""}">
+                <span class="conflict-role ${ct.is_winner ? "is-winner" : ""}">${esc(t(ct.is_winner ? "conflicts.badge_winner" : "conflicts.badge_shadowed"))}</span>
+                <span class="conflict-src">${esc(ct.source)}</span>
+                ${ord}
+                <span class="conflict-path">${esc(ct.path)}</span>
+                ${preview}
+              </div>`;
+          })
+          .join("");
+        return `
+          <div class="conflict-card ${isErr ? "is-error" : "is-warn"}">
+            <div class="conflict-card-head">
+              <div class="conflict-card-key">
+                <span class="conflict-kind-badge kind-${esc(c.kind)}">${esc(kindLbl)}</span>
+                <code>${esc(c.key)}</code>
+              </div>
+              <div class="conflict-winner-pill">
+                <span>${esc(t("conflicts.winner_prefix"))}</span>
+                <strong>${esc(c.winner)}</strong>
+              </div>
+            </div>
+            <div class="conflict-rule">${esc(c.winner_rule)}</div>
+            <div class="conflict-contenders">${contendersHtml}</div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Runner Profile & Health View + One-Click Diagnostics Export
+  // ---------------------------------------------------------------------------
+
+  async function runDiagnosticsExport(format = "zip", quick = true) {
+    const res = await callApi("export_diagnostics", format, quick);
+    if (res.cancelled) return;
+    if (res.ok) {
+      const msg = quick
+        ? t("logs.exported_quick", { filename: res.filename, size: res.size_label || "" })
+        : t("logs.exported", { filename: res.filename });
+      showToast(msg, "success", res.path ? { label: t("common.open"), onClick: () => callApi("reveal_file", res.path) } : null);
+    } else {
+      showToast(res.error || t("profiles.export_failed"), "error");
+    }
+  }
+
+  async function openRunnerHealthModal() {
+    const active = activeRunner();
+    if (!active) return showToast(t("mods.select_on_play"), "warn");
+    openModal(t("health.title"), `<div class="empty-block"><strong>${esc(t("health.loading"))}</strong></div>`, [
+      { label: t("common.close"), cls: "btn-white", onClick: closeModal },
+    ]);
+    const token = state.modalToken;
+    const res = await callApi("get_runner_health", active.id);
+    if (state.modalToken !== token || $("#modal-backdrop").hidden) return;
+    if (!res.ok || !res.health) {
+      openModal(t("health.title"), `<p>${esc(res.error || t("health.load_failed"))}</p>`, [
+        { label: t("common.close"), cls: "btn-white", onClick: closeModal },
+      ]);
+      return;
+    }
+
+    const h = res.health;
+    const prof = h.profile || {};
+    const checks = h.checks || [];
+    const fg = prof.frame_gen_modules || [];
+    const notes = prof.notes || [];
+    const cc = h.conflict_counts || {};
+
+    const metaItems = [];
+    if (prof.config_file) {
+      metaItems.push(`<span><strong>${esc(t("health.profile_config"))}:</strong> <code>${esc(prof.config_file)}</code></span>`);
+    }
+    if (prof.data_dir) {
+      metaItems.push(`<span><strong>${esc(t("health.profile_data"))}:</strong> <code>${esc(prof.data_dir)}</code></span>`);
+    }
+    if (fg.length) {
+      metaItems.push(`<span><strong>${esc(t("health.profile_framegen"))}:</strong> <code>${esc(fg.join(", "))}</code></span>`);
+    }
+
+    const checksHtml = checks
+      .map((ch) => {
+        const tone = ch.status === "error" ? "error" : ch.status === "warn" ? "warn" : "ok";
+        return `
+          <div class="health-check-row is-${tone}">
+            <span class="status-dot ${tone}"></span>
+            <div class="health-check-body">
+              <div class="health-check-title">${esc(ch.title)}</div>
+              <div class="health-check-detail">${esc(ch.detail)}</div>
+              ${ch.fix ? `<div class="health-check-fix">${esc(ch.fix)}</div>` : ""}
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    const bodyHtml = `
+      <div class="health-profile-card">
+        <div class="health-profile-top">
+          <div>
+            <div class="health-profile-name">${esc(prof.name || active.launcher)}</div>
+            <div class="health-profile-sub">${esc(active.title)}</div>
+          </div>
+          <span class="health-variant-pill">${esc(prof.variant || "Standard")}</span>
+        </div>
+        ${metaItems.length ? `<div class="health-profile-meta">${metaItems.join("")}</div>` : ""}
+        ${notes.length ? `<ul class="health-notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+      </div>
+      <div class="health-section-head">${esc(t("health.checks_heading"))}</div>
+      <div class="health-checks-list">${checksHtml}</div>
+    `;
+
+    const buttons = [
+      { label: t("health.export_txt"), cls: "btn-outline", onClick: () => runDiagnosticsExport("txt", true) },
+      { label: t("health.export_zip"), cls: "btn-outline", onClick: () => runDiagnosticsExport("zip", true) },
+    ];
+    if ((cc.total || 0) > 0) {
+      buttons.push({
+        label: t("health.inspect_conflicts", { count: cc.total }),
+        cls: "btn-outline",
+        onClick: async () => {
+          closeModal();
+          state.modsFilter = "conflicts";
+          $$("#mods-filter .sub-tab").forEach((b) => b.classList.toggle("active", b.dataset.filter === "conflicts"));
+          await switchPage("mods");
+        },
+      });
+    }
+    buttons.push({ label: t("common.close"), cls: "btn-white", onClick: closeModal });
+    openModal(t("health.title"), bodyHtml, buttons);
   }
 
   // ---------------------------------------------------------------------------
@@ -3955,7 +4233,32 @@
       clearGamepadFocus();
       renderMods();
       if (state.modsFilter === "patches") loadPresets();
+      else if (state.modsFilter === "conflicts") loadConflicts();
     };
+    const cFilter = $("#conflicts-kind-filter");
+    if (cFilter) {
+      cFilter.onclick = (e) => {
+        const btn = e.target.closest("[data-ckind]");
+        if (!btn) return;
+        tickSound(500);
+        state.conflictsKind = btn.dataset.ckind;
+        renderConflicts();
+      };
+    }
+    const cRescan = $("#btn-rescan-conflicts");
+    if (cRescan) {
+      cRescan.onclick = async () => {
+        tickSound(540);
+        await loadConflicts();
+        const fresh = await callApi("get_state");
+        if (fresh && fresh.app) {
+          state.data = fresh;
+          renderGlobal();
+        }
+      };
+    }
+    const cExport = $("#btn-conflicts-export");
+    if (cExport) cExport.onclick = () => runDiagnosticsExport("zip", true);
     $("#hub-type").onchange = () => {
       if (state.hub.installedOnly) renderHubCatalog();
       else loadHubCatalog(1);
@@ -4147,12 +4450,11 @@
     };
     $("#logs-live-toggle").onchange = (e) => setLiveTail(e.target.checked);
     $("#btn-reload-logs").onclick = () => loadLogs();
-    $("#btn-export-bundle").onclick = async () => {
-      const res = await callApi("export_support_bundle");
-      if (res.cancelled) return;
-      if (res.ok) showToast(t("logs.exported", { filename: res.filename }), "success");
-      else showToast(res.error || t("profiles.export_failed"), "error");
-    };
+    $("#btn-export-bundle").onclick = () => runDiagnosticsExport("zip", false);
+    const quickDiagBtn = $("#btn-quick-diagnostics");
+    if (quickDiagBtn) quickDiagBtn.onclick = () => runDiagnosticsExport("zip", true);
+    const exportTxtBtn = $("#btn-export-txt");
+    if (exportTxtBtn) exportTxtBtn.onclick = () => runDiagnosticsExport("txt", true);
 
     // Full-window drag & drop
     const stage = $("#main-stage");

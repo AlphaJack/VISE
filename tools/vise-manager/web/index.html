@@ -156,6 +156,9 @@
               <button type="button" class="sub-tab" data-filter="assets" data-i18n="mods.filter_assets">Models &amp; Assets</button>
               <button type="button" class="sub-tab" data-filter="core" data-i18n="mods.filter_core">Core VISE</button>
               <button type="button" class="sub-tab" data-filter="patches" data-i18n="mods.filter_patches">Patches</button>
+              <button type="button" class="sub-tab" data-filter="conflicts">
+                <span data-i18n="mods.filter_conflicts">Conflicts</span><sup class="tab-sup warn" id="sup-mod-conflicts" hidden>0</sup>
+              </button>
             </div>
             <div class="mods-right-tools">
               <div class="search-wrap">
@@ -181,6 +184,24 @@
           </div>
 
           <div class="scroll-region" id="preset-groups"></div>
+          </div>
+          <div id="conflicts-panel" hidden>
+            <div class="conflicts-toolbar">
+              <div class="sub-tabs" id="conflicts-kind-filter">
+                <button type="button" class="sub-tab active" data-ckind="all" data-i18n="conflicts.filter_all">All</button>
+                <button type="button" class="sub-tab" data-ckind="plugin" data-i18n="conflicts.filter_plugin">Plugins</button>
+                <button type="button" class="sub-tab" data-ckind="override" data-i18n="conflicts.filter_override">Overrides</button>
+                <button type="button" class="sub-tab" data-ckind="modshop" data-i18n="conflicts.filter_modshop">ModShop</button>
+                <button type="button" class="sub-tab" data-ckind="label" data-i18n="conflicts.filter_label">Labels</button>
+                <button type="button" class="sub-tab" data-ckind="patch" data-i18n="conflicts.filter_patch">Patches</button>
+              </div>
+              <div class="conflicts-actions">
+                <button type="button" class="btn-outline btn-xs" id="btn-rescan-conflicts" data-i18n="conflicts.rescan">Rescan</button>
+                <button type="button" class="btn-outline btn-xs" id="btn-conflicts-export" data-i18n="logs.quick_diagnostics">Quick Diagnostics (.zip)</button>
+              </div>
+            </div>
+            <div class="limits-strip" id="limits-strip"></div>
+            <div class="scroll-region" id="conflicts-list"></div>
           </div>
           <div class="scroll-region" id="mod-list"></div>
           <div class="inner-foot" id="mods-foot"></div>
@@ -291,7 +312,9 @@
               <p class="inner-sub"><span data-i18n="logs.sub_prefix">Inspect </span><code>vise.log</code><span data-i18n="logs.sub_suffix"> live or export a sanitized support bundle.</span></p>
             </div>
             <div class="inner-head-actions">
-              <button type="button" class="btn-white" id="btn-export-bundle" data-i18n="logs.export_bundle">Export Support Bundle</button>
+              <button type="button" class="btn-outline" id="btn-export-txt" data-i18n="logs.export_txt">Export Summary (.txt)</button>
+              <button type="button" class="btn-outline" id="btn-export-bundle" data-i18n="logs.save_as">Save Bundle As…</button>
+              <button type="button" class="btn-white" id="btn-quick-diagnostics" data-i18n="logs.quick_diagnostics">Quick Diagnostics (.zip)</button>
             </div>
           </div>
 
