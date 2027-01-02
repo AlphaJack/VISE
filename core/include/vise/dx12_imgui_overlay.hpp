@@ -815,6 +815,7 @@ private:
     void hook_wndproc(HWND hwnd) noexcept;
     void unhook_wndproc() noexcept;
     void shutdown_renderer() noexcept;
+    void release_for_frame_gen_handover() noexcept;
     HRESULT install_slots(IDXGISwapChain3* swap_chain, ID3D12CommandQueue* queue_to_hook,
                           ID3D12CommandQueue* command_queue, const Dx12VtableDiscovery* probe) noexcept;
     HRESULT install_vtable_slots(void** swap_vtable, void** queue_vtable,

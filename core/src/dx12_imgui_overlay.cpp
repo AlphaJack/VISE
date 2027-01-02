@@ -204,6 +204,7 @@ private:
 
 SRWLOCK g_overlay_hook_lock = SRWLOCK_INIT;
 CONDITION_VARIABLE g_overlay_detour_cv = CONDITION_VARIABLE_INIT;
+std::mutex g_fg_release_mutex{};
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
 ImFont* g_draw_text_fonts[kTextWeightCount][std::size(kDrawTextSizesPx)]{};
 // Pre-bake Regular (0), SemiBold (1), and Bold (2) during initial overlay boot so
@@ -832,6 +833,8 @@ int VISE_CALL bridge_begin_window(void*, const char* title,
                                   float x, float y, float w, float h,
                                   uint32_t flags)
 {
+    if (auto* ext = current_external_hud_capture())
+        return ext->begin_window(title, x, y, w, h, flags);
     if (ImGui::GetCurrentContext() == nullptr)
         return 0;
     if (x >= 0.0f && y >= 0.0f)
@@ -851,6 +854,10 @@ int VISE_CALL bridge_begin_window(void*, const char* title,
 
 void VISE_CALL bridge_end_window(void*)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->end_window();
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr)
         return;
     ImGui::End();
@@ -858,6 +865,10 @@ void VISE_CALL bridge_end_window(void*)
 
 void VISE_CALL bridge_text(void*, const char* text)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->widget_text(text);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr)
         return;
     ImGui::TextUnformatted(text != nullptr ? text : "");
@@ -865,6 +876,8 @@ void VISE_CALL bridge_text(void*, const char* text)
 
 int VISE_CALL bridge_button(void*, const char* label)
 {
+    if (auto* ext = current_external_hud_capture())
+        return ext->widget_button(label);
     if (ImGui::GetCurrentContext() == nullptr)
         return 0;
     return ImGui::Button(label != nullptr ? label : "") ? 1 : 0;
@@ -872,6 +885,8 @@ int VISE_CALL bridge_button(void*, const char* label)
 
 int VISE_CALL bridge_checkbox(void*, const char* label, int* in_out_checked)
 {
+    if (auto* ext = current_external_hud_capture())
+        return ext->widget_checkbox(label, in_out_checked);
     if (ImGui::GetCurrentContext() == nullptr || in_out_checked == nullptr)
         return 0;
     bool value = (*in_out_checked != 0);
@@ -883,6 +898,8 @@ int VISE_CALL bridge_checkbox(void*, const char* label, int* in_out_checked)
 int VISE_CALL bridge_slider_float(void*, const char* label,
                                   float* in_out_val, float min_v, float max_v)
 {
+    if (auto* ext = current_external_hud_capture())
+        return ext->widget_slider_float(label, in_out_val, min_v, max_v);
     if (ImGui::GetCurrentContext() == nullptr || in_out_val == nullptr)
         return 0;
     return ImGui::SliderFloat(label != nullptr ? label : "", in_out_val, min_v, max_v) ? 1 : 0;
@@ -891,6 +908,8 @@ int VISE_CALL bridge_slider_float(void*, const char* label,
 int VISE_CALL bridge_slider_int(void*, const char* label,
                                 int* in_out_val, int min_v, int max_v)
 {
+    if (auto* ext = current_external_hud_capture())
+        return ext->widget_slider_int(label, in_out_val, min_v, max_v);
     if (ImGui::GetCurrentContext() == nullptr || in_out_val == nullptr)
         return 0;
     return ImGui::SliderInt(label != nullptr ? label : "", in_out_val, min_v, max_v) ? 1 : 0;
@@ -898,6 +917,10 @@ int VISE_CALL bridge_slider_int(void*, const char* label,
 
 void VISE_CALL bridge_separator(void*)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->widget_separator();
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr)
         return;
     ImGui::Separator();
@@ -905,6 +928,10 @@ void VISE_CALL bridge_separator(void*)
 
 void VISE_CALL bridge_same_line(void*)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->widget_same_line();
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr)
         return;
     ImGui::SameLine();
@@ -913,6 +940,10 @@ void VISE_CALL bridge_same_line(void*)
 void VISE_CALL bridge_push_style_color(void*, uint32_t target,
                                        float r, float g, float b, float a)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->push_style_color(target, r, g, b, a);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr)
         return;
     ImGui::PushStyleColor(map_bridge_color_target(target), ImVec4(r, g, b, a));
@@ -921,6 +952,10 @@ void VISE_CALL bridge_push_style_color(void*, uint32_t target,
 
 void VISE_CALL bridge_pop_style_color(void*, int count)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->pop_style_color(count);
+        return;
+    }
     if (ImGui::GetCurrentContext() == nullptr || count <= 0 || g_bridge_style_color_depth <= 0)
         return;
     const int to_pop = (count < g_bridge_style_color_depth) ? count : g_bridge_style_color_depth;
@@ -990,13 +1025,22 @@ int VISE_CALL bridge_draw_image(void*, const char* path,
 
 uint32_t VISE_CALL bridge_load_font(void*, const char* path, float size_px)
 {
-    if (path == nullptr || g_active_overlay == nullptr)
+    if (path == nullptr)
         return 0u;
+    if (g_active_overlay == nullptr) {
+        if (current_external_hud_capture() != nullptr ||
+            external_hud_buffer().is_external_active(frame_gen_shared_slots_restored())) {
+            return external_hud_load_font(path, size_px);
+        }
+        return 0u;
+    }
     return g_active_overlay->load_font(path, size_px);
 }
 
 int VISE_CALL bridge_push_font(void*, uint32_t font_id)
 {
+    if (auto* ext = current_external_hud_capture())
+        return ext->push_font(font_id) ? 1 : 0;
     if (g_active_overlay == nullptr)
         return 0;
     return g_active_overlay->push_font(font_id);
@@ -1004,6 +1048,10 @@ int VISE_CALL bridge_push_font(void*, uint32_t font_id)
 
 void VISE_CALL bridge_pop_font(void*)
 {
+    if (auto* ext = current_external_hud_capture()) {
+        ext->pop_font();
+        return;
+    }
     if (g_active_overlay != nullptr)
         g_active_overlay->pop_font();
 }
@@ -1012,7 +1060,8 @@ void VISE_CALL bridge_measure_text(void*, const char* text, uint32_t font_id,
                                    float* out_w, float* out_h)
 {
     if (auto* ext = current_external_hud_capture()) {
-        ext->measure_text(text, 0.0f, 1.0f, VISE_TEXT_WEIGHT_REGULAR, out_w, out_h);
+        const float px = ext->current_font_size_px(font_id);
+        ext->measure_text(text, px, 1.0f, VISE_TEXT_WEIGHT_REGULAR, out_w, out_h);
         return;
     }
     if (g_active_overlay == nullptr) {
@@ -1029,7 +1078,8 @@ void VISE_CALL bridge_draw_text_ex(void*, float x, float y, const char* text,
                                    float r, float g, float b, float a, uint32_t font_id)
 {
     if (auto* ext = current_external_hud_capture()) {
-        ext->record_text(x, y, text, 0.0f, 1.0f, VISE_TEXT_WEIGHT_REGULAR,
+        const float px = ext->current_font_size_px(font_id);
+        ext->record_text(x, y, text, px, 1.0f, VISE_TEXT_WEIGHT_REGULAR,
                          r, g, b, a, VISE_TEXT_ALIGN_LEFT);
         return;
     }
@@ -2050,13 +2100,45 @@ HRESULT Dx12ImGuiOverlay::install_vtable_slots(void** swap_vtable,
              Dx12CodeModule::dxgi ||
          (installed_exec != nullptr &&
           classify_dx12_code_module(reinterpret_cast<const void*>(installed_exec)) ==
-              Dx12CodeModule::d3d12)))
+              Dx12CodeModule::d3d12))) {
+        register_frame_gen_slots_restored_callback([]() noexcept {
+            std::lock_guard<std::mutex> fg_lock(g_fg_release_mutex);
+            Dx12ImGuiOverlay* active = nullptr;
+            {
+                SrwExclusiveLock lock(g_overlay_hook_lock);
+                if (g_active_overlay == nullptr || !g_active_overlay->installed())
+                    return;
+                active = g_active_overlay;
+                g_active_overlay = nullptr;
+                g_execute_lists_latched.store(false, std::memory_order_release);
+                g_overlay_uninstall_waiting.store(true, std::memory_order_seq_cst);
+                const DWORD current_tid = GetCurrentThreadId();
+                while (g_overlay_active_detours.load(std::memory_order_seq_cst) > 0u &&
+                       g_overlay_detour_tid.load(std::memory_order_acquire) != current_tid) {
+                    (void)SleepConditionVariableSRW(
+                        &g_overlay_detour_cv, &g_overlay_hook_lock, INFINITE, 0);
+                }
+                g_overlay_uninstall_waiting.store(false, std::memory_order_release);
+            }
+            if (active != nullptr)
+                active->release_for_frame_gen_handover();
+        });
         start_frame_gen_release_watch();
+    }
     return S_OK;
+}
+
+void Dx12ImGuiOverlay::release_for_frame_gen_handover() noexcept
+{
+    abort_pending_screenshot("DX12 overlay handed over to frame generation");
+    unhook_wndproc();
+    shutdown_renderer();
 }
 
 void Dx12ImGuiOverlay::uninstall() noexcept
 {
+    register_frame_gen_slots_restored_callback(nullptr);
+    std::lock_guard<std::mutex> fg_lock(g_fg_release_mutex);
     abort_pending_screenshot("DX12 overlay uninstalled");
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);

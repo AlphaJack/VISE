@@ -561,6 +561,135 @@ void test_multithreaded_double_buffering()
     CHECK(consistency_errors.load(std::memory_order_relaxed) == 0);
 }
 
+void test_external_hud_key_poller()
+{
+    using namespace vise::core;
+
+    ExternalHudKeyPoller poller;
+    std::vector<ExternalHudKeyEvent> events;
+    auto push = [&](const ExternalHudKeyEvent& ev) { events.push_back(ev); };
+
+    std::array<std::uint8_t, 256> keys{};
+    keys[0xBBu] = 1u; // '=' already held when focus is gained
+
+    // Background poll emits nothing.
+    poller.poll(false, keys, push);
+    CHECK(events.empty());
+
+    // First foreground poll seeds held keys without emitting a false press edge.
+    poller.poll(true, keys, push);
+    CHECK(events.empty());
+
+    // Releasing '=' emits a key-up event.
+    keys[0xBBu] = 0u;
+    poller.poll(true, keys, push);
+    CHECK(events.size() == 1u);
+    CHECK(events[0].vk == 0xBBu && !events[0].down && events[0].modifiers == VISE_KEY_MOD_NONE);
+
+    // Pressing Shift + '=' emits key-down with VISE_KEY_MOD_SHIFT.
+    events.clear();
+    keys[0x10u] = 1u;
+    keys[0xBBu] = 1u;
+    poller.poll(true, keys, push);
+    bool saw_equals_down = false;
+    for (const auto& ev : events) {
+        if (ev.vk == 0xBBu && ev.down && (ev.modifiers & VISE_KEY_MOD_SHIFT) != 0u)
+            saw_equals_down = true;
+    }
+    CHECK(saw_equals_down);
+
+    // Losing focus clears tracked state cleanly so refocusing does not fire stale edges.
+    events.clear();
+    poller.poll(false, keys, push);
+    CHECK(events.empty());
+    poller.poll(true, keys, push);
+    CHECK(events.empty());
+}
+
+void test_external_hud_window_widgets_and_fonts()
+{
+    using namespace vise::core;
+
+    // Virtual font handles validate path/size and preserve requested pixel size.
+    CHECK(external_hud_load_font("../escape.ttf", 20.0f) == 0u);
+    CHECK(external_hud_load_font("fonts/bad.png", 20.0f) == 0u);
+    CHECK(external_hud_load_font("fonts/ui.ttf", 2.0f) == 0u);
+    const std::uint32_t f22 = external_hud_load_font("fonts/ui.ttf", 22.0f);
+    CHECK((f22 & kExternalFontIdBit) != 0u);
+    CHECK(external_hud_load_font("fonts/ui.ttf", 22.0f) == f22);
+    CHECK(std::fabs(external_hud_font_size(f22) - 22.0f) < 0.01f);
+
+    ExternalHudCaptureContext cap;
+    int enabled = 0;
+    float gain = 0.25f;
+    int level = 3;
+
+    // Frame 1: render panel with auto-height, text, checkbox, sliders, button, same_line.
+    cap.reset(1920.0f, 1080.0f);
+    CHECK(cap.begin_window("LeonidaCue Settings##lc", 40.0f, 50.0f, 340.0f, 0.0f, 0x10u) == 1);
+    cap.push_style_color(1u, 1.0f, 0.9f, 0.2f, 1.0f);
+    CHECK(cap.push_font(f22));
+    CHECK(std::fabs(cap.current_font_size_px() - 22.0f) < 0.01f);
+    cap.widget_text("Audio Levels");
+    cap.pop_font();
+    cap.pop_style_color(1);
+    cap.widget_separator();
+    CHECK(cap.widget_checkbox("Enable Cue", &enabled) == 0);
+    CHECK(cap.widget_slider_float("Master Gain", &gain, 0.0f, 1.0f) == 0);
+    CHECK(cap.widget_slider_int("Preset Level", &level, 0, 10) == 0);
+    CHECK(cap.widget_button("Apply") == 0);
+    cap.widget_same_line();
+    CHECK(cap.widget_button("Reset") == 0);
+    cap.end_window();
+    cap.finish_frame();
+
+    CHECK(cap.has_drawable_commands());
+    CHECK(cap.commands().size() >= 10u);
+    // Window background rect height was auto-fitted (> 44px) and clip stack is balanced.
+    CHECK(cap.commands()[0].kind == VISE_EXT_HUD_CMD_RECT);
+    CHECK(cap.commands()[0].h > 100.0f);
+    int clip_balance = 0;
+    for (const auto& cmd : cap.commands()) {
+        if (cmd.kind == VISE_EXT_HUD_CMD_PUSH_CLIP)
+            ++clip_balance;
+        else if (cmd.kind == VISE_EXT_HUD_CMD_POP_CLIP)
+            --clip_balance;
+    }
+    CHECK(clip_balance == 0);
+    CHECK(cap.text_pool().find("LeonidaCue Settings") != std::string::npos);
+    CHECK(cap.text_pool().find("##lc") == std::string::npos);
+    CHECK(cap.text_pool().find("Audio Levels") != std::string::npos);
+
+    // Frame 2: click the checkbox and drag the float slider using ExternalHudPointerState.
+    // Checkbox sits at x = 40 + 12 = 52, y = 50 + 28 + 10 = 88 when it is the first widget.
+    ExternalHudPointerState click{};
+    click.x = 60.0f;
+    click.y = 96.0f;
+    click.left_down = true;
+    click.left_pressed = true;
+    click.valid = true;
+    cap.reset(1920.0f, 1080.0f, nullptr, nullptr, click);
+    CHECK(cap.begin_window("ClickTest", 40.0f, 50.0f, 340.0f, 200.0f, 0u) == 1);
+    CHECK(cap.widget_checkbox("Toggle Me", &enabled) == 1);
+    CHECK(enabled == 1);
+    cap.end_window();
+    cap.finish_frame();
+
+    // Frame 3: click slider at right edge to move gain toward 1.0.
+    ExternalHudPointerState drag{};
+    drag.x = 240.0f;
+    drag.y = 96.0f;
+    drag.left_down = true;
+    drag.left_pressed = true;
+    drag.valid = true;
+    cap.reset(1920.0f, 1080.0f, nullptr, nullptr, drag);
+    CHECK(cap.begin_window("SliderTest", 40.0f, 50.0f, 340.0f, 200.0f, 0u) == 1);
+    CHECK(cap.widget_slider_float("Gain", &gain, 0.0f, 1.0f) == 1);
+    CHECK(gain > 0.8f);
+    cap.end_window();
+    cap.finish_frame();
+}
+
 } // namespace
 
 int main()
@@ -574,6 +703,8 @@ int main()
     test_truncation_and_retry();
     test_measure_text_and_watermark();
     test_multithreaded_double_buffering();
+    test_external_hud_key_poller();
+    test_external_hud_window_widgets_and_fonts();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "external_hud_tests: %d failure(s)\n", g_failures);

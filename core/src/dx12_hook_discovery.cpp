@@ -434,16 +434,22 @@ constexpr const wchar_t* kFrameGenFiles[] = {
     L"sl.dlssg.dll",
     L"nvngx_dlssg.dll",
     L"amd_fidelityfx_dx12.dll",
+    L"amd_fidelityfx_loader_dx12.dll",
     L"amd_fidelityfx_framegeneration_dx12.dll",
     L"ffx_framegeneration_dx12.dll",
     L"ffx_frameinterpolation_x64.dll",
     L"libxess_fg.dll",
+    L"xefg_swapchain_dx12.dll",
 };
 
 constexpr const wchar_t* kFrameGenSubdirs[] = {
     L"plugins",
     L"mods",
     L"bin",
+    L"amd",
+    L"fsr",
+    L"xess",
+    L"fidelityfx",
     L"streamline",
     L"nvidia",
     L"ngx",
@@ -536,6 +542,7 @@ FrameGenWatch& frame_gen_watch()
 
 std::atomic<bool> g_frame_gen_install_skipped{false};
 std::atomic<bool> g_frame_gen_shared_slots_restored{false};
+std::atomic<void (*)() noexcept> g_frame_gen_slots_restored_cb{nullptr};
 
 bool append_wide_path(wchar_t* dst,
                       std::size_t capacity,
@@ -658,6 +665,17 @@ bool host_is_vodka_runner() noexcept
     return frame_gen_host_is_vodka_runner(base);
 }
 
+bool host_is_hustler_runner() noexcept
+{
+    if (GetModuleHandleW(L"hustler_game.dll") != nullptr)
+        return true;
+    wchar_t path[MAX_PATH]{};
+    char base[MAX_PATH]{};
+    if (!host_exe_path(path, MAX_PATH) || !narrow_ascii_base(path, base, MAX_PATH))
+        return false;
+    return frame_gen_host_is_hustler_runner(base);
+}
+
 void* read_shared_pointer(void* volatile* slot) noexcept
 {
     if (slot == nullptr)
@@ -774,6 +792,7 @@ FrameGenSignals query_frame_gen_signals(FrameGenCompatMode mode) noexcept
     signals.module_loaded = frame_gen_module_is_loaded();
     signals.module_beside_host = frame_gen_module_is_beside_host();
     signals.host_is_vodka_runner = host_is_vodka_runner();
+    signals.host_is_hustler_runner = host_is_hustler_runner();
     return signals;
 }
 
@@ -843,6 +862,8 @@ void start_frame_gen_release_watch() noexcept
                         continue;
                     restore_frame_gen_shared_slots();
                     g_frame_gen_shared_slots_restored.store(true, std::memory_order_release);
+                    if (auto* const cb = g_frame_gen_slots_restored_cb.load(std::memory_order_acquire))
+                        cb();
                     OutputDebugStringA(
                         "VISE: restored shared dxgi.dll Present/Present1/ResizeBuffers and "
                         "d3d12.dll ExecuteCommandLists after a frame-generation module loaded\n");
@@ -869,6 +890,11 @@ void note_frame_gen_install_skipped() noexcept
 bool frame_gen_shared_slots_restored() noexcept
 {
     return g_frame_gen_shared_slots_restored.load(std::memory_order_acquire);
+}
+
+void register_frame_gen_slots_restored_callback(void (*callback)() noexcept) noexcept
+{
+    g_frame_gen_slots_restored_cb.store(callback, std::memory_order_release);
 }
 
 bool publish_dx12_peer_vtables(void** swap_vtable,

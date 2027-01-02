@@ -426,6 +426,8 @@ public:
         vicehook_hud_callbacks_ = 0u;
         image_base_ = 0u;
         game_ui_ = nullptr;
+        key_poller_.reset();
+        prev_left_mouse_down_ = false;
         vise::core::external_hud_buffer().set_mode(vise::core::ExternalHudMode::disabled);
     }
 
@@ -472,6 +474,49 @@ public:
             return buffer.read_snapshot(io_poll, slots_restored);
         }
 
+        // Deliver keyboard events to native host->register_key() listeners and
+        // sample client-space mouse state for interactive external HUD panels
+        // when the in-process DX12 WndProc hook is not installed (#724).
+        const HWND fg_hwnd = GetForegroundWindow();
+        DWORD fg_pid = 0u;
+        if (fg_hwnd != nullptr)
+            GetWindowThreadProcessId(fg_hwnd, &fg_pid);
+        const bool is_foreground = (fg_hwnd != nullptr && fg_pid == GetCurrentProcessId());
+
+        if (core_->key_count() > 0u) {
+            std::array<std::uint8_t, 256> key_down{};
+            if (is_foreground) {
+                for (int vk = 0x08; vk <= 0xFE; ++vk) {
+                    if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                        key_down[static_cast<std::size_t>(vk)] = 1u;
+                }
+            }
+            key_poller_.poll(is_foreground, key_down, [this](const vise::core::ExternalHudKeyEvent& ev) noexcept {
+                (void)core_->dispatch_key(ev.vk, ev.down, ev.modifiers);
+            });
+        } else {
+            key_poller_.reset();
+        }
+
+        vise::core::ExternalHudPointerState pointer{};
+        if (is_foreground) {
+            POINT pt{};
+            if (GetCursorPos(&pt) && ScreenToClient(fg_hwnd, &pt)) {
+                const bool left_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                pointer.x = static_cast<float>(pt.x);
+                pointer.y = static_cast<float>(pt.y);
+                pointer.left_down = left_down;
+                pointer.left_pressed = left_down && !prev_left_mouse_down_;
+                pointer.left_released = !left_down && prev_left_mouse_down_;
+                pointer.valid = true;
+                prev_left_mouse_down_ = left_down;
+            } else {
+                prev_left_mouse_down_ = false;
+            }
+        } else {
+            prev_left_mouse_down_ = false;
+        }
+
         vise::core::external_hud_begin_canvas_frame();
 
         if (game_ui_ != nullptr && core_->pause_plugins_native_return_armed()) {
@@ -502,7 +547,7 @@ public:
         if (!(vw > 0.0f && vh > 0.0f))
             buffer.get_viewport_size(&vw, &vh);
 
-        capture_.reset(vw, vh, io_poll->measure_text, io_poll->measure_ctx);
+        capture_.reset(vw, vh, io_poll->measure_text, io_poll->measure_ctx, pointer);
         {
             vise::core::ScopedExternalHudCapture scope(&capture_);
             if (has_watermark) {
@@ -569,6 +614,8 @@ private:
     vise::core::GameUiRuntime* game_ui_ = nullptr;
     vise::core::ExternalHudCaptureContext capture_{};
     vise::core::ExternalHudPresentWatch dx12_present_watch_{};
+    vise::core::ExternalHudKeyPoller key_poller_{};
+    bool prev_left_mouse_down_ = false;
 };
 
 ExternalHudHost& external_hud_host() noexcept
@@ -13223,6 +13270,24 @@ private:
                 }, [&core](uint32_t vk, bool pressed, int wheel) {
                     return core.capture_pause_input(vk, pressed, wheel);
                 });
+                const bool preknown_fg_skip =
+                    vise::core::decide_frame_gen_install(frame_gen) ==
+                    vise::core::FrameGenInstallDecision::skip_shared_vtable;
+                if (preknown_fg_skip) {
+                    // Already known to skip shared DX12 vtables (frame_gen_compat=safe or
+                    // auto on VODKA/Tequila/Hustler without required in-process overlays).
+                    // Activate external HUD immediately so scripts calling canvas_create,
+                    // load_font, or viewport_size during boot succeed without waiting for
+                    // the 2s DX12 probe settle window (#724).
+                    vise::core::note_frame_gen_install_skipped();
+                    overlay.set_hud_active_fn(nullptr, nullptr);
+                    vise::core::external_hud_buffer().set_mode(
+                        vise::core::ExternalHudMode::external_active);
+                    log(VISE_LOG_INFO, vise::core::frame_gen_safe_skip_message());
+                    log(VISE_LOG_INFO,
+                        "External HUD fallback active: vise.ui and native HUD callbacks "
+                        "will render through VISE Menu's external D3D11 overlay");
+                } else {
                 if (config.overlay_defer_until_ready) {
                     log(VISE_LOG_INFO,
                         "DX12 overlay probe deferred until the first script tick plus " +
@@ -13327,6 +13392,7 @@ private:
                     core.set_overlay_enabled(false);
                     overlay_teardown.reset();
                     log(VISE_LOG_WARN, "failed to spawn DX12 ImGui overlay installer");
+                }
                 }
             } else {
                 if (menu_core_keeps_hook != nullptr)

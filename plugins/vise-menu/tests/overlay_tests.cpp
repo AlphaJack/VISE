@@ -450,6 +450,37 @@ void test_dx12_bridge_and_public_api_external_hud_routing() {
     CHECK(dl->VtxBuffer[image_vertex_start + 4].uv.y == .2f);
     ImGui::EndFrame();
 
+    // Emulate a Luau panel (e.g. LeonidaCue settings) calling vise.ui.window()
+    // and load_font() while running on the external HUD fallback (#724).
+    ImGui::SetCurrentContext(nullptr);
+    ExternalHudCaptureContext panel_cap;
+    panel_cap.reset(1920.0f, 1080.0f);
+    {
+        ScopedExternalHudCapture scope(&panel_cap);
+        const uint32_t ext_font = bridge.load_font(bridge.ctx, "fonts/panel.ttf", 18.0f);
+        CHECK(ext_font != 0u);
+        int panel_toggle = 1;
+        float panel_vol = 0.6f;
+        CHECK(bridge.begin_window(bridge.ctx, "LeonidaCue Panel", 80.0f, 80.0f, 320.0f, 0.0f, 0x10u) == 1);
+        CHECK(bridge.push_font(bridge.ctx, ext_font) == 1);
+        bridge.text(bridge.ctx, "Display & Levels");
+        bridge.pop_font(bridge.ctx);
+        bridge.separator(bridge.ctx);
+        (void)bridge.checkbox(bridge.ctx, "HUD Visible", &panel_toggle);
+        (void)bridge.slider_float(bridge.ctx, "Volume", &panel_vol, 0.0f, 1.0f);
+        (void)bridge.button(bridge.ctx, "Save");
+        bridge.end_window(bridge.ctx);
+    }
+    global_buf.publish(panel_cap);
+    CHECK(global_buf.has_published_commands());
+    ImGui::SetCurrentContext(ctx);
+    client.poll(1920.0f, 1080.0f, font, font);
+    CHECK(client.active() && client.has_commands());
+    ImGui::NewFrame();
+    const std::size_t panel_rendered = client.render(ImGui::GetBackgroundDrawList(), 1920.0f, 1080.0f, font, font);
+    CHECK(panel_rendered >= 10u);
+    ImGui::EndFrame();
+
     ImGui::DestroyContext(ctx);
     std::filesystem::remove(asset_dir / "test.bmp");
     std::filesystem::remove(asset_dir);

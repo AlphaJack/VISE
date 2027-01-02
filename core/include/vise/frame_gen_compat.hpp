@@ -58,6 +58,10 @@ struct FrameGenSignals {
     bool module_loaded = false;
     bool module_beside_host = false;
     bool host_is_vodka_runner = false;
+    // Hustler AMD / native runners bundle FSR3 / Intel XeSS-FG and recreate
+    // swapchains after loading finishes; patching shared dxgi.dll vtables in
+    // auto mode causes E_ACCESSDENIED (0x80070005) / XeFG -17 freezes (#724).
+    bool host_is_hustler_runner = false;
     // A ViceHook .asi (Kerosene) or a HUD/UI callback needs vise_core's
     // in-process DX12 overlay. automatic then patches the shared vtables even
     // when frame generation is present. safe ignores this flag.
@@ -103,17 +107,17 @@ inline constexpr std::size_t frame_gen_slot_count = 5u;
 {
     return "Frame generation safe mode: VISE did not patch IDXGISwapChain::Present/"
            "Present1 or ID3D12CommandQueue::ExecuteCommandLists on the shared "
-           "dxgi.dll/d3d12.dll vtables (VODKA Page Up upscaler, sl.interposer.dll, "
-           "DLSS-G, FSR3 frame generation, or XeSS-FG). VISE Menu keeps drawing on "
-           "the external D3D11 overlay. Set frame_gen_compat = off in vise.ini to "
-           "force the in-process DX12 hook (that turns frame generation off).";
+           "dxgi.dll/d3d12.dll vtables (VODKA/Tequila/Hustler built-in frame generation, "
+           "sl.interposer.dll, DLSS-G, FSR3 frame generation, or XeSS-FG). VISE Menu "
+           "keeps drawing on the external D3D11 overlay. Set frame_gen_compat = off in "
+           "vise.ini to force the in-process DX12 hook (that turns frame generation off).";
 }
 
 // Logged when automatic keeps the shared hook because an in-process overlay
 // is required and frame generation is also present.
 [[nodiscard]] constexpr const char* frame_gen_overlay_keeps_hook_message() noexcept
 {
-    return "Frame generation or the VODKA/Tequila runner is present, and an in-process "
+    return "Frame generation or the VODKA/Tequila/Hustler runner is present, and an in-process "
            "overlay is required (ViceHook plugin such as Kerosene, or a registered "
            "HUD/UI callback). VISE will patch the shared dxgi.dll/d3d12.dll vtables "
            "so that overlay can draw. Frame generation stays off. Set "
@@ -169,11 +173,13 @@ inline constexpr std::size_t frame_gen_slot_count = 5u;
         frame_gen_ascii_ieq(base, "nvngx_dlssg.dll"))
         return FrameGenModuleKind::dlss_frame_gen;
     if (frame_gen_ascii_ieq(base, "amd_fidelityfx_dx12.dll") ||
+        frame_gen_ascii_ieq(base, "amd_fidelityfx_loader_dx12.dll") ||
         frame_gen_ascii_ieq(base, "amd_fidelityfx_framegeneration_dx12.dll") ||
         frame_gen_ascii_ieq(base, "ffx_framegeneration_dx12.dll") ||
         frame_gen_ascii_ieq(base, "ffx_frameinterpolation_x64.dll"))
         return FrameGenModuleKind::fsr_frame_gen;
-    if (frame_gen_ascii_ieq(base, "libxess_fg.dll"))
+    if (frame_gen_ascii_ieq(base, "libxess_fg.dll") ||
+        frame_gen_ascii_ieq(base, "xefg_swapchain_dx12.dll"))
         return FrameGenModuleKind::xess_frame_gen;
     return FrameGenModuleKind::none;
 }
@@ -214,6 +220,22 @@ inline constexpr std::size_t frame_gen_slot_count = 5u;
     return frame_gen_exe_has_prefix(base, "vodka") || frame_gen_exe_has_prefix(base, "tequila");
 }
 
+// `hustler.exe`, `hustler-amd.exe`, `hustler_amd.exe` (not launcher/setup) and
+// `hustler_game.dll`. Hustler ships built-in FSR3 / Intel XeSS-FG frame
+// generation that recreates the swapchain after loading finishes (#724).
+[[nodiscard]] constexpr bool frame_gen_host_is_hustler_runner(std::string_view file_name) noexcept
+{
+    const std::string_view base = frame_gen_base_name(file_name);
+    if (frame_gen_ascii_ieq(base, "hustler_game.dll"))
+        return true;
+    if (frame_gen_ascii_ieq(base, "hustler-launcher.exe") ||
+        frame_gen_ascii_ieq(base, "hustler_launcher.exe") ||
+        frame_gen_ascii_ieq(base, "hustler-setup.exe") ||
+        frame_gen_ascii_ieq(base, "hustler_setup.exe"))
+        return false;
+    return frame_gen_exe_has_prefix(base, "hustler");
+}
+
 // Accepts auto, automatic, safe, off. On failure `out` is left unchanged.
 [[nodiscard]] constexpr bool frame_gen_compat_from_text(std::string_view text,
                                                        FrameGenCompatMode& out) noexcept
@@ -238,11 +260,12 @@ inline constexpr std::size_t frame_gen_slot_count = 5u;
     return false;
 }
 
-// Frame generation is loaded, sitting next to the host, or the host is VODKA or Tequila
-// (Page Up enables DLSS-G / FSR FG later).
+// Frame generation is loaded, sitting next to the host, or the host is VODKA,
+// Tequila, or Hustler (built-in DLSS-G / FSR FG / XeSS-FG).
 [[nodiscard]] constexpr bool frame_gen_stack_detected(FrameGenSignals signals) noexcept
 {
-    return signals.module_loaded || signals.module_beside_host || signals.host_is_vodka_runner;
+    return signals.module_loaded || signals.module_beside_host || signals.host_is_vodka_runner ||
+           signals.host_is_hustler_runner;
 }
 
 // automatic keeps the shared hook although a frame generation stack is there,

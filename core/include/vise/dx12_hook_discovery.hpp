@@ -102,6 +102,11 @@ void note_frame_gen_install_skipped() noexcept;
 // shared dxgi.dll / d3d12.dll slots so a late-loaded interposer can run.
 bool frame_gen_shared_slots_restored() noexcept;
 
+// Optional callback invoked when the frame-generation release watch restores
+// shared slots so an active Dx12ImGuiOverlay can release its swapchain and
+// backbuffer COM references before the interposer recreates the swapchain (#724).
+void register_frame_gen_slots_restored_callback(void (*callback)() noexcept) noexcept;
+
 // Process-scoped handoff of already-discovered module-backed DX12 vtables
 // between peer VISE overlays (e.g. vise-menu.asi and vise_core.dll). Reusing
 // the peer's vtables avoids calling CreateSwapChainForHwnd a second time after

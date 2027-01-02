@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string_view>
 
 namespace vise::core {
 namespace {
@@ -68,21 +70,129 @@ void estimate_utf8_text_size(const char* text, std::size_t len, float font_size,
         *out_h = h;
 }
 
+struct ExternalFontEntry {
+    std::string key;
+    float size_px = ExternalHudCaptureContext::kDefaultFontPx;
+};
+
+struct ExternalFontStore {
+    std::mutex mutex;
+    std::vector<ExternalFontEntry> entries;
+};
+
+ExternalFontStore& external_font_store() noexcept
+{
+    static auto* store = new ExternalFontStore();
+    return *store;
+}
+
+std::uint64_t fnv1a_64(const char* text, std::uint64_t seed = 14695981039346656037ull) noexcept
+{
+    std::uint64_t h = seed;
+    if (text == nullptr)
+        return h;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p != 0u; ++p) {
+        h ^= static_cast<std::uint64_t>(*p);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+// Strips Dear ImGui's "##id" suffix for display while keeping the full string for hashing.
+std::size_t visible_label_len(const char* label) noexcept
+{
+    if (label == nullptr)
+        return 0u;
+    std::size_t len = 0u;
+    while (len < ExternalHudCaptureContext::kMaxSingleTextBytes && label[len] != '\0') {
+        if (label[len] == '#' && label[len + 1u] == '#')
+            break;
+        ++len;
+    }
+    return len;
+}
+
 } // namespace
+
+std::uint32_t external_hud_load_font(const char* path, float size_px) noexcept
+{
+    if (path == nullptr || path[0] == '\0' || !std::isfinite(size_px) ||
+        size_px < 6.0f || size_px > 128.0f) {
+        return 0u;
+    }
+    const std::string_view sv(path);
+    if (sv.find("..") != std::string_view::npos)
+        return 0u;
+    const auto dot = sv.find_last_of('.');
+    if (dot == std::string_view::npos)
+        return 0u;
+    const std::string_view ext = sv.substr(dot);
+    auto ieq = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size())
+            return false;
+        for (std::size_t i = 0u; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+            if (ca != cb)
+                return false;
+        }
+        return true;
+    };
+    if (!ieq(ext, ".ttf") && !ieq(ext, ".otf"))
+        return 0u;
+
+    try {
+        auto& store = external_font_store();
+        std::lock_guard<std::mutex> lock(store.mutex);
+        for (std::size_t i = 0u; i < store.entries.size(); ++i) {
+            if (store.entries[i].key == sv &&
+                std::fabs(store.entries[i].size_px - size_px) < 0.05f) {
+                return kExternalFontIdBit | static_cast<std::uint32_t>(i + 1u);
+            }
+        }
+        if (store.entries.size() >= 32u)
+            return 0u;
+        store.entries.push_back(ExternalFontEntry{std::string(sv), size_px});
+        return kExternalFontIdBit | static_cast<std::uint32_t>(store.entries.size());
+    } catch (...) {
+        return 0u;
+    }
+}
+
+float external_hud_font_size(std::uint32_t font_id) noexcept
+{
+    if ((font_id & kExternalFontIdBit) == 0u)
+        return 0.0f;
+    const std::uint32_t idx = font_id & ~kExternalFontIdBit;
+    if (idx == 0u)
+        return 0.0f;
+    auto& store = external_font_store();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    if (idx > store.entries.size())
+        return 0.0f;
+    return store.entries[idx - 1u].size_px;
+}
 
 void ExternalHudCaptureContext::reset(float viewport_w, float viewport_h,
                                       vise_external_hud_measure_text_fn measure_fn,
-                                      void* measure_ctx) noexcept
+                                      void* measure_ctx,
+                                      ExternalHudPointerState pointer) noexcept
 {
     viewport_w_ = (std::isfinite(viewport_w) && viewport_w > 0.0f) ? viewport_w : 0.0f;
     viewport_h_ = (std::isfinite(viewport_h) && viewport_h > 0.0f) ? viewport_h : 0.0f;
     measure_fn_ = measure_fn;
     measure_ctx_ = measure_ctx;
+    pointer_ = pointer;
+    if (!pointer_.valid || !pointer_.left_down)
+        active_slider_id_ = 0u;
     cmds_.clear();
     text_.clear();
     clip_push_stack_.clear();
     clip_push_depth_ = 0;
     drawable_count_ = 0u;
+    window_stack_.clear();
+    style_colors_.clear();
+    font_size_stack_.clear();
 }
 
 void ExternalHudCaptureContext::push_cmd(const vise_external_hud_cmd_v1_t& cmd, bool drawable) noexcept
@@ -350,11 +460,482 @@ void ExternalHudCaptureContext::restore_clip_depth(std::size_t saved_depth) noex
 
 void ExternalHudCaptureContext::finish_frame() noexcept
 {
+    while (!window_stack_.empty())
+        end_window();
+    style_colors_.clear();
+    font_size_stack_.clear();
     restore_clip_depth(0u);
     if (drawable_count_ == 0u) {
         cmds_.clear();
         text_.clear();
     }
+}
+
+ExternalHudCaptureContext::Rgba ExternalHudCaptureContext::resolve_style_color(
+    std::uint32_t target, Rgba fallback) const noexcept
+{
+    for (auto it = style_colors_.rbegin(); it != style_colors_.rend(); ++it) {
+        if (it->target == target)
+            return it->color;
+    }
+    return fallback;
+}
+
+bool ExternalHudCaptureContext::pointer_in_rect(float x, float y, float w, float h) const noexcept
+{
+    return pointer_.valid && w > 0.0f && h > 0.0f &&
+           pointer_.x >= x && pointer_.x <= (x + w) &&
+           pointer_.y >= y && pointer_.y <= (y + h);
+}
+
+void ExternalHudCaptureContext::place_widget(float w, float h, float& out_x, float& out_y) noexcept
+{
+    if (window_stack_.empty()) {
+        out_x = 0.0f;
+        out_y = 0.0f;
+        return;
+    }
+    auto& win = window_stack_.back();
+    constexpr float kItemSpacingX = 8.0f;
+    if (win.same_line_next) {
+        out_x = win.prev_item_right + kItemSpacingX;
+        out_y = win.prev_item_y;
+        win.same_line_next = false;
+    } else {
+        out_x = win.content_left;
+        out_y = win.cursor_y;
+    }
+    (void)w;
+    (void)h;
+}
+
+void ExternalHudCaptureContext::advance_widget(float x, float y, float w, float h) noexcept
+{
+    if (window_stack_.empty())
+        return;
+    auto& win = window_stack_.back();
+    constexpr float kItemSpacingY = 6.0f;
+    win.prev_item_right = x + w;
+    win.prev_item_y = y;
+    const float bottom = y + h;
+    if (bottom > win.max_y)
+        win.max_y = bottom;
+    if (bottom + kItemSpacingY > win.cursor_y)
+        win.cursor_y = bottom + kItemSpacingY;
+    win.cursor_x = win.content_left;
+    win.row_height = h;
+}
+
+int ExternalHudCaptureContext::begin_window(const char* title, float x, float y,
+                                            float w, float h, std::uint32_t flags) noexcept
+{
+    if (window_stack_.size() >= 8u)
+        return 0;
+
+    constexpr float kDefaultX = 32.0f;
+    constexpr float kDefaultY = 32.0f;
+    constexpr float kDefaultW = 360.0f;
+    constexpr float kDefaultH = 240.0f;
+    constexpr float kPadX = 12.0f;
+    constexpr float kPadY = 10.0f;
+    constexpr float kTitleBarH = 28.0f;
+
+    const bool no_title = (flags & 0x01u) != 0u;
+    const bool no_bg = (flags & 0x08u) != 0u;
+    const bool auto_resize = (flags & 0x10u) != 0u;
+
+    const float wx = (finite_f(x) && x >= 0.0f) ? x : (kDefaultX + static_cast<float>(window_stack_.size()) * 24.0f);
+    const float wy = (finite_f(y) && y >= 0.0f) ? y : (kDefaultY + static_cast<float>(window_stack_.size()) * 24.0f);
+    const float ww = (finite_f(w) && w > 0.0f) ? w : kDefaultW;
+    const bool auto_h = auto_resize || !finite_f(h) || h <= 0.0f;
+    const float wh = (finite_f(h) && h > 0.0f) ? h : kDefaultH;
+
+    WindowState win{};
+    win.x = wx;
+    win.y = wy;
+    win.w = ww;
+    win.h = wh;
+    win.auto_height = auto_h;
+    win.content_left = wx + kPadX;
+    win.content_right = std::max(win.content_left + 16.0f, wx + ww - kPadX);
+    win.cursor_x = win.content_left;
+    win.cursor_y = wy + (no_title ? kPadY : (kTitleBarH + kPadY));
+    win.prev_item_right = win.content_left;
+    win.prev_item_y = win.cursor_y;
+    win.max_y = win.cursor_y;
+    win.id_hash = fnv1a_64(title != nullptr ? title : "VISE");
+
+    if (!no_bg) {
+        const Rgba bg = resolve_style_color(0u, {0.08f, 0.09f, 0.12f, 0.94f});
+        const Rgba border = resolve_style_color(4u, {0.22f, 0.27f, 0.36f, 0.72f});
+        win.bg_cmd_index = cmds_.size();
+        record_rect(wx, wy, ww, wh, bg.r, bg.g, bg.b, bg.a, 6.0f);
+        win.border_cmd_index = cmds_.size();
+        record_rect_outline(wx, wy, ww, wh, border.r, border.g, border.b, border.a, 6.0f, 1.0f);
+    }
+
+    if (!no_title) {
+        const Rgba title_bg = resolve_style_color(5u, {0.11f, 0.15f, 0.22f, 1.0f});
+        const Rgba text_col = resolve_style_color(1u, {0.93f, 0.95f, 0.98f, 1.0f});
+        record_rect(wx, wy, ww, kTitleBarH, title_bg.r, title_bg.g, title_bg.b, title_bg.a, 6.0f);
+        const char* safe_title = (title != nullptr && title[0] != '\0') ? title : "VISE";
+        const std::size_t vis_len = visible_label_len(safe_title);
+        if (vis_len > 0u) {
+            record_text_view(wx + kPadX, wy + 6.0f, safe_title, vis_len,
+                             15.0f, 1.0f, VISE_TEXT_WEIGHT_SEMIBOLD,
+                             text_col.r, text_col.g, text_col.b, text_col.a,
+                             VISE_TEXT_ALIGN_LEFT);
+        }
+    }
+
+    win.clip_cmd_index = cmds_.size();
+    const float clip_top = no_title ? wy : (wy + kTitleBarH);
+    const float clip_h = std::max(0.0f, wh - (clip_top - wy));
+    record_push_clip_rect(wx, clip_top, ww, clip_h);
+
+    try {
+        window_stack_.push_back(win);
+    } catch (...) {
+        record_pop_clip_rect();
+        return 0;
+    }
+    return 1;
+}
+
+void ExternalHudCaptureContext::end_window() noexcept
+{
+    if (window_stack_.empty())
+        return;
+    const WindowState win = window_stack_.back();
+    window_stack_.pop_back();
+
+    constexpr float kPadY = 10.0f;
+    if (win.auto_height) {
+        const float fitted_h = std::max(44.0f, (win.max_y - win.y) + kPadY);
+        if (win.bg_cmd_index < cmds_.size() &&
+            cmds_[win.bg_cmd_index].kind == VISE_EXT_HUD_CMD_RECT) {
+            cmds_[win.bg_cmd_index].h = fitted_h;
+        }
+        if (win.border_cmd_index < cmds_.size() &&
+            cmds_[win.border_cmd_index].kind == VISE_EXT_HUD_CMD_RECT_OUTLINE) {
+            cmds_[win.border_cmd_index].h = fitted_h;
+        }
+        if (win.clip_cmd_index < cmds_.size() &&
+            cmds_[win.clip_cmd_index].kind == VISE_EXT_HUD_CMD_PUSH_CLIP) {
+            const float clip_top = cmds_[win.clip_cmd_index].y;
+            cmds_[win.clip_cmd_index].h = std::max(0.0f, (win.y + fitted_h) - clip_top);
+        }
+    }
+
+    record_pop_clip_rect();
+}
+
+void ExternalHudCaptureContext::widget_text(const char* text) noexcept
+{
+    if (window_stack_.empty() || text == nullptr)
+        return;
+    const std::size_t len = bounded_cstr_len(text, kMaxSingleTextBytes);
+    if (len == 0u)
+        return;
+    const float font_px = current_font_size_px(0u);
+    float tw = 0.0f;
+    float th = 0.0f;
+    measure_text_view(text, len, font_px, 1.0f, VISE_TEXT_WEIGHT_REGULAR, &tw, &th);
+    if (th <= 0.0f)
+        th = font_px * 1.15f;
+    float x = 0.0f;
+    float y = 0.0f;
+    place_widget(tw, th, x, y);
+    const Rgba col = resolve_style_color(1u, {0.93f, 0.95f, 0.98f, 1.0f});
+    record_text_view(x, y, text, len, font_px, 1.0f, VISE_TEXT_WEIGHT_REGULAR,
+                     col.r, col.g, col.b, col.a, VISE_TEXT_ALIGN_LEFT);
+    advance_widget(x, y, tw, th);
+}
+
+int ExternalHudCaptureContext::widget_button(const char* label) noexcept
+{
+    if (window_stack_.empty())
+        return 0;
+    const char* safe = label != nullptr ? label : "";
+    const std::size_t vis_len = visible_label_len(safe);
+    const float font_px = current_font_size_px(0u);
+    float tw = 0.0f;
+    float th = 0.0f;
+    if (vis_len > 0u)
+        measure_text_view(safe, vis_len, font_px, 1.0f, VISE_TEXT_WEIGHT_REGULAR, &tw, &th);
+    if (th <= 0.0f)
+        th = font_px * 1.15f;
+    constexpr float kPadX = 10.0f;
+    constexpr float kPadY = 4.0f;
+    const float bw = std::max(40.0f, tw + kPadX * 2.0f);
+    const float bh = th + kPadY * 2.0f;
+    float x = 0.0f;
+    float y = 0.0f;
+    place_widget(bw, bh, x, y);
+
+    const bool hovered = pointer_in_rect(x, y, bw, bh);
+    const bool clicked = hovered && pointer_.left_pressed;
+    const Rgba bg = hovered
+                        ? resolve_style_color(3u, {0.25f, 0.42f, 0.68f, 1.0f})
+                        : resolve_style_color(2u, {0.18f, 0.28f, 0.44f, 0.90f});
+    const Rgba text_col = resolve_style_color(1u, {0.93f, 0.95f, 0.98f, 1.0f});
+    record_rect(x, y, bw, bh, bg.r, bg.g, bg.b, bg.a, 4.0f);
+    if (vis_len > 0u) {
+        record_text_view(x + kPadX, y + kPadY, safe, vis_len, font_px, 1.0f,
+                         VISE_TEXT_WEIGHT_REGULAR, text_col.r, text_col.g, text_col.b, text_col.a,
+                         VISE_TEXT_ALIGN_LEFT);
+    }
+    advance_widget(x, y, bw, bh);
+    return clicked ? 1 : 0;
+}
+
+int ExternalHudCaptureContext::widget_checkbox(const char* label, int* in_out_checked) noexcept
+{
+    if (window_stack_.empty() || in_out_checked == nullptr)
+        return 0;
+    const char* safe = label != nullptr ? label : "";
+    const std::size_t vis_len = visible_label_len(safe);
+    const float font_px = current_font_size_px(0u);
+    float tw = 0.0f;
+    float th = 0.0f;
+    if (vis_len > 0u)
+        measure_text_view(safe, vis_len, font_px, 1.0f, VISE_TEXT_WEIGHT_REGULAR, &tw, &th);
+    if (th <= 0.0f)
+        th = font_px * 1.15f;
+    const float box = std::max(16.0f, th);
+    const float total_w = box + (vis_len > 0u ? (8.0f + tw) : 0.0f);
+    const float total_h = std::max(box, th);
+    float x = 0.0f;
+    float y = 0.0f;
+    place_widget(total_w, total_h, x, y);
+
+    const bool hovered = pointer_in_rect(x, y, total_w, total_h);
+    bool changed = false;
+    if (hovered && pointer_.left_pressed) {
+        *in_out_checked = (*in_out_checked != 0) ? 0 : 1;
+        changed = true;
+    }
+
+    const Rgba box_bg = hovered ? Rgba{0.20f, 0.25f, 0.34f, 1.0f} : Rgba{0.14f, 0.17f, 0.23f, 1.0f};
+    record_rect(x, y, box, box, box_bg.r, box_bg.g, box_bg.b, box_bg.a, 3.0f);
+    record_rect_outline(x, y, box, box, 0.28f, 0.36f, 0.48f, 0.9f, 3.0f, 1.0f);
+    if (*in_out_checked != 0) {
+        const float inset = 4.0f;
+        record_rect(x + inset, y + inset, box - inset * 2.0f, box - inset * 2.0f,
+                    0.38f, 0.68f, 1.0f, 1.0f, 2.0f);
+    }
+    if (vis_len > 0u) {
+        const Rgba text_col = resolve_style_color(1u, {0.93f, 0.95f, 0.98f, 1.0f});
+        record_text_view(x + box + 8.0f, y + (total_h - th) * 0.5f, safe, vis_len,
+                         font_px, 1.0f, VISE_TEXT_WEIGHT_REGULAR,
+                         text_col.r, text_col.g, text_col.b, text_col.a,
+                         VISE_TEXT_ALIGN_LEFT);
+    }
+    advance_widget(x, y, total_w, total_h);
+    return changed ? 1 : 0;
+}
+
+int ExternalHudCaptureContext::widget_slider_float(const char* label, float* in_out_val,
+                                                   float min_v, float max_v) noexcept
+{
+    if (window_stack_.empty() || in_out_val == nullptr ||
+        !finite_f(min_v) || !finite_f(max_v) || !(max_v > min_v)) {
+        return 0;
+    }
+    auto& win = window_stack_.back();
+    const char* safe = label != nullptr ? label : "";
+    const std::size_t vis_len = visible_label_len(safe);
+    const std::uint64_t widget_id =
+        fnv1a_64(safe, win.id_hash ^ (static_cast<std::uint64_t>(++win.widget_ordinal) * 2654435761ull));
+
+    const float font_px = current_font_size_px(0u);
+    const float avail_w = std::max(120.0f, win.content_right - win.content_left);
+    const float bar_w = std::max(100.0f, avail_w * 0.62f);
+    const float bar_h = std::max(20.0f, font_px + 6.0f);
+    float lw = 0.0f;
+    float lh = 0.0f;
+    if (vis_len > 0u)
+        measure_text_view(safe, vis_len, font_px, 1.0f, VISE_TEXT_WEIGHT_REGULAR, &lw, &lh);
+    if (lh <= 0.0f)
+        lh = font_px * 1.15f;
+    const float total_w = bar_w + (vis_len > 0u ? (8.0f + lw) : 0.0f);
+
+    float x = 0.0f;
+    float y = 0.0f;
+    place_widget(total_w, bar_h, x, y);
+
+    float val = finite_f(*in_out_val) ? *in_out_val : min_v;
+    val = std::clamp(val, min_v, max_v);
+
+    const bool hovered = pointer_in_rect(x, y, bar_w, bar_h);
+    if (hovered && pointer_.left_pressed)
+        active_slider_id_ = widget_id;
+    bool changed = false;
+    if (active_slider_id_ == widget_id && pointer_.valid && pointer_.left_down) {
+        const float t = std::clamp((pointer_.x - x) / bar_w, 0.0f, 1.0f);
+        const float next_val = min_v + t * (max_v - min_v);
+        if (std::fabs(next_val - *in_out_val) > 1.0e-5f) {
+            *in_out_val = next_val;
+            val = next_val;
+            changed = true;
+        }
+    }
+
+    const float frac = std::clamp((val - min_v) / (max_v - min_v), 0.0f, 1.0f);
+    const Rgba track = hovered ? Rgba{0.20f, 0.25f, 0.34f, 1.0f} : Rgba{0.14f, 0.17f, 0.23f, 1.0f};
+    record_rect(x, y, bar_w, bar_h, track.r, track.g, track.b, track.a, 4.0f);
+    if (frac > 0.0f) {
+        record_rect(x + 2.0f, y + 2.0f, std::max(4.0f, (bar_w - 4.0f) * frac), bar_h - 4.0f,
+                    0.32f, 0.56f, 0.90f, 0.95f, 3.0f);
+    }
+    char val_buf[48]{};
+    (void)std::snprintf(val_buf, sizeof(val_buf), "%.2f", static_cast<double>(val));
+    const Rgba text_col = resolve_style_color(1u, {0.93f, 0.95f, 0.98f, 1.0f});
+    record_text(x + bar_w * 0.5f, y + (bar_h - lh) * 0.5f, val_buf, font_px, 1.0f,
+                VISE_TEXT_WEIGHT_REGULAR, text_col.r, text_col.g, text_col.b, text_col.a,
+                VISE_TEXT_ALIGN_CENTER);
+    if (vis_len > 0u) {
+        record_text_view(x + bar_w + 8.0f, y + (bar_h - lh) * 0.5f, safe, vis_len, font_px, 1.0f,
+                         VISE_TEXT_WEIGHT_REGULAR, text_col.r, text_col.g, text_col.b, text_col.a,
+                         VISE_TEXT_ALIGN_LEFT);
+    }
+    advance_widget(x, y, total_w, bar_h);
+    return changed ? 1 : 0;
+}
+
+int ExternalHudCaptureContext::widget_slider_int(const char* label, int* in_out_val,
+                                                 int min_v, int max_v) noexcept
+{
+    if (window_stack_.empty() || in_out_val == nullptr || max_v <= min_v)
+        return 0;
+    auto& win = window_stack_.back();
+    const char* safe = label != nullptr ? label : "";
+    const std::size_t vis_len = visible_label_len(safe);
+    const std::uint64_t widget_id =
+        fnv1a_64(safe, win.id_hash ^ (static_cast<std::uint64_t>(++win.widget_ordinal) * 2654435761ull));
+
+    const float font_px = current_font_size_px(0u);
+    const float avail_w = std::max(120.0f, win.content_right - win.content_left);
+    const float bar_w = std::max(100.0f, avail_w * 0.62f);
+    const float bar_h = std::max(20.0f, font_px + 6.0f);
+    float lw = 0.0f;
+    float lh = 0.0f;
+    if (vis_len > 0u)
+        measure_text_view(safe, vis_len, font_px, 1.0f, VISE_TEXT_WEIGHT_REGULAR, &lw, &lh);
+    if (lh <= 0.0f)
+        lh = font_px * 1.15f;
+    const float total_w = bar_w + (vis_len > 0u ? (8.0f + lw) : 0.0f);
+
+    float x = 0.0f;
+    float y = 0.0f;
+    place_widget(total_w, bar_h, x, y);
+
+    int val = std::clamp(*in_out_val, min_v, max_v);
+    const bool hovered = pointer_in_rect(x, y, bar_w, bar_h);
+    if (hovered && pointer_.left_pressed)
+        active_slider_id_ = widget_id;
+    bool changed = false;
+    if (active_slider_id_ == widget_id && pointer_.valid && pointer_.left_down) {
+        const float t = std::clamp((pointer_.x - x) / bar_w, 0.0f, 1.0f);
+        const int next_val = min_v + static_cast<int>(std::lround(t * static_cast<float>(max_v - min_v)));
+        const int clamped = std::clamp(next_val, min_v, max_v);
+        if (clamped != *in_out_val) {
+            *in_out_val = clamped;
+            val = clamped;
+            changed = true;
+        }
+    }
+
+    const float frac = static_cast<float>(val - min_v) / static_cast<float>(max_v - min_v);
+    const Rgba track = hovered ? Rgba{0.20f, 0.25f, 0.34f, 1.0f} : Rgba{0.14f, 0.17f, 0.23f, 1.0f};
+    record_rect(x, y, bar_w, bar_h, track.r, track.g, track.b, track.a, 4.0f);
+    if (frac > 0.0f) {
+        record_rect(x + 2.0f, y + 2.0f, std::max(4.0f, (bar_w - 4.0f) * frac), bar_h - 4.0f,
+                    0.32f, 0.56f, 0.90f, 0.95f, 3.0f);
+    }
+    char val_buf[32]{};
+    (void)std::snprintf(val_buf, sizeof(val_buf), "%d", val);
+    const Rgba text_col = resolve_style_color(1u, {0.93f, 0.95f, 0.98f, 1.0f});
+    record_text(x + bar_w * 0.5f, y + (bar_h - lh) * 0.5f, val_buf, font_px, 1.0f,
+                VISE_TEXT_WEIGHT_REGULAR, text_col.r, text_col.g, text_col.b, text_col.a,
+                VISE_TEXT_ALIGN_CENTER);
+    if (vis_len > 0u) {
+        record_text_view(x + bar_w + 8.0f, y + (bar_h - lh) * 0.5f, safe, vis_len, font_px, 1.0f,
+                         VISE_TEXT_WEIGHT_REGULAR, text_col.r, text_col.g, text_col.b, text_col.a,
+                         VISE_TEXT_ALIGN_LEFT);
+    }
+    advance_widget(x, y, total_w, bar_h);
+    return changed ? 1 : 0;
+}
+
+void ExternalHudCaptureContext::widget_separator() noexcept
+{
+    if (window_stack_.empty())
+        return;
+    auto& win = window_stack_.back();
+    win.same_line_next = false;
+    const float y = win.cursor_y + 2.0f;
+    const Rgba col = resolve_style_color(4u, {0.22f, 0.27f, 0.36f, 0.65f});
+    record_line(win.content_left, y, win.content_right, y, col.r, col.g, col.b, col.a, 1.0f);
+    advance_widget(win.content_left, win.cursor_y, win.content_right - win.content_left, 5.0f);
+}
+
+void ExternalHudCaptureContext::widget_same_line() noexcept
+{
+    if (!window_stack_.empty())
+        window_stack_.back().same_line_next = true;
+}
+
+void ExternalHudCaptureContext::push_style_color(std::uint32_t target,
+                                                 float r, float g, float b, float a) noexcept
+{
+    if (style_colors_.size() >= 64u)
+        return;
+    try {
+        style_colors_.push_back(StyleColorEntry{target, {clamp01(r), clamp01(g), clamp01(b), clamp01(a)}});
+    } catch (...) {
+    }
+}
+
+void ExternalHudCaptureContext::pop_style_color(int count) noexcept
+{
+    if (count <= 0)
+        return;
+    while (count > 0 && !style_colors_.empty()) {
+        style_colors_.pop_back();
+        --count;
+    }
+}
+
+bool ExternalHudCaptureContext::push_font(std::uint32_t font_id) noexcept
+{
+    const float size_px = external_hud_font_size(font_id);
+    if (!(size_px > 0.0f) || font_size_stack_.size() >= 32u)
+        return false;
+    try {
+        font_size_stack_.push_back(size_px);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void ExternalHudCaptureContext::pop_font() noexcept
+{
+    if (!font_size_stack_.empty())
+        font_size_stack_.pop_back();
+}
+
+float ExternalHudCaptureContext::current_font_size_px(std::uint32_t explicit_font_id) const noexcept
+{
+    if (explicit_font_id != 0u) {
+        const float explicit_px = external_hud_font_size(explicit_font_id);
+        if (explicit_px > 0.0f)
+            return explicit_px;
+    }
+    if (!font_size_stack_.empty())
+        return font_size_stack_.back();
+    return kDefaultFontPx;
 }
 
 void ExternalHudCaptureContext::measure_text_view(const char* text, std::size_t len,

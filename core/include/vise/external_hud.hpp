@@ -3,6 +3,7 @@
 #include <vise/core_runtime.h>
 #include <vise/frame_gen_compat.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -104,6 +105,81 @@ struct ExternalHudPresentWatch {
 
 class ExternalHudBuffer;
 
+// Mouse pointer snapshot in game client pixels for interactive widgets rendered
+// through the external HUD capture path (vise.ui.window / button / checkbox /
+// slider when the in-process DX12 overlay is inactive).
+struct ExternalHudPointerState {
+    float x = 0.0f;
+    float y = 0.0f;
+    bool left_down = false;
+    bool left_pressed = false;
+    bool left_released = false;
+    bool valid = false;
+};
+
+// Keyboard edge event synthesized by ExternalHudKeyPoller when the in-process
+// DX12 overlay WndProc hook is not installed (#724).
+struct ExternalHudKeyEvent {
+    std::uint32_t vk = 0u;
+    bool down = false;
+    std::uint32_t modifiers = 0u;
+};
+
+// Pure state-machine edge tracker for delivering host->register_key callbacks
+// while running in external HUD mode (without hooking WndProc or DX12).
+class ExternalHudKeyPoller {
+public:
+    void reset() noexcept
+    {
+        was_foreground_ = false;
+        was_down_.fill(0u);
+    }
+
+    template <typename Fn>
+    void poll(bool foreground, const std::array<std::uint8_t, 256>& key_down, Fn&& on_event) noexcept
+    {
+        if (!foreground) {
+            was_foreground_ = false;
+            was_down_.fill(0u);
+            return;
+        }
+        if (!was_foreground_) {
+            // Seed current key state on focus gain so keys already held do not
+            // emit spurious press edges.
+            was_foreground_ = true;
+            was_down_ = key_down;
+            return;
+        }
+
+        std::uint32_t mods = VISE_KEY_MOD_NONE;
+        if (key_down[0x10u] != 0u || key_down[0xA0u] != 0u || key_down[0xA1u] != 0u)
+            mods |= VISE_KEY_MOD_SHIFT;
+        if (key_down[0x11u] != 0u || key_down[0xA2u] != 0u || key_down[0xA3u] != 0u)
+            mods |= VISE_KEY_MOD_CTRL;
+        if (key_down[0x12u] != 0u || key_down[0xA4u] != 0u || key_down[0xA5u] != 0u)
+            mods |= VISE_KEY_MOD_ALT;
+
+        for (std::uint32_t vk = 0x08u; vk <= 0xFEu; ++vk) {
+            const std::uint8_t now = key_down[vk] != 0u ? 1u : 0u;
+            if (now == was_down_[vk])
+                continue;
+            was_down_[vk] = now;
+            on_event(ExternalHudKeyEvent{vk, now != 0u, mods});
+        }
+    }
+
+private:
+    bool was_foreground_ = false;
+    std::array<std::uint8_t, 256> was_down_{};
+};
+
+// Virtual font-size handles used when vise.ui.load_font() is called without an
+// active DX12 overlay so scripts get valid non-zero handles and preserve their
+// requested pixel size in external HUD mode (#724).
+inline constexpr std::uint32_t kExternalFontIdBit = 0x40000000u;
+std::uint32_t external_hud_load_font(const char* path, float size_px) noexcept;
+float external_hud_font_size(std::uint32_t font_id) noexcept;
+
 // Active per-frame recording context bound on the capture thread while HUD
 // callbacks (vise.ui.on_hud / host->register_hud) execute.
 class ExternalHudCaptureContext {
@@ -116,7 +192,8 @@ public:
 
     void reset(float viewport_w, float viewport_h,
                vise_external_hud_measure_text_fn measure_fn = nullptr,
-               void* measure_ctx = nullptr) noexcept;
+               void* measure_ctx = nullptr,
+               ExternalHudPointerState pointer = {}) noexcept;
 
     [[nodiscard]] float viewport_w() const noexcept { return viewport_w_; }
     [[nodiscard]] float viewport_h() const noexcept { return viewport_h_; }
@@ -148,6 +225,26 @@ public:
     void record_push_clip_rect(float x, float y, float w, float h) noexcept;
     void record_pop_clip_rect() noexcept;
 
+    // Immediate-mode window & widget capture for mods calling vise.ui.window()
+    // inside vise.ui.on_hud() while running in external HUD fallback (#724).
+    int begin_window(const char* title, float x, float y, float w, float h,
+                     std::uint32_t flags) noexcept;
+    void end_window() noexcept;
+    void widget_text(const char* text) noexcept;
+    int widget_button(const char* label) noexcept;
+    int widget_checkbox(const char* label, int* in_out_checked) noexcept;
+    int widget_slider_float(const char* label, float* in_out_val,
+                            float min_v, float max_v) noexcept;
+    int widget_slider_int(const char* label, int* in_out_val,
+                          int min_v, int max_v) noexcept;
+    void widget_separator() noexcept;
+    void widget_same_line() noexcept;
+    void push_style_color(std::uint32_t target, float r, float g, float b, float a) noexcept;
+    void pop_style_color(int count) noexcept;
+    bool push_font(std::uint32_t font_id) noexcept;
+    void pop_font() noexcept;
+    [[nodiscard]] float current_font_size_px(std::uint32_t explicit_font_id = 0u) const noexcept;
+
     void measure_text_view(const char* text, std::size_t len,
                            float size_px, float font_scale, std::int32_t weight,
                            float* out_w, float* out_h) const noexcept;
@@ -164,18 +261,60 @@ public:
     [[nodiscard]] const std::string& text_pool() const noexcept { return text_; }
 
 private:
+    struct Rgba {
+        float r = 1.0f;
+        float g = 1.0f;
+        float b = 1.0f;
+        float a = 1.0f;
+    };
+    struct StyleColorEntry {
+        std::uint32_t target = 0u;
+        Rgba color{};
+    };
+    struct WindowState {
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        bool auto_height = false;
+        float content_left = 0.0f;
+        float content_right = 0.0f;
+        float cursor_x = 0.0f;
+        float cursor_y = 0.0f;
+        float prev_item_right = 0.0f;
+        float prev_item_y = 0.0f;
+        float row_height = 0.0f;
+        float max_y = 0.0f;
+        bool same_line_next = false;
+        std::size_t bg_cmd_index = static_cast<std::size_t>(-1);
+        std::size_t border_cmd_index = static_cast<std::size_t>(-1);
+        std::size_t clip_cmd_index = static_cast<std::size_t>(-1);
+        std::uint64_t id_hash = 0u;
+        std::uint32_t widget_ordinal = 0u;
+    };
+
     void push_cmd(const vise_external_hud_cmd_v1_t& cmd, bool drawable) noexcept;
+    [[nodiscard]] Rgba resolve_style_color(std::uint32_t target, Rgba fallback) const noexcept;
+    [[nodiscard]] bool pointer_in_rect(float x, float y, float w, float h) const noexcept;
+    void place_widget(float w, float h, float& out_x, float& out_y) noexcept;
+    void advance_widget(float x, float y, float w, float h) noexcept;
 
     float viewport_w_ = 0.0f;
     float viewport_h_ = 0.0f;
     vise_external_hud_measure_text_fn measure_fn_ = nullptr;
     void* measure_ctx_ = nullptr;
+    ExternalHudPointerState pointer_{};
 
     std::vector<vise_external_hud_cmd_v1_t> cmds_{};
     std::string text_{};
     std::vector<std::uint8_t> clip_push_stack_{};
     int clip_push_depth_ = 0;
     std::uint32_t drawable_count_ = 0u;
+
+    std::vector<WindowState> window_stack_{};
+    std::vector<StyleColorEntry> style_colors_{};
+    std::vector<float> font_size_stack_{};
+    std::uint64_t active_slider_id_ = 0u;
 };
 
 // Thread-safe double-buffered HUD snapshot store shared between HUD producers

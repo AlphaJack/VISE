@@ -105,6 +105,20 @@ void test_install_decisions()
         s.module_loaded = true;
         CHECK(decide_frame_gen_install(s) == FrameGenInstallDecision::hook_shared_vtable);
     }
+    // Hustler AMD + Luau mod (no ViceHook/native HUD required): auto skips shared vtable
+    // so Intel XeSS-FG / FSR3 swapchain recreation does not fail with E_ACCESSDENIED (#724).
+    {
+        FrameGenSignals s{};
+        s.mode = FrameGenCompatMode::automatic;
+        s.host_is_hustler_runner = true;
+        s.in_process_overlay_required = false;
+        CHECK(frame_gen_stack_detected(s));
+        CHECK(decide_frame_gen_install(s) == FrameGenInstallDecision::skip_shared_vtable);
+        s.in_process_overlay_required = true;
+        CHECK(decide_frame_gen_install(s) == FrameGenInstallDecision::hook_shared_vtable);
+        s.mode = FrameGenCompatMode::safe;
+        CHECK(decide_frame_gen_install(s) == FrameGenInstallDecision::skip_shared_vtable);
+    }
 }
 
 // The case vise_core logs as "keeping DX12 overlay enabled", and the only one in
@@ -152,7 +166,9 @@ void test_module_and_slot_classification()
     CHECK(frame_gen_module_kind("nvngx_dlssg.dll") == FrameGenModuleKind::dlss_frame_gen);
     CHECK(frame_gen_module_kind("nvngx_dlss.dll") == FrameGenModuleKind::none);
     CHECK(frame_gen_module_kind("amd_fidelityfx_dx12.dll") == FrameGenModuleKind::fsr_frame_gen);
+    CHECK(frame_gen_module_kind("amd_fidelityfx_loader_dx12.dll") == FrameGenModuleKind::fsr_frame_gen);
     CHECK(frame_gen_module_kind("libxess_fg.dll") == FrameGenModuleKind::xess_frame_gen);
+    CHECK(frame_gen_module_kind("xefg_swapchain_dx12.dll") == FrameGenModuleKind::xess_frame_gen);
 
     CHECK(frame_gen_host_is_vodka_runner("C:\\runners\\vodka.exe"));
     CHECK(frame_gen_host_is_vodka_runner("vodka-0.7.7.exe"));
@@ -164,6 +180,15 @@ void test_module_and_slot_classification()
     CHECK(!frame_gen_host_is_vodka_runner("tequila-setup.exe"));
     CHECK(!frame_gen_host_is_vodka_runner("tequila.dll"));
     CHECK(!frame_gen_host_is_vodka_runner("victory-amd.exe"));
+
+    // Hustler AMD / native runners (#724) ship FSR3 / XeSS-FG; Clancy stays unaffected.
+    CHECK(frame_gen_host_is_hustler_runner("D:\\Hustler\\amd\\hustler.exe"));
+    CHECK(frame_gen_host_is_hustler_runner("Hustler-AMD.exe"));
+    CHECK(frame_gen_host_is_hustler_runner("hustler_game.dll"));
+    CHECK(!frame_gen_host_is_hustler_runner("hustler-launcher.exe"));
+    CHECK(!frame_gen_host_is_hustler_runner("hustler_setup.exe"));
+    CHECK(!frame_gen_host_is_hustler_runner("clancy.exe"));
+    CHECK(!frame_gen_host_is_hustler_runner("clancy-game.exe"));
 
     // In safe-skip mode, raw dxgi/d3d12 slots are refused while Streamline proxy slots are allowed.
     CHECK(!frame_gen_may_patch_slot(FrameGenInstallDecision::skip_shared_vtable,
