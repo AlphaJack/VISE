@@ -345,6 +345,26 @@ One summary line per scan, then one line per skip:
 [vise-vfs] stock entries (<scan>): <n> added, <n> skipped, <bytes> bytes from <n> manifest(s)
 ```
 
+### Package text labels (`packages/<id>/labels/`)
+
+Add-on vehicles, items, and custom gameplay content need localized text labels (such as `<model>_name` and `<model>_make`) without shipping whole copies of `data/lang/<language>_final.rpf/global` or clashing across packages. Each active package can provide a `labels/` folder containing flat JSON objects named after GTA language archives (`american.json`, `french.json`, `russian.json`, etc.):
+
+```text
+packages/<id>/labels/
+  american.json
+  french.json
+  russian.json
+```
+
+```json
+{ "mycar_name": "My Car", "0x1a2b3c4d": "My Make" }
+```
+
+- **Key:** either a label name (1 to 128 printable ASCII characters without whitespace; hashed with lowercased JOAAT32) or `0x` followed by 8 hex digits (`0x00000000` is rejected).
+- **Value:** valid UTF-8 text, 1 to 511 bytes, no control characters (matching `VISE::_SET_TEXT_LABEL`). Values up to 255 bytes are served live through VISE's GameUI text lookup hook (`text_override` / `text_clear`), supporting both brand-new labels and overrides of stock labels without touching game archives on disk. Values of 256 to 511 bytes (or environments where `game_ui_text = false`) fall back to `VISE::_SET_TEXT_LABEL` for existing stock labels.
+- **Language fallback & merge order:** active packages are merged in `(load_order, id)` order for the game's active language (`LOCALIZATION::GET_CURRENT_LANGUAGE`, defaulting to `american`). Each package applies its `american.json` fallback first and then its `<language>.json` on top of it. Across packages, the later package wins per label hash with one overlap log line.
+- **Validation & Rescan:** non-JSON files are ignored; symlinks and malformed JSON files are refused whole with one log line; invalid entries inside a valid JSON object are skipped individually while valid entries still load. Live Rescan updates changed/added labels and clears removed labels immediately, emitting `vise.vfs.labels_updated` on the VISE event bus. Set `enable_package_labels = false` in `vise-vfs.ini` to turn it off.
+
 ## Configuration (`vise-vfs.ini`)
 
 Optional INI placed in the runner directory (or `plugins/vise-vfs.ini`):
@@ -362,6 +382,7 @@ max_files = 65536
 enable_byte_ranges = true
 enable_table_merge = true
 enable_stock_entries = true
+enable_package_labels = true
 allow_unsigned_archives = false
 ```
 

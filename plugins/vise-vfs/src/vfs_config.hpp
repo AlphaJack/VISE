@@ -25,6 +25,8 @@ struct VfsConfig {
     bool enable_table_merge = true;
     // packages/<id>/entries/: stock entries served as new assets under new keys.
     bool enable_stock_entries = true;
+    // packages/<id>/labels/: per-language text labels merged into live text lookup.
+    bool enable_package_labels = true;
     // Opt-in: rebuild common.rpf with the packages' tints and switch the title's archive
     // signature check off in memory, so the rebuilt archive loads.
     bool allow_unsigned_archives = false;
@@ -275,6 +277,8 @@ inline VfsConfig parse_config_text(std::string_view text) {
             cfg.enable_table_merge = detail::parse_bool(val, cfg.enable_table_merge);
         } else if (key == "enable_stock_entries") {
             cfg.enable_stock_entries = detail::parse_bool(val, cfg.enable_stock_entries);
+        } else if (key == "enable_package_labels") {
+            cfg.enable_package_labels = detail::parse_bool(val, cfg.enable_package_labels);
         } else if (key == "allow_unsigned_archives") {
             cfg.allow_unsigned_archives = detail::parse_bool(val, cfg.allow_unsigned_archives);
         } else if (key == "log_meta_paths") {

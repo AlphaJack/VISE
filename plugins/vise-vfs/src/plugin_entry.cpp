@@ -2,6 +2,7 @@
 #include "attach_retry.hpp"
 #include "byte_ranges.hpp"
 #include "fidevice_hook.hpp"
+#include "package_labels.hpp"
 #include "range_reads.hpp"
 #include "runtime_shutdown.hpp"
 #include "stream_hook.hpp"
@@ -13,7 +14,9 @@
 #include "xml_preset_registry.hpp"
 
 #include <vise.hpp>
+#include <vise/game_ui.hpp>
 #include <vise/mod_package.hpp>
+#include <vise/text_labels.hpp>
 #include <vise_startup_vfs.h>
 #include <vise_table_merge_abi.h>
 #include <vise_vfs_anim.h>
@@ -272,6 +275,17 @@ struct VfsRuntime {
     std::shared_ptr<const vise_vfs::byte_ranges::Snapshot> ranges{};
     std::string last_range_hooks{};
     uint32_t range_hook_tries = 0u;
+    // Per-language package text labels (packages/<id>/labels/). Title thread only.
+    struct AppliedLabel {
+        std::string value;
+        bool via_gameui = true;
+    };
+    vise_vfs::package_labels::LabelCatalog label_catalog{};
+    std::string active_label_language{vise_vfs::package_labels::kFallbackLanguage};
+    std::map<std::uint32_t, AppliedLabel> applied_labels{};
+    bool labels_sync_needed = false;
+    bool labels_unavail_logged = false;
+    uint32_t labels_sync_tries = 0u;
     // Merged shared tables (packages/<id>/tables/), written to mods/.vise_cache/tables/
     // and served as the first package stream root. Title thread only.
     bool tables_served = false;
@@ -828,6 +842,14 @@ void log_status_snapshot(VfsRuntime& rt) {
                       static_cast<unsigned long long>(rs.ds_bytes));
         log_msg(rt.host, VISE_LOG_INFO, buf);
     }
+    if (!rt.label_catalog.empty() || !rt.applied_labels.empty()) {
+        std::snprintf(buf, sizeof(buf),
+                      "[vise-vfs] status: package labels language=%s active=%zu packages=%zu",
+                      rt.active_label_language.c_str(),
+                      rt.applied_labels.size(),
+                      rt.label_catalog.packages.size());
+        log_msg(rt.host, VISE_LOG_INFO, buf);
+    }
 }
 
 void log_patch_scan(VfsRuntime& rt, const vise_vfs::PatchScanStats& st) {
@@ -861,6 +883,8 @@ struct PackageVfsRoots {
     std::vector<PackageTablesRoot> tables;
     // packages/<id>/entries/; tables_dir is the entries/ folder.
     std::vector<PackageTablesRoot> entries;
+    // packages/<id>/labels/: per-language JSON text label tables.
+    std::vector<vise_vfs::package_labels::PackageLabelsRoot> labels;
 };
 
 PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
@@ -895,6 +919,9 @@ PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
         }
         if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "entries"); !dir.empty()) {
             roots.entries.push_back(PackageTablesRoot{entry.id, std::move(dir)});
+        }
+        if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "labels"); !dir.empty()) {
+            roots.labels.push_back(vise_vfs::package_labels::PackageLabelsRoot{entry.id, std::move(dir)});
         }
     }
     return roots;
@@ -996,6 +1023,225 @@ void scan_byte_ranges(VfsRuntime& rt, const std::vector<vise_vfs::byte_ranges::P
     vise_vfs::range_reads::set_ranges(rt.ranges);
     rt.range_hook_tries = 0u;
     install_range_hooks(rt);
+}
+
+constexpr uint64_t kGetCurrentLanguageNative = 0x397CA033246E825Aull; // LOCALIZATION::GET_CURRENT_LANGUAGE
+
+bool query_gameui_text_api(vise_gameui_api_v1& out_api) noexcept {
+    out_api = {};
+#ifdef _WIN32
+    HMODULE core = GetModuleHandleW(L"vise_core.dll");
+    FARPROC proc = core != nullptr ? GetProcAddress(core, "vise_core_get_gameui_api") : nullptr;
+    if (proc == nullptr) {
+        return false;
+    }
+    using GetGameUiFn = int (VISE_CALL*)(void* out_api, uint32_t api_size);
+    GetGameUiFn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(proc));
+    std::memcpy(&fn, &proc, sizeof(fn));
+    if (fn(&out_api, static_cast<uint32_t>(sizeof(out_api))) == 0) {
+        out_api = {};
+        return false;
+    }
+    constexpr uint32_t kNeed = static_cast<uint32_t>(
+        offsetof(vise_gameui_api_v1, text_override) + sizeof(out_api.text_override));
+    if (out_api.size < kNeed || out_api.ctx == nullptr ||
+        out_api.text_override == nullptr || out_api.text_clear == nullptr) {
+        out_api = {};
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::string_view poll_game_language_archive(const vise_host_api_v1* host) noexcept {
+    if (host == nullptr || host->invoke_native == nullptr) {
+        return {};
+    }
+    vise_native_ctx_v1 nc{};
+    nc.arg_count = 0u;
+    if (host->invoke_native(host->ctx, kGetCurrentLanguageNative, &nc) != VISE_OK || nc.return_count < 1u) {
+        return {};
+    }
+    return vise_vfs::package_labels::language_archive_from_game_raw(static_cast<uint32_t>(nc.returns[0]));
+}
+
+void scan_package_labels(VfsRuntime& rt,
+                         const std::vector<vise_vfs::package_labels::PackageLabelsRoot>& roots,
+                         const char* label) {
+    namespace pl = vise_vfs::package_labels;
+    if (!rt.config.enable_package_labels || roots.empty()) {
+        const bool had = !rt.label_catalog.empty() || !rt.applied_labels.empty();
+        rt.label_catalog = {};
+        rt.labels_sync_needed = !rt.applied_labels.empty();
+        rt.labels_sync_tries = 0u;
+        rt.labels_unavail_logged = false;
+        if (had) {
+            log_msg(rt.host, VISE_LOG_INFO, std::string("[vise-vfs] labels (") + label + "): none active");
+        }
+        return;
+    }
+    pl::LoadReport report{};
+    try {
+        rt.label_catalog = pl::load(roots, report);
+    } catch (const std::exception& ex) {
+        log_msg(rt.host, VISE_LOG_WARN,
+                std::string("[vise-vfs] labels (") + label + "): loading failed (" + ex.what() + "); unchanged");
+        return;
+    }
+    const bool problems = report.files_refused > 0u || report.labels_refused > 0u;
+    log_msg(rt.host, problems ? VISE_LOG_WARN : VISE_LOG_INFO, pl::format_load_summary(report, label));
+    for (const std::string& message : report.messages) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] labels: " + message);
+    }
+    if (report.dropped_messages > 0u) {
+        log_msg(rt.host, VISE_LOG_WARN,
+                "[vise-vfs] labels: " + std::to_string(report.dropped_messages) + " more line(s) not shown");
+    }
+    rt.labels_sync_needed = !rt.label_catalog.empty() || !rt.applied_labels.empty();
+    rt.labels_sync_tries = 0u;
+    rt.labels_unavail_logged = false;
+}
+
+void sync_package_labels_on_tick(VfsRuntime& rt, bool allow_language_poll) {
+    namespace pl = vise_vfs::package_labels;
+    if (allow_language_poll && !rt.label_catalog.empty()) {
+        const std::string_view detected = poll_game_language_archive(rt.host);
+        if (!detected.empty() && detected != rt.active_label_language) {
+            rt.active_label_language.assign(detected);
+            rt.labels_sync_needed = true;
+            rt.labels_sync_tries = 0u;
+        }
+    }
+    if (!rt.labels_sync_needed) {
+        return;
+    }
+
+    pl::MergeReport merge_report{};
+    const auto desired = rt.label_catalog.merge_for_language(rt.active_label_language, merge_report);
+
+    std::map<std::uint32_t, std::string> applied_values;
+    for (const auto& [hash, entry] : rt.applied_labels) {
+        applied_values.emplace(hash, entry.value);
+    }
+    const pl::SyncOps ops = pl::compute_sync_ops(applied_values, desired);
+    if (ops.to_clear.empty() && ops.to_set.empty()) {
+        rt.labels_sync_needed = false;
+        return;
+    }
+
+    vise_gameui_api_v1 gameui{};
+    const bool have_gameui = query_gameui_text_api(gameui);
+    const bool have_native = rt.host != nullptr && rt.host->invoke_native != nullptr;
+
+    bool any_retryable = false;
+    std::size_t failed_count = 0u;
+
+    for (const std::uint32_t hash : ops.to_clear) {
+        const auto it = rt.applied_labels.find(hash);
+        if (it == rt.applied_labels.end()) {
+            continue;
+        }
+        bool cleared = false;
+        if (it->second.via_gameui) {
+            if (have_gameui) {
+                const vise_status_t st = gameui.text_clear(gameui.ctx, hash);
+                cleared = (st == VISE_OK || st == VISE_ERR_NOT_FOUND);
+            }
+        } else if (have_native) {
+            vise_native_ctx_v1 nc{};
+            nc.arg_count = 1u;
+            nc.args[0] = static_cast<uint64_t>(hash);
+            const vise_status_t st = rt.host->invoke_native(rt.host->ctx, vise::core::text_label_clear_native_hash, &nc);
+            cleared = (st == VISE_OK);
+        }
+        if (cleared) {
+            rt.applied_labels.erase(it);
+        } else {
+            any_retryable = true;
+        }
+    }
+
+    for (const pl::MergedLabel& item : ops.to_set) {
+        bool applied = false;
+        bool via_gameui = false;
+        if (have_gameui && item.value.size() <= pl::kGameUiLabelMaxBytes) {
+            const vise_status_t st = gameui.text_override(gameui.ctx, item.hash, item.value.c_str());
+            if (st == VISE_OK) {
+                applied = true;
+                via_gameui = true;
+            } else if (st == VISE_ERR_UNAVAILABLE) {
+                any_retryable = true;
+            }
+        }
+        if (!applied && have_native) {
+            vise_native_ctx_v1 nc{};
+            nc.arg_count = 2u;
+            nc.args[0] = static_cast<uint64_t>(item.hash);
+            nc.args[1] = reinterpret_cast<uintptr_t>(item.value.c_str());
+            const vise_status_t st = rt.host->invoke_native(rt.host->ctx, vise::core::text_label_set_native_hash, &nc);
+            if (st == VISE_OK && nc.return_count >= 1u && nc.returns[0] != 0u) {
+                applied = true;
+                via_gameui = false;
+            } else if (st == VISE_ERR_UNAVAILABLE) {
+                any_retryable = true;
+            }
+        }
+        if (applied) {
+            rt.applied_labels[item.hash] = VfsRuntime::AppliedLabel{item.value, via_gameui};
+        } else {
+            ++failed_count;
+        }
+    }
+
+    if (any_retryable && ++rt.labels_sync_tries < 15u) {
+        return;
+    }
+    rt.labels_sync_needed = false;
+    if (failed_count > 0u && !have_gameui && !rt.labels_unavail_logged) {
+        rt.labels_unavail_logged = true;
+        log_msg(rt.host, VISE_LOG_WARN,
+                "[vise-vfs] labels: GameUI text lookup hook unavailable (check game_ui_text in vise.ini); "
+                "new package labels cannot be added without it");
+    }
+    if (!desired.empty() || !ops.to_clear.empty()) {
+        const bool warn = merge_report.overlaps > 0u || merge_report.capped > 0u || failed_count > 0u;
+        log_msg(rt.host, warn ? VISE_LOG_WARN : VISE_LOG_INFO,
+                pl::format_merge_summary(merge_report, rt.applied_labels.size()));
+        for (const std::string& message : merge_report.messages) {
+            log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] labels (" + merge_report.language + "): " + message);
+        }
+        if (merge_report.dropped_messages > 0u) {
+            log_msg(rt.host, VISE_LOG_WARN,
+                    "[vise-vfs] labels (" + merge_report.language + "): " +
+                        std::to_string(merge_report.dropped_messages) + " more line(s) not shown");
+        }
+        const std::string payload =
+            "{\"language\":\"" + merge_report.language + "\",\"applied\":" +
+            std::to_string(rt.applied_labels.size()) + ",\"packages\":" +
+            std::to_string(merge_report.packages_contributing) + "}";
+        emit_vfs_event(rt.host, "vise.vfs.labels_updated", payload);
+    }
+}
+
+void clear_all_package_labels(VfsRuntime& rt) noexcept {
+    if (rt.applied_labels.empty()) {
+        return;
+    }
+    vise_gameui_api_v1 gameui{};
+    const bool have_gameui = query_gameui_text_api(gameui);
+    if (have_gameui) {
+        for (const auto& [hash, entry] : rt.applied_labels) {
+            if (entry.via_gameui) {
+                (void)gameui.text_clear(gameui.ctx, hash);
+            }
+        }
+    }
+    rt.applied_labels.clear();
+    rt.label_catalog = {};
+    rt.labels_sync_needed = false;
 }
 
 constexpr const char* kTitleExeName = "game_scarlett_master.exe";
@@ -2153,6 +2399,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         format_scan_summary(*rt, st, "hot-rescan");
         scan_xml_patches(*rt, rt->pkg_patch_roots);
         scan_byte_ranges(*rt, pkg_roots.ranges, "hot-rescan");
+        scan_package_labels(*rt, pkg_roots.labels, "hot-rescan");
         register_preset_menu_toggles(*rt);
         if (device_hook_wanted(*rt) && !rt->hook.installed() &&
             !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
@@ -2233,6 +2480,14 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         for (const auto& line : lines) {
             log_msg(rt->host, VISE_LOG_INFO, "[vise-vfs] [needs] " + line);
         }
+    }
+
+    // Per-language package text labels: sync immediately on first tick / after Rescan,
+    // retry boundedly while text hook settles, and check language every ~2 seconds.
+    if ((!rt->label_catalog.empty() || !rt->applied_labels.empty()) &&
+        ((rt->labels_sync_needed && (rt->labels_sync_tries == 0u || (tick % 60u) == 0u)) ||
+         (tick == 1u) || ((tick % 120u) == 0u))) {
+        sync_package_labels_on_tick(*rt, tick == 1u || (tick % 120u) == 0u);
     }
 
     if (rt->menu_ext != nullptr &&
@@ -2321,6 +2576,7 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
             }
         }
         const bool ranges_drained = vise_vfs::range_reads::remove();
+        clear_all_package_labels(runtime);
         {
             std::vector<std::string> lines;
             runtime.stream_hook.release_needed_textures(runtime.needs, lines);
@@ -2409,6 +2665,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         scan_xml_patches(*rt, rt->pkg_patch_roots);
         vise_vfs::range_reads::set_log(&on_range_log, rt.get());
         scan_byte_ranges(*rt, pkg_roots.ranges, "initial scan");
+        scan_package_labels(*rt, pkg_roots.labels, "initial scan");
 
         const auto stream_stats = rt->stream_index.scan(
             rt->stream_dir, rt->config.max_files, rt->pkg_stream_roots);
