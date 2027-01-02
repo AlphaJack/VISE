@@ -11,6 +11,7 @@ pub mod updater;
 pub mod self_update;
 pub mod hub;
 pub mod presets;
+pub mod conflicts;
 pub mod ini_edit;
 pub mod log_tail;
 pub mod bundle;

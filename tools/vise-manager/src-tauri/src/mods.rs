@@ -28,6 +28,13 @@ pub const PROXY_NAME: &str = "xinput1_4.dll";
 pub const PROXY_DISABLED_NAME: &str = "xinput1_4.dll.off";
 pub const MAX_MOD_ARCHIVE_ENTRIES: usize = 25_000;
 pub const MAX_MOD_ARCHIVE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// Matches `core/include/vise/mod_package.hpp` VISE 1.4.0 caps (512 MiB core / 2 GiB asset tier).
+pub const MAX_PACKAGE_CORE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_PACKAGE_CORE_FILES: usize = 2048;
+pub const MAX_PACKAGE_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_PACKAGE_ASSET_FILES: usize = 4096;
+/// Matches `plugins/luau/src/luau_config.hpp` VISE 1.4.0 `max_scripts` hard cap.
+pub const MAX_LUAU_SCRIPTS: usize = 512;
 const MAX_COMPRESSION_RATIO: u64 = 200;
 
 pub(crate) fn exceeds_compression_ratio(size: u64, compressed: u64) -> bool {
@@ -146,7 +153,17 @@ const LAUNCHER_WRAPPER_DIRS: &[&str] = &[
 ];
 const RESERVED_PACKAGE_IDS: &[&str] = &["lib", "examples", ".data", ".disabled"];
 const PACKAGE_TOGGLE_SUBCATS: &[&str] = &["stream", "textures", "patches", "overrides"];
-const PACKAGE_ASSET_DIRS: &[&str] = &["stream", "textures", "patches", "overrides"];
+pub const PACKAGE_ASSET_DIRS: &[&str] = &[
+    "stream",
+    "textures",
+    "patches",
+    "overrides",
+    "ranges",
+    "tables",
+    "entries",
+    "labels",
+    "modshop",
+];
 
 // ---------------------------------------------------------------------------
 // Low-level filesystem & string helpers
@@ -1196,6 +1213,8 @@ pub fn inspect_package_contents(pkg_dir: &Path, enabled: bool) -> Value {
         ("stream", 0),
         ("patches", 0),
         ("overrides", 0),
+        ("labels", 0),
+        ("modshop", 0),
         ("assets", 0),
         ("total", 0),
     ]);
@@ -1528,7 +1547,49 @@ pub fn inspect_package_contents(pkg_dir: &Path, enabled: bool) -> Value {
         ov_children.sort_by(|a, b| a.0.cmp(&b.0));
         children.extend(ov_children.into_iter().map(|(_, v)| v));
 
-        // 7. Assets (assets/**)
+        // 7. Labels (labels/*.json) & ModShop (modshop/*.modshop.json)
+        let labels_dir = pkg_dir.join("labels");
+        for (rel, full) in walk_asset_files(&labels_dir, &[]) {
+            let fname = full.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if ext_with_dot_lower(fname) != ".json" {
+                continue;
+            }
+            children.push(make_child_json(
+                fname,
+                &format!("labels/{}", rel),
+                &full,
+                "label",
+                "labels",
+                "LABEL",
+                enabled,
+                false,
+                false,
+                "",
+            ));
+            *counts.get_mut("labels").unwrap() += 1;
+        }
+        let modshop_dir = pkg_dir.join("modshop");
+        for (rel, full) in walk_asset_files(&modshop_dir, &[]) {
+            let fname = full.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !fname.to_ascii_lowercase().ends_with(".modshop.json") {
+                continue;
+            }
+            children.push(make_child_json(
+                fname,
+                &format!("modshop/{}", rel),
+                &full,
+                "modshop",
+                "modshop",
+                "MODSHOP",
+                enabled,
+                false,
+                false,
+                "",
+            ));
+            *counts.get_mut("modshop").unwrap() += 1;
+        }
+
+        // 8. Assets (assets/**)
         let assets_dir = pkg_dir.join("assets");
         for (rel, full) in walk_asset_files(&assets_dir, &[]) {
             let fname = full.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1548,6 +1609,29 @@ pub fn inspect_package_contents(pkg_dir: &Path, enabled: bool) -> Value {
         }
     }
 
+    let (core_bytes, core_files, asset_bytes, asset_files) =
+        crate::conflicts::measure_package_tiers(pkg_dir);
+    let core_over_cap = core_bytes > MAX_PACKAGE_CORE_BYTES || core_files > MAX_PACKAGE_CORE_FILES;
+    let asset_over_cap =
+        asset_bytes > MAX_PACKAGE_ASSET_BYTES || asset_files > MAX_PACKAGE_ASSET_FILES;
+    let cap_warning = if core_over_cap {
+        format!(
+            "Core payload ({} / {} files) exceeds VISE's 512 MiB / {} file package cap.",
+            format_size(core_bytes),
+            core_files,
+            MAX_PACKAGE_CORE_FILES
+        )
+    } else if asset_over_cap {
+        format!(
+            "Asset payload ({} / {} files) exceeds VISE's 2 GiB / {} file asset cap.",
+            format_size(asset_bytes),
+            asset_files,
+            MAX_PACKAGE_ASSET_FILES
+        )
+    } else {
+        String::new()
+    };
+
     *counts.get_mut("total").unwrap() = children.len();
 
     json!({
@@ -1561,6 +1645,13 @@ pub fn inspect_package_contents(pkg_dir: &Path, enabled: bool) -> Value {
         "load_order": load_order,
         "has_manifest": has_manifest,
         "enabled": enabled,
+        "core_bytes": core_bytes,
+        "core_files": core_files,
+        "asset_bytes": asset_bytes,
+        "asset_files": asset_files,
+        "core_over_cap": core_over_cap,
+        "asset_over_cap": asset_over_cap,
+        "cap_warning": cap_warning,
         "counts": {
             "scripts": counts["scripts"],
             "plugins": counts["plugins"],
@@ -1570,6 +1661,8 @@ pub fn inspect_package_contents(pkg_dir: &Path, enabled: bool) -> Value {
             "stream": counts["stream"],
             "patches": counts["patches"],
             "overrides": counts["overrides"],
+            "labels": counts["labels"],
+            "modshop": counts["modshop"],
             "assets": counts["assets"],
             "total": counts["total"],
         },
