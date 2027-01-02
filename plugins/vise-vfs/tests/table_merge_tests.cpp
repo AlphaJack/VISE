@@ -1090,7 +1090,7 @@ void test_register_clone_body() {
     const auto pick = [](std::uint32_t part_key, std::uint32_t weight) {
         return std::vector<std::pair<std::uint32_t, std::uint32_t>>{{part_key, weight}};
     };
-    // The copies of B1 (three choices), B3 (the body only) and B2 (the roof only).
+    // The copies of B1 (three choices), B3 (the body only) and B2 (the roof only, cleared).
     std::optional<std::uint32_t> b1;
     std::optional<std::uint32_t> b2;
     std::optional<std::uint32_t> b3;
@@ -1099,11 +1099,11 @@ void test_register_clone_body() {
             b1 = k;
         } else if (weights_of(merged, p, 0u) == pick(*part, full)) {
             b3 = k;
-        } else if (weights_of(merged, p, 0u) == pick(kP2, full)) {
+        } else if (weights_of(merged, p, 0u) == pick(null, full)) {
             b2 = k;
         }
     }
-    check(b1 && b2 && b3, "the copies of B1, B2 (unchanged) and B3");
+    check(b1 && b2 && b3, "the copies of B1, B2 (kept as B3's parent, its roof choice cleared) and B3");
     if (!b1 || !b2 || !b3) {
         return;
     }
@@ -1125,6 +1125,9 @@ void test_register_clone_body() {
         check(found.size() == 1u, "a donor row is there once");
         return found.size() == 1u ? std::optional<std::size_t>(found.front()) : std::nullopt;
     };
+    const auto donor_parent = once(tmg::reg::kPreset, 240u, 0xB0000002u);
+    check(donor_parent && weights_of(merged, *donor_parent, 0u) == pick(kP2, full),
+          "the donor's B2 still chooses its roof");
     const auto donor_preset = once(tmg::reg::kPreset, 240u, 0xB0000001u);
     check(donor_preset && weights_of(merged, *donor_preset, 0u) == pick(kP1, full) &&
               weights_of(merged, *donor_preset, 2u) == pick(kP3, full),

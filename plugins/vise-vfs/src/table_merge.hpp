@@ -2390,10 +2390,13 @@ struct BodyPlan {
             managed.push_back(kPresetChoices);
         }
         apply_sets(d, s, kPreset, "preset", spec.set, row, used, managed);
-        if (body && body->binding.count(p) != 0u) {
-            // The body part's choices name the copy; a cleared slot, or a choice of only
-            // cleared parts, chooses nothing.
-            const ArrayAt choices = array_at(d, r, p + kPresetChoices, kChoiceSize, kChoice);
+        const ArrayAt choices =
+            body ? array_at(d, r, p + kPresetChoices, kChoiceSize, kChoice) : ArrayAt{};
+        if (choices.count != 0u) {
+            // Every kept preset: the body part's choices name the copy; a cleared slot, or a
+            // choice of only cleared parts, chooses nothing. A preset none of whose choices
+            // changes keeps its own.
+            bool changed = false;
             Bytes picks = slice(d, choices.at, kChoiceSize * choices.count);
             const std::size_t picks_at = body_choices.size();
             const std::uint32_t null = vc::joaat("null");
@@ -2423,6 +2426,7 @@ struct BodyPlan {
                     put32(picks, c + kChoiceWeights, 1u);
                     put32(picks, c + kChoiceWeights + 4u, 1u);
                     put64(picks, c + kChoiceWeights + 8u, body->nothing);
+                    changed = true;
                 } else if (has_body) {
                     const auto n = static_cast<std::uint32_t>(weights.count);
                     put32(picks, c + kChoiceWeights, n);
@@ -2431,7 +2435,12 @@ struct BodyPlan {
                     body_fixups.emplace_back(kBodyChoicesBlock,
                                              static_cast<std::uint32_t>(picks_at + c + kChoiceWeights + 8u));
                     append(body_weights, w);
+                    changed = true;
                 }
+            }
+            if (!changed) {
+                append(preset_block, row);
+                continue;
             }
             append(body_choices, picks);
             const auto n = static_cast<std::uint32_t>(choices.count);
