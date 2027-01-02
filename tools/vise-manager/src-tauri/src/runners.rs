@@ -3,8 +3,14 @@ use crate::models::{
     ViseError, ViseResult,
 };
 mod game;
+pub mod health;
 mod launch;
 use launch::*;
+pub use health::{
+    detect_frame_gen_modules, detect_runner_profile, inspect_runner_health,
+    inspect_runner_health_with_conflicts, HealthCheck, HealthSummary, RunnerHealthReport,
+    RunnerProfileInfo,
+};
 pub(crate) use launch::configured_data_dir;
 pub use game::{discover_installs, valid_game_dir};
 use game::*;

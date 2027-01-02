@@ -5,7 +5,7 @@ use crate::models::{
 use crate::settings::{self, ManagerSettings};
 use crate::shortcuts::{self, ShortcutPlace};
 use crate::{library, saves, models::{ViseError, ViseResult}};
-use crate::{bundle, hub, i18n, ini_edit, log_tail, mods, presets, protocol, runners, self_update, updater};
+use crate::{bundle, conflicts, hub, i18n, ini_edit, log_tail, mods, presets, protocol, runners, self_update, updater};
 use base64::Engine;
 use chrono::Local;
 use once_cell::sync::Lazy;
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
 const MAX_ACTIVITY_ENTRIES: usize = 250;
-const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
 static SELECTED_SUFFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\s*\(selected\)\s*$").unwrap());
@@ -71,6 +71,16 @@ fn guided_ini_fields() -> Value {
             "description": "Notify inside the game when a newer VISE build is published.",
             "kind": "bool",
             "default": "true"
+        },
+        {
+            "group": "Runtime",
+            "section": "vise",
+            "key": "frame_gen_compat",
+            "title": "Frame Generation compatibility",
+            "description": "Protect DLSS/FSR/XeSS Frame Generation DX12/DXGI hooks (auto, safe, or off).",
+            "kind": "select",
+            "options": ["auto", "safe", "off"],
+            "default": "auto"
         },
         {
             "group": "In-Game",
@@ -697,6 +707,7 @@ impl ManagerBridge {
         let raw_asset_file_count =
             existing.models + existing.textures + existing.anims + existing.stream + existing.overrides;
         let is_native_mode = runners::is_native_mode_dir(&install.runner_dir);
+        let profile = runners::detect_runner_profile(install, env);
         let has_exe = runners::find_launch_target(
             &install.runner_dir,
             install.runner_exe.as_deref(),
@@ -766,6 +777,9 @@ impl ManagerBridge {
             "status_label": status_label,
         });
         result["launch_modes"] = json!(runners::launch_mode_options(&install.runner_dir));
+        result["profile_id"] = json!(profile.id);
+        result["profile_name"] = json!(profile.name);
+        result["profile_variant"] = json!(profile.variant);
         result
     }
 
@@ -856,10 +870,41 @@ impl ManagerBridge {
             .as_deref()
             .and_then(|id| installs.iter().find(|i| i.id == id))
             .or_else(|| installs.first());
-        let conflict_count = active_inst
-            .and_then(|inst| presets::detect_enabled_conflicts(&inst.runner_dir).ok())
-            .map(|v| v.len())
+        let game_dir_path = settings_val["game_dir"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let active_conflict_report = active_inst.map(|inst| conflicts::scan_pre_launch_conflicts(&inst.runner_dir));
+        let conflict_count = active_conflict_report
+            .as_ref()
+            .map(|r| r.counts.total)
             .unwrap_or(0);
+        let conflict_counts = active_conflict_report
+            .as_ref()
+            .map(|r| serde_json::to_value(&r.counts).unwrap_or_else(|_| json!({})))
+            .unwrap_or_else(|| json!({}));
+        let active_limits = active_conflict_report
+            .as_ref()
+            .map(|r| serde_json::to_value(&r.limits).unwrap_or_else(|_| json!({})))
+            .unwrap_or(Value::Null);
+        let active_health = active_inst.zip(active_conflict_report.as_ref()).map(|(inst, rep)| {
+            let b = runners::inspect_install(&inst.runner_dir);
+            runners::inspect_runner_health_with_conflicts(
+                inst,
+                &b,
+                game_dir_path.as_deref(),
+                env.as_ref(),
+                rep,
+            )
+        });
+        let health_status = active_health
+            .as_ref()
+            .map(|h| h.status.clone())
+            .unwrap_or_default();
+        let health_summary = active_health
+            .as_ref()
+            .map(|h| serde_json::to_value(&h.summary).unwrap_or_else(|_| json!({})))
+            .unwrap_or(Value::Null);
 
         let default_download_dir = self.default_work_dir();
         let effective_download_dir = self.work_dir();
@@ -883,6 +928,10 @@ impl ManagerBridge {
             "active_id": active,
             "update_count": update_count,
             "conflict_count": conflict_count,
+            "conflict_counts": conflict_counts,
+            "health_status": health_status,
+            "health_summary": health_summary,
+            "limits": active_limits,
             "release": Self::serialize_release(release.as_ref()),
             "manager_release": Self::serialize_manager_release(mrel.as_ref(), dismissed),
             "busy": busy,
@@ -2042,7 +2091,7 @@ impl ManagerBridge {
             return json!({ "ok": false, "error": "Could not decode dropped file data." });
         };
         if raw.len() > MAX_UPLOAD_BYTES {
-            return json!({ "ok": false, "error": "Dropped file exceeds 256 MB limit." });
+            return json!({ "ok": false, "error": "Dropped file exceeds 512 MiB limit." });
         }
         let work_dir = self.work_dir();
         if let Err(e) = fs::create_dir_all(&work_dir) {
@@ -2647,6 +2696,28 @@ impl ManagerBridge {
                         _ => false,
                     };
                     if b { "true".to_string() } else { "false".to_string() }
+                } else if kind == "number" {
+                    let raw_num = match val {
+                        Value::String(s) => s.trim().to_string(),
+                        other => other.to_string(),
+                    };
+                    let min_v = f.get("min").and_then(Value::as_i64);
+                    let max_v = f.get("max").and_then(Value::as_i64);
+                    if let Ok(mut n) = raw_num.parse::<i64>() {
+                        if let Some(lo) = min_v {
+                            if n < lo {
+                                n = lo;
+                            }
+                        }
+                        if let Some(hi) = max_v {
+                            if n > hi {
+                                n = hi;
+                            }
+                        }
+                        n.to_string()
+                    } else {
+                        def.to_string()
+                    }
                 } else {
                     match val {
                         Value::String(s) => s.trim().to_string(),
@@ -2866,22 +2937,110 @@ impl ManagerBridge {
         })
     }
 
-    pub fn export_support_bundle(
+    pub fn get_conflicts(&self, runner_id: Option<&str>) -> Value {
+        let Some(install) = self.get_install(runner_id) else {
+            return json!({
+                "ok": true,
+                "runner_id": "",
+                "counts": conflicts::ConflictCounts::default(),
+                "conflicts": [],
+                "limits": conflicts::InstallLimitsReport::default(),
+            });
+        };
+        let report = conflicts::scan_pre_launch_conflicts(&install.runner_dir);
+        json!({
+            "ok": true,
+            "runner_id": install.id,
+            "counts": report.counts,
+            "conflicts": report.conflicts,
+            "limits": report.limits,
+        })
+    }
+
+    pub fn get_runner_health(&self, runner_id: Option<&str>) -> Value {
+        let Some(install) = self.get_install(runner_id) else {
+            return json!({ "ok": false, "error": "No runner selected." });
+        };
+        let (env, game_dir) = {
+            let st = self.inner.lock().unwrap();
+            let gd = (!st.settings.game_dir.trim().is_empty())
+                .then(|| PathBuf::from(&st.settings.game_dir));
+            (st.env.clone(), gd)
+        };
+        let installed_bundle = runners::inspect_install(&install.runner_dir);
+        let report = conflicts::scan_pre_launch_conflicts(&install.runner_dir);
+        let health = runners::inspect_runner_health_with_conflicts(
+            &install,
+            &installed_bundle,
+            game_dir.as_deref(),
+            env.as_ref(),
+            &report,
+        );
+        json!({
+            "ok": true,
+            "runner_id": install.id,
+            "health": health,
+            "conflicts": report.conflicts,
+        })
+    }
+
+    fn resolve_quick_export_dir(&self) -> PathBuf {
+        let (saved_export, env) = {
+            let st = self.inner.lock().unwrap();
+            (st.settings.export_dir.clone(), st.env.clone())
+        };
+        if !saved_export.trim().is_empty() {
+            let p = PathBuf::from(&saved_export);
+            if p.is_dir() {
+                return p;
+            }
+        }
+        if let Some(home) = env_value(env.as_ref(), "USERPROFILE")
+            .or_else(|| env_value(env.as_ref(), "HOME"))
+        {
+            let home_p = PathBuf::from(home);
+            for sub in ["Desktop", "Downloads"] {
+                let cand = home_p.join(sub);
+                if cand.is_dir() {
+                    return cand;
+                }
+            }
+        }
+        self.work_dir()
+    }
+
+    pub fn export_diagnostics(
         &self,
+        format: Option<&str>,
+        quick: bool,
         dest_path: Option<&str>,
         runner_id: Option<&str>,
     ) -> Value {
         let Some(install) = self.get_install(runner_id) else {
             return json!({ "ok": false, "error": "No runner selected." });
         };
+        let fmt = if format.is_some_and(|f| f.eq_ignore_ascii_case("txt")) {
+            "txt"
+        } else {
+            "zip"
+        };
         let target = match dest_path.filter(|s| !s.trim().is_empty()) {
             Some(p) => PathBuf::from(p),
+            None if quick => {
+                let dir = self.resolve_quick_export_dir();
+                let fname = bundle::default_diagnostics_name(&install.runner_dir, fmt);
+                dir.join(fname)
+            }
             None => {
-                let default_name = bundle::default_report_name(&install.runner_dir);
+                let default_name = bundle::default_diagnostics_name(&install.runner_dir, fmt);
                 let mut dlg = rfd::FileDialog::new()
                     .set_title(&self.t_text("dlg.export_bundle"))
-                    .set_file_name(&default_name)
-                    .add_filter(&self.t_text("dlg.filter_zip"), &["zip"]);
+                    .set_file_name(&default_name);
+                if fmt == "txt" {
+                    dlg = dlg.add_filter("Text Summary (*.txt)", &["txt"]);
+                } else {
+                    dlg = dlg.add_filter(&self.t_text("dlg.filter_zip"), &["zip"]);
+                }
                 if let Ok(st) = self.inner.lock() {
                     if !st.settings.export_dir.is_empty() {
                         let d = PathBuf::from(&st.settings.export_dir);
@@ -2896,30 +3055,79 @@ impl ManagerBridge {
                 chosen
             }
         };
+        let (env, game_dir) = {
+            let st = self.inner.lock().unwrap();
+            let gd = (!st.settings.game_dir.trim().is_empty())
+                .then(|| PathBuf::from(&st.settings.game_dir));
+            (st.env.clone(), gd)
+        };
         let (title, _) = clean_runner_title(&install.label);
-        match bundle::export_support_bundle(&install.runner_dir, &target, APP_VERSION, &title) {
+        let export_res = if fmt == "txt" {
+            bundle::export_diagnostics_text(
+                &install.runner_dir,
+                &target,
+                APP_VERSION,
+                &title,
+                Some(&install),
+                game_dir.as_deref(),
+                env.as_ref(),
+            )
+        } else {
+            bundle::export_support_bundle_with_context(
+                &install.runner_dir,
+                &target,
+                APP_VERSION,
+                &title,
+                Some(&install),
+                game_dir.as_deref(),
+                env.as_ref(),
+            )
+        };
+        match export_res {
             Ok(info) => {
                 let exported_path = info
                     .get("path")
                     .and_then(Value::as_str)
                     .map(PathBuf::from)
                     .unwrap_or(target);
-                if let Some(parent) = exported_path.parent() {
-                    if let Ok(mut st) = self.inner.lock() {
-                        st.settings.export_dir = parent.to_string_lossy().to_string();
+                if !quick {
+                    if let Some(parent) = exported_path.parent() {
+                        if let Ok(mut st) = self.inner.lock() {
+                            st.settings.export_dir = parent.to_string_lossy().to_string();
+                        }
+                        self.save_settings();
                     }
-                    self.save_settings();
                 }
                 let fname = exported_path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("support-bundle.zip")
+                    .unwrap_or("support-bundle")
                     .to_string();
-                self.log(format!("Exported sanitized support bundle: {}", fname), "success");
-                json!({ "ok": true, "path": exported_path.to_string_lossy(), "filename": fname })
+                let size = info.get("size").and_then(Value::as_u64).unwrap_or(0);
+                self.log(
+                    format!("Exported sanitized diagnostics ({}): {}", fmt, fname),
+                    "success",
+                );
+                json!({
+                    "ok": true,
+                    "path": exported_path.to_string_lossy(),
+                    "filename": fname,
+                    "size": size,
+                    "size_label": format_size(size),
+                    "format": fmt,
+                    "files": info.get("files").cloned().unwrap_or_else(|| json!([])),
+                })
             }
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         }
+    }
+
+    pub fn export_support_bundle(
+        &self,
+        dest_path: Option<&str>,
+        runner_id: Option<&str>,
+    ) -> Value {
+        self.export_diagnostics(Some("zip"), false, dest_path, runner_id)
     }
 
     pub fn clear_activity(&self) -> Value {
@@ -3205,6 +3413,8 @@ impl ManagerBridge {
                 bool_arg(1, true),
                 str_arg(2),
             ),
+            "get_conflicts" => self.get_conflicts(str_arg(0)),
+            "get_runner_health" => self.get_runner_health(str_arg(0)),
             "get_config" => self.get_config(str_arg(0)),
             "save_config_guided" => self.save_config_guided(
                 args.first().unwrap_or(&Value::Null),
@@ -3218,6 +3428,12 @@ impl ManagerBridge {
             "open_settings_folder" => self.open_settings_folder(),
             "get_logs" => self.get_logs(str_arg(0), u32_arg(1, 2000) as usize),
             "export_support_bundle" => self.export_support_bundle(str_arg(0), str_arg(1)),
+            "export_diagnostics" => self.export_diagnostics(
+                str_arg(0),
+                bool_arg(1, true),
+                str_arg(2),
+                str_arg(3),
+            ),
             "clear_activity" => self.clear_activity(),
             other => json!({ "ok": false, "error": format!("Unknown bridge method: {}", other) }),
         }
@@ -4318,5 +4534,61 @@ mod library_tests {
         assert_eq!(fr["i18n"]["messages"]["nav.play"], "Jouer");
         // Missing key falls back to English bundle.
         assert!(fr["i18n"]["fallback_messages"]["nav.mods"].is_string());
+    }
+
+    #[test]
+    fn conflicts_health_quick_diagnostics_and_512_script_clamp_work_end_to_end() {
+        let (tmp, b) = fixture();
+        let src = tmp.path().join("src");
+        put(&src.join("vesper.exe"), "MZ");
+        put(&src.join("vesper_engine.dll"), "MZ");
+        put(&src.join("xess/libxess_fg.dll"), "MZ");
+        put(
+            &src.join("packages/pkg_a/vise.mod.json"),
+            r#"{"schema":"vise.mod.v1","id":"pkg_a","name":"Pkg A","load_order":0,"plugins":["plugins/dup.asi"]}"#,
+        );
+        put(&src.join("packages/pkg_a/plugins/dup.asi"), "MZ");
+        put(&src.join("packages/pkg_a/overrides/common/a.meta"), "a");
+        put(&src.join("packages/pkg_a/labels/american.json"), r#"{"CAR_1":"Alpha"}"#);
+        put(
+            &src.join("packages/pkg_b/vise.mod.json"),
+            r#"{"schema":"vise.mod.v1","id":"pkg_b","name":"Pkg B","load_order":2}"#,
+        );
+        put(&src.join("packages/pkg_b/overrides/common/a.meta"), "b");
+        put(&src.join("packages/pkg_b/labels/american.json"), r#"{"CAR_1":"Beta"}"#);
+        put(&src.join("plugins/dup.asi"), "MZ");
+
+        let conflicts_res = ok(&b, "get_conflicts", json!(["src"]));
+        assert_eq!(conflicts_res["counts"]["plugins"], 1);
+        assert_eq!(conflicts_res["counts"]["overrides"], 1);
+        assert_eq!(conflicts_res["counts"]["labels"], 1);
+        assert_eq!(conflicts_res["counts"]["total"], 3);
+        assert_eq!(conflicts_res["limits"]["max_scripts_cap"], 512);
+        assert_eq!(conflicts_res["limits"]["package_core_cap_bytes"], 512 * 1024 * 1024);
+
+        let health_res = ok(&b, "get_runner_health", json!(["src"]));
+        assert_eq!(health_res["health"]["profile"]["id"], "vesper_2_0");
+        assert_eq!(health_res["health"]["status"], "error"); // duplicate ASI error
+
+        // Quick one-click diagnostics export (zip and txt) without dialog.
+        let zip_res = ok(&b, "export_diagnostics", json!(["zip", true, null, "src"]));
+        assert!(Path::new(zip_res["path"].as_str().unwrap()).is_file());
+        assert_eq!(zip_res["format"], "zip");
+
+        let txt_res = ok(&b, "export_diagnostics", json!(["txt", true, null, "src"]));
+        let txt_path = Path::new(txt_res["path"].as_str().unwrap());
+        assert!(txt_path.is_file());
+        let txt_body = fs::read_to_string(txt_path).unwrap();
+        assert!(txt_body.contains("Vesper 2.0"));
+        assert!(txt_body.contains("dup.asi"));
+
+        // Guided config clamps luau.max_scripts to 512.
+        let cfg_res = ok(
+            &b,
+            "save_config_guided",
+            json!([{ "luau.max_scripts": "999", "vise.frame_gen_compat": "safe" }, "src"]),
+        );
+        assert_eq!(cfg_res["config"]["values"]["luau.max_scripts"], "512");
+        assert_eq!(cfg_res["config"]["values"]["vise.frame_gen_compat"], "safe");
     }
 }
