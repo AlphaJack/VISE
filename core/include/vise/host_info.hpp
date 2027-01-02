@@ -210,7 +210,9 @@ inline bool has_title_data(const std::filesystem::path& folder)
     return folder.is_absolute() && std::filesystem::is_directory(folder / "data" / "ttdb", ec) && !ec;
 }
 
+#ifndef _WIN32
 // The title's folder from VISE_GAME_DIR, as vise-vfs finds it outside Windows; empty when it is not one.
+// On Windows the core searches as the runner does (plugins/runner_paths.hpp find_game_root).
 inline std::filesystem::path title_dir_from_env()
 {
     const char* env = std::getenv("VISE_GAME_DIR");
@@ -219,6 +221,7 @@ inline std::filesystem::path title_dir_from_env()
     std::filesystem::path dir(env);
     return has_title_data(dir) ? dir : std::filesystem::path{};
 }
+#endif
 
 // UTF-8 form of an absolute folder without a trailing separator.
 inline std::string host_folder_utf8(const std::filesystem::path& folder)
