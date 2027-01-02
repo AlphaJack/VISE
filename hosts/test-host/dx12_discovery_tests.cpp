@@ -329,8 +329,56 @@ int run()
     if (const int rc = test_overlay_readiness(window.hwnd); rc != 0)
         return rc;
 
+    // 4. Peer vtable handoff (#794): verify policy, refcounted publish/query/release,
+    // and rejection of wrapped or non-module vtables.
+    {
+        using vise::core::Dx12PeerVtables;
+        using vise::core::dx12_can_reuse_peer_vtables;
+        using vise::core::publish_dx12_peer_vtables;
+        using vise::core::query_dx12_peer_vtables;
+        using vise::core::release_dx12_peer_vtables;
+
+        if (!dx12_can_reuse_peer_vtables(true, true, false) ||
+            dx12_can_reuse_peer_vtables(false, true, false) ||
+            dx12_can_reuse_peer_vtables(true, false, false) ||
+            dx12_can_reuse_peer_vtables(true, true, true)) {
+            return fail("dx12_can_reuse_peer_vtables returned unexpected result");
+        }
+
+        Dx12PeerVtables queried{};
+        if (query_dx12_peer_vtables(queried))
+            return fail("peer vtables were reported active before publication");
+
+        void* heap_vtable[16]{};
+        if (publish_dx12_peer_vtables(heap_vtable, queue_vtable, false, true))
+            return fail("non-module swapchain vtable was accepted for peer handoff");
+        if (publish_dx12_peer_vtables(swapchain_vtable, queue_vtable, true, true))
+            return fail("wrapped vtable was accepted for peer handoff");
+
+        if (!publish_dx12_peer_vtables(swapchain_vtable, queue_vtable, false, true))
+            return fail("module-backed peer vtable publication failed");
+        if (!publish_dx12_peer_vtables(swapchain_vtable, queue_vtable, false, true))
+            return fail("second peer publication did not increment refcount");
+
+        if (!query_dx12_peer_vtables(queried) ||
+            queried.swap_vtable != swapchain_vtable ||
+            queried.queue_vtable != queue_vtable ||
+            queried.wrapped ||
+            !queried.used_warp) {
+            return fail("query_dx12_peer_vtables did not return published vtables");
+        }
+
+        release_dx12_peer_vtables(swapchain_vtable, queue_vtable);
+        if (!query_dx12_peer_vtables(queried))
+            return fail("peer vtables cleared prematurely while second owner held a ref");
+
+        release_dx12_peer_vtables(swapchain_vtable, queue_vtable);
+        if (query_dx12_peer_vtables(queried))
+            return fail("peer vtables stayed active after last owner released");
+    }
+
     std::printf("VISE DX12 discovery tests (WARP): Present=%p ResizeBuffers=%p ExecuteCommandLists=%p "
-                "(re-entrant probe and independent COM vtable match passed)\n",
+                "(re-entrant probe, independent COM vtable match, and peer vtable handoff passed)\n",
                 first.swapchain_present,
                 first.swapchain_resize_buffers,
                 first.command_queue_execute_lists);

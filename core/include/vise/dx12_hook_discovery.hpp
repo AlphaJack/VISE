@@ -102,6 +102,33 @@ void note_frame_gen_install_skipped() noexcept;
 // shared dxgi.dll / d3d12.dll slots so a late-loaded interposer can run.
 bool frame_gen_shared_slots_restored() noexcept;
 
+// Process-scoped handoff of already-discovered module-backed DX12 vtables
+// between peer VISE overlays (e.g. vise-menu.asi and vise_core.dll). Reusing
+// the peer's vtables avoids calling CreateSwapChainForHwnd a second time after
+// a peer has already patched IDXGISwapChain::Present, which otherwise triggers
+// Steam's GameOverlayRenderer64.dll to re-hook the VISE detour and create a
+// Present recursion cycle (#794).
+struct Dx12PeerVtables {
+    void** swap_vtable = nullptr;
+    void** queue_vtable = nullptr;
+    bool wrapped = false;
+    bool used_warp = false;
+};
+
+[[nodiscard]] constexpr bool dx12_can_reuse_peer_vtables(bool swap_in_module,
+                                                         bool queue_in_module,
+                                                         bool wrapped) noexcept
+{
+    return swap_in_module && queue_in_module && !wrapped;
+}
+
+bool publish_dx12_peer_vtables(void** swap_vtable,
+                               void** queue_vtable,
+                               bool wrapped,
+                               bool used_warp) noexcept;
+bool query_dx12_peer_vtables(Dx12PeerVtables& out) noexcept;
+void release_dx12_peer_vtables(void** swap_vtable, void** queue_vtable) noexcept;
+
 } // namespace vise::core
 
 #endif // _WIN32

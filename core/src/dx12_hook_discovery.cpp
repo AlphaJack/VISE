@@ -451,6 +451,7 @@ constexpr const wchar_t* kFrameGenSubdirs[] = {
 };
 
 constexpr LONG kFrameGenSharedMagic = 0x56474631L; // 'VFG1'
+constexpr LONG kPeerVtablesMagic = 0x56505631L;    // 'VPV1'
 
 struct FrameGenSharedHooks {
     volatile LONG magic;
@@ -458,6 +459,58 @@ struct FrameGenSharedHooks {
     void* volatile slots[frame_gen_slot_count];
     void* volatile reals[frame_gen_slot_count];
 };
+
+struct PeerDx12VtablesRecord {
+    volatile LONG magic;
+    volatile LONG lock;
+    volatile LONG active_count;
+    volatile LONG flags; // bit 0 = wrapped, bit 1 = used_warp
+    void* volatile swap_vtable;
+    void* volatile queue_vtable;
+};
+
+void format_pid_mapping_name(wchar_t* dst, std::size_t capacity, const wchar_t* prefix) noexcept
+{
+    if (dst == nullptr || capacity == 0u)
+        return;
+    std::size_t pos = 0u;
+    append_literal(dst, capacity, pos, prefix);
+    append_hex(dst, capacity, pos, static_cast<uint64_t>(GetCurrentProcessId()));
+}
+
+void acquire_peer_spinlock(volatile LONG* lock) noexcept
+{
+    while (InterlockedCompareExchange(lock, 1L, 0L) != 0L)
+        SwitchToThread();
+}
+
+void release_peer_spinlock(volatile LONG* lock) noexcept
+{
+    InterlockedExchange(lock, 0L);
+}
+
+bool address_is_executable(const void* address) noexcept
+{
+    if (address == nullptr)
+        return false;
+    MEMORY_BASIC_INFORMATION info{};
+    constexpr DWORD flags = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                            PAGE_EXECUTE_WRITECOPY;
+    return VirtualQuery(address, &info, sizeof(info)) == sizeof(info) &&
+           info.State == MEM_COMMIT && (info.Protect & PAGE_GUARD) == 0u &&
+           (info.Protect & flags) != 0u;
+}
+
+bool address_is_in_loaded_module(const void* address) noexcept
+{
+    if (address == nullptr)
+        return false;
+    HMODULE module = nullptr;
+    const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    return GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(address), &module) != FALSE &&
+           module != nullptr;
+}
 
 struct FrameGenWatch {
     std::mutex mutex;
@@ -616,14 +669,18 @@ FrameGenSharedHooks* frame_gen_shared_hooks() noexcept
 {
     static FrameGenSharedHooks* record = []() noexcept -> FrameGenSharedHooks* {
         // Process-lifetime mapping shared by vise_core.dll and vise-menu.asi.
+        // Scoped by PID so launcher and child game processes never alias pointers.
         // The handle and view are intentionally not released.
+        wchar_t name[96]{};
+        format_pid_mapping_name(name, sizeof(name) / sizeof(name[0]),
+                                L"Local\\VISE.FrameGen.SharedHooks.v1.");
         const HANDLE mapping = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             nullptr,
             PAGE_READWRITE,
             0u,
             static_cast<DWORD>(sizeof(FrameGenSharedHooks)),
-            L"Local\\VISE.FrameGen.SharedHooks.v1");
+            name);
         if (mapping == nullptr)
             return nullptr;
         void* const view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0u, 0u, sizeof(FrameGenSharedHooks));
@@ -635,6 +692,33 @@ FrameGenSharedHooks* frame_gen_shared_hooks() noexcept
         if (InterlockedCompareExchange(&hooks->magic, kFrameGenSharedMagic, 0L) == 0L)
             hooks->version = 1L;
         return hooks;
+    }();
+    return record;
+}
+
+PeerDx12VtablesRecord* peer_dx12_vtables_record() noexcept
+{
+    static PeerDx12VtablesRecord* record = []() noexcept -> PeerDx12VtablesRecord* {
+        wchar_t name[96]{};
+        format_pid_mapping_name(name, sizeof(name) / sizeof(name[0]),
+                                L"Local\\VISE.Dx12.PeerVtables.v1.");
+        const HANDLE mapping = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            nullptr,
+            PAGE_READWRITE,
+            0u,
+            static_cast<DWORD>(sizeof(PeerDx12VtablesRecord)),
+            name);
+        if (mapping == nullptr)
+            return nullptr;
+        void* const view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0u, 0u, sizeof(PeerDx12VtablesRecord));
+        if (view == nullptr) {
+            CloseHandle(mapping);
+            return nullptr;
+        }
+        auto* peer = static_cast<PeerDx12VtablesRecord*>(view);
+        (void)InterlockedCompareExchange(&peer->magic, kPeerVtablesMagic, 0L);
+        return peer;
     }();
     return record;
 }
@@ -785,6 +869,105 @@ void note_frame_gen_install_skipped() noexcept
 bool frame_gen_shared_slots_restored() noexcept
 {
     return g_frame_gen_shared_slots_restored.load(std::memory_order_acquire);
+}
+
+bool publish_dx12_peer_vtables(void** swap_vtable,
+                               void** queue_vtable,
+                               bool wrapped,
+                               bool used_warp) noexcept
+{
+    if (swap_vtable == nullptr || queue_vtable == nullptr)
+        return false;
+    const bool swap_in_module = address_is_in_loaded_module(swap_vtable);
+    const bool queue_in_module = address_is_in_loaded_module(queue_vtable);
+    if (!dx12_can_reuse_peer_vtables(swap_in_module, queue_in_module, wrapped))
+        return false;
+
+    PeerDx12VtablesRecord* record = peer_dx12_vtables_record();
+    if (record == nullptr || record->magic != kPeerVtablesMagic)
+        return false;
+
+    acquire_peer_spinlock(&record->lock);
+    const LONG current_count = record->active_count;
+    if (current_count <= 0L) {
+        record->swap_vtable = static_cast<void*>(swap_vtable);
+        record->queue_vtable = static_cast<void*>(queue_vtable);
+        record->flags = (wrapped ? 1L : 0L) | (used_warp ? 2L : 0L);
+        record->active_count = 1L;
+    } else if (record->swap_vtable == static_cast<void*>(swap_vtable) &&
+               record->queue_vtable == static_cast<void*>(queue_vtable)) {
+        record->active_count = current_count + 1L;
+    } else {
+        release_peer_spinlock(&record->lock);
+        return false;
+    }
+    release_peer_spinlock(&record->lock);
+    return true;
+}
+
+bool query_dx12_peer_vtables(Dx12PeerVtables& out) noexcept
+{
+    out = Dx12PeerVtables{};
+    PeerDx12VtablesRecord* record = peer_dx12_vtables_record();
+    if (record == nullptr || record->magic != kPeerVtablesMagic)
+        return false;
+
+    void** swap_vtable = nullptr;
+    void** queue_vtable = nullptr;
+    LONG flags = 0L;
+    bool active = false;
+    acquire_peer_spinlock(&record->lock);
+    if (record->active_count > 0L) {
+        swap_vtable = static_cast<void**>(record->swap_vtable);
+        queue_vtable = static_cast<void**>(record->queue_vtable);
+        flags = record->flags;
+        active = (swap_vtable != nullptr && queue_vtable != nullptr);
+    }
+    release_peer_spinlock(&record->lock);
+
+    const bool wrapped = (flags & 1L) != 0L;
+    if (!active ||
+        !dx12_can_reuse_peer_vtables(address_is_in_loaded_module(swap_vtable),
+                                     address_is_in_loaded_module(queue_vtable),
+                                     wrapped)) {
+        return false;
+    }
+
+    if (!address_is_executable(swap_vtable[Dx12VtableDiscovery::swapchain_present_slot]) ||
+        !address_is_executable(swap_vtable[Dx12VtableDiscovery::swapchain_resize_buffers_slot]) ||
+        !address_is_executable(queue_vtable[Dx12VtableDiscovery::command_queue_execute_lists_slot])) {
+        return false;
+    }
+
+    out.swap_vtable = swap_vtable;
+    out.queue_vtable = queue_vtable;
+    out.wrapped = wrapped;
+    out.used_warp = (flags & 2L) != 0L;
+    return true;
+}
+
+void release_dx12_peer_vtables(void** swap_vtable, void** queue_vtable) noexcept
+{
+    if (swap_vtable == nullptr || queue_vtable == nullptr)
+        return;
+    PeerDx12VtablesRecord* record = peer_dx12_vtables_record();
+    if (record == nullptr || record->magic != kPeerVtablesMagic)
+        return;
+
+    acquire_peer_spinlock(&record->lock);
+    if (record->active_count > 0L &&
+        record->swap_vtable == static_cast<void*>(swap_vtable) &&
+        record->queue_vtable == static_cast<void*>(queue_vtable)) {
+        const LONG remaining = record->active_count - 1L;
+        record->active_count = remaining;
+        if (remaining <= 0L) {
+            record->active_count = 0L;
+            record->flags = 0L;
+            record->swap_vtable = nullptr;
+            record->queue_vtable = nullptr;
+        }
+    }
+    release_peer_spinlock(&record->lock);
 }
 
 } // namespace vise::core

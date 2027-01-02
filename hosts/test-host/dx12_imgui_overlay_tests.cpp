@@ -2400,6 +2400,52 @@ int run()
         state.cpp_render_callbacks != cpp_callbacks_before_uninstall)
         return fail("overlay callbacks ran after uninstall()");
 
+    // Peer vtable handoff (#794): simulate vise-menu.asi having already probed
+    // and published the module-backed DX12 vtables, then verify Dx12ImGuiOverlay::install()
+    // chains directly onto those vtables without needing a second swapchain probe,
+    // services live presents, and cleanly restores slots on uninstall.
+    {
+        void** const swap_vt = *reinterpret_cast<void***>(dx12.swap_chain.Get());
+        void** const queue_vt = *reinterpret_cast<void***>(dx12.command_queue.Get());
+        void* const orig_present_slot = swap_vt[Dx12ImGuiOverlay::present_vtable_slot];
+        if (!vise::core::publish_dx12_peer_vtables(swap_vt, queue_vt, false, true))
+            return fail("failed to publish simulated peer vtables for #794 test");
+
+        Dx12ImGuiOverlay peer_overlay;
+        peer_overlay.set_visible(false);
+        const HRESULT peer_hr = peer_overlay.install(/*prefer_warp=*/true);
+        if (FAILED(peer_hr)) {
+            vise::core::release_dx12_peer_vtables(swap_vt, queue_vt);
+            return fail_hr("Dx12ImGuiOverlay::install (peer vtable handoff)", peer_hr);
+        }
+        if (swap_vt[Dx12ImGuiOverlay::present_vtable_slot] == orig_present_slot) {
+            peer_overlay.uninstall();
+            vise::core::release_dx12_peer_vtables(swap_vt, queue_vt);
+            return fail("peer vtable handoff did not patch swapchain Present slot");
+        }
+        ID3D12CommandList* lists[] = {dx12.command_list.Get()};
+        dx12.command_queue->ExecuteCommandLists(1u, lists);
+        hr = dx12.swap_chain->Present(0u, 0u);
+        if (FAILED(hr)) {
+            peer_overlay.uninstall();
+            vise::core::release_dx12_peer_vtables(swap_vt, queue_vt);
+            return fail_hr("Present (peer vtable handoff)", hr);
+        }
+        if (peer_overlay.stats().present_calls == 0u ||
+            peer_overlay.stats().presents_serviced == 0u) {
+            peer_overlay.uninstall();
+            vise::core::release_dx12_peer_vtables(swap_vt, queue_vt);
+            return fail("peer vtable handoff did not service live Present");
+        }
+        peer_overlay.uninstall();
+        vise::core::release_dx12_peer_vtables(swap_vt, queue_vt);
+        if (swap_vt[Dx12ImGuiOverlay::present_vtable_slot] != orig_present_slot)
+            return fail("peer vtable handoff did not restore swapchain Present slot on uninstall");
+        vise::core::Dx12PeerVtables after{};
+        if (vise::core::query_dx12_peer_vtables(after))
+            return fail("peer vtable record was not cleared after both owners released");
+    }
+
     session.stop();
     if (state.shutdown_logs != 1u || core.ui_count() != 0u)
         return fail("unexpected plugin shutdown state");

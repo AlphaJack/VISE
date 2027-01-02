@@ -817,6 +817,10 @@ private:
     void shutdown_renderer() noexcept;
     HRESULT install_slots(IDXGISwapChain3* swap_chain, ID3D12CommandQueue* queue_to_hook,
                           ID3D12CommandQueue* command_queue, const Dx12VtableDiscovery* probe) noexcept;
+    HRESULT install_vtable_slots(void** swap_vtable, void** queue_vtable,
+                                 IDXGISwapChain3* swap_chain, ID3D12CommandQueue* queue_to_hook,
+                                 ID3D12CommandQueue* command_queue, const Dx12VtableDiscovery* probe,
+                                 bool from_peer, bool used_warp) noexcept;
     void release_pinned_modules() noexcept;
     FrameGenCompatMode effective_frame_gen_mode() const noexcept;
     FrameGenSignals effective_frame_gen_signals() const noexcept;
@@ -899,6 +903,9 @@ private:
     VtableHook set_color_space_hook_{};
     HMODULE pinned_swapchain_module_ = nullptr;
     HMODULE pinned_queue_module_ = nullptr;
+    bool published_peer_vtables_ = false;
+    void** published_swap_vtable_ = nullptr;
+    void** published_queue_vtable_ = nullptr;
 
     IDXGISwapChain3* target_swap_chain_ = nullptr;
     ID3D12CommandQueue* target_command_queue_ = nullptr;

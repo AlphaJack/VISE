@@ -1689,6 +1689,21 @@ HRESULT Dx12ImGuiOverlay::install(bool prefer_warp) noexcept
     if (decision == FrameGenInstallDecision::skip_shared_vtable)
         return frame_gen_skip_hr();
 
+    // Reuse module-backed DX12 vtables already discovered by a peer VISE
+    // overlay in this process (e.g. vise-menu.asi before vise_core.dll) so we
+    // never call CreateSwapChainForHwnd after IDXGISwapChain::Present has been
+    // patched. Under Steam Overlay (GameOverlayRenderer64.dll), a post-patch
+    // CreateSwapChainForHwnd causes Steam to re-hook the VISE detour and form
+    // a Present recursion cycle that freezes output (#794).
+    Dx12PeerVtables peer{};
+    if (query_dx12_peer_vtables(peer)) {
+        const HRESULT peer_hr = install_vtable_slots(
+            peer.swap_vtable, peer.queue_vtable, nullptr, nullptr, nullptr, nullptr,
+            /*from_peer=*/true, peer.used_warp);
+        if (SUCCEEDED(peer_hr) || is_frame_gen_safe_skip(static_cast<uint32_t>(peer_hr)))
+            return peer_hr;
+    }
+
     // probe_dx12_vtables and the temp device below each call D3D12CreateDevice.
     // The live installer in core_dll waits until the first script tick plus the
     // settle window before it gets here. Calling this during VODKA boot
@@ -1763,15 +1778,39 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
                                         ID3D12CommandQueue* command_queue,
                                         const Dx12VtableDiscovery* probe) noexcept
 {
+    if (swap_chain == nullptr || queue_to_hook == nullptr) {
+        last_hr_.store(E_POINTER, std::memory_order_relaxed);
+        return E_POINTER;
+    }
+    void** const swap_vtable = *reinterpret_cast<void***>(swap_chain);
+    void** const queue_vtable = *reinterpret_cast<void***>(queue_to_hook);
+    return install_vtable_slots(
+        swap_vtable, queue_vtable, swap_chain, queue_to_hook, command_queue, probe,
+        /*from_peer=*/false, probe != nullptr ? probe->used_warp : false);
+}
+
+HRESULT Dx12ImGuiOverlay::install_vtable_slots(void** swap_vtable,
+                                               void** queue_vtable,
+                                               IDXGISwapChain3* swap_chain,
+                                               ID3D12CommandQueue* queue_to_hook,
+                                               ID3D12CommandQueue* command_queue,
+                                               const Dx12VtableDiscovery* probe,
+                                               bool from_peer,
+                                               bool used_warp) noexcept
+{
     ComPtr<IDXGISwapChain3> retained_chain = swap_chain;
     ComPtr<ID3D12CommandQueue> retained_queue = queue_to_hook;
     ComPtr<ID3D12CommandQueue> observed = command_queue;
-    void** const swap_vtable = *reinterpret_cast<void***>(swap_chain);
-    void** const queue_vtable = *reinterpret_cast<void***>(queue_to_hook);
     if (swap_vtable == nullptr || queue_vtable == nullptr) {
         last_hr_.store(E_POINTER, std::memory_order_relaxed);
         return E_POINTER;
     }
+    void* swap_vtable_holder = static_cast<void*>(swap_vtable);
+    void* queue_vtable_holder = static_cast<void*>(queue_vtable);
+    void* const swap_hook_obj = swap_chain != nullptr ? static_cast<void*>(swap_chain)
+                                                      : static_cast<void*>(&swap_vtable_holder);
+    void* const queue_hook_obj = queue_to_hook != nullptr ? static_cast<void*>(queue_to_hook)
+                                                          : static_cast<void*>(&queue_vtable_holder);
 
     const Dx12VtableDiscovery live{S_OK, swap_vtable[present_vtable_slot],
                                     swap_vtable[resize_buffers_vtable_slot],
@@ -1827,7 +1866,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
 
     bool published_shared = false;
     void* orig_present = nullptr;
-    if (!present_hook_.install(swap_chain,
+    if (!present_hook_.install(swap_hook_obj,
                                present_vtable_slot,
                                reinterpret_cast<void*>(&detour_present),
                                &orig_present, live.swapchain_present) ||
@@ -1848,7 +1887,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     g_orig_resize_buffers.store(nullptr, std::memory_order_release);
     if (patch_resize) {
         void* orig_resize = nullptr;
-        if (!resize_buffers_hook_.install(swap_chain,
+        if (!resize_buffers_hook_.install(swap_hook_obj,
                                           resize_buffers_vtable_slot,
                                           reinterpret_cast<void*>(&detour_resize_buffers),
                                           &orig_resize, live.swapchain_resize_buffers)) {
@@ -1876,7 +1915,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
         present1_fn != reinterpret_cast<void*>(&detour_present) &&
         present1_fn != reinterpret_cast<void*>(&detour_present1)) {
         void* orig_present1 = nullptr;
-        if (present1_hook_.install(swap_chain,
+        if (present1_hook_.install(swap_hook_obj,
                                    present1_vtable_slot,
                                    reinterpret_cast<void*>(&detour_present1),
                                    &orig_present1, present1_fn)) {
@@ -1896,7 +1935,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
         resize1_fn != reinterpret_cast<void*>(&detour_resize_buffers) &&
         resize1_fn != reinterpret_cast<void*>(&detour_resize_buffers1)) {
         void* orig_resize1 = nullptr;
-        if (resize_buffers1_hook_.install(swap_chain,
+        if (resize_buffers1_hook_.install(swap_hook_obj,
                                           resize_buffers1_vtable_slot,
                                           reinterpret_cast<void*>(&detour_resize_buffers1),
                                           &orig_resize1, resize1_fn)) {
@@ -1913,7 +1952,7 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
     picture_gpu_set_execute_lists_fn(nullptr);
     if (patch_execute) {
         void* orig_exec = nullptr;
-        if (!execute_lists_hook_.install(queue_to_hook,
+        if (!execute_lists_hook_.install(queue_hook_obj,
                                          execute_lists_vtable_slot,
                                          reinterpret_cast<void*>(&detour_execute_command_lists),
                                          &orig_exec, live.command_queue_execute_lists) ||
@@ -1943,16 +1982,27 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
             published_shared = true;
     }
 
-    target_swap_chain_ = probe ? nullptr : swap_chain;
+    const bool auto_hook_mode = (probe != nullptr) || from_peer;
+    target_swap_chain_ = auto_hook_mode ? nullptr : swap_chain;
     target_command_queue_ = command_queue;
     // Only keep strong refs to temporary probe objects when their vtable does
     // not live inside a pinned module. Keeping a dummy probe swapchain alive
     // after ScopedTempWindow destroys its HWND leaves a zombie flip-model
     // swapchain attached to a dead window for the rest of the process.
-    const bool keep_chain_ref = (probe == nullptr) || (pinned_swapchain_module_ == nullptr);
-    const bool keep_queue_ref = (probe == nullptr) || (pinned_queue_module_ == nullptr);
+    const bool keep_chain_ref = (!auto_hook_mode) || (pinned_swapchain_module_ == nullptr);
+    const bool keep_queue_ref = (!auto_hook_mode) || (pinned_queue_module_ == nullptr);
     hook_chain_ = keep_chain_ref ? std::move(retained_chain) : ComPtr<IDXGISwapChain3>{};
     hook_queue_ = keep_queue_ref ? std::move(retained_queue) : ComPtr<ID3D12CommandQueue>{};
+    if (auto_hook_mode &&
+        dx12_can_reuse_peer_vtables(pinned_swapchain_module_ != nullptr,
+                                    pinned_queue_module_ != nullptr,
+                                    match == Dx12ProbeMatch::wrapped) &&
+        publish_dx12_peer_vtables(swap_vtable, queue_vtable,
+                                  match == Dx12ProbeMatch::wrapped, used_warp)) {
+        published_peer_vtables_ = true;
+        published_swap_vtable_ = swap_vtable;
+        published_queue_vtable_ = queue_vtable;
+    }
     observed_queue_ = std::move(observed);
     last_bound_present_ms_ = 0u;
     rebind_candidate_ = nullptr;
@@ -2021,6 +2071,13 @@ void Dx12ImGuiOverlay::uninstall() noexcept
         resize_buffers1_hook_.uninstall();
         execute_lists_hook_.uninstall();
         picture_gpu_set_execute_lists_fn(nullptr);
+
+        if (published_peer_vtables_) {
+            release_dx12_peer_vtables(published_swap_vtable_, published_queue_vtable_);
+            published_peer_vtables_ = false;
+            published_swap_vtable_ = nullptr;
+            published_queue_vtable_ = nullptr;
+        }
 
         if (g_active_overlay == this)
             g_active_overlay = nullptr;
