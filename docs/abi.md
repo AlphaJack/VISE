@@ -47,7 +47,8 @@ VISE_PLUGIN_START_EARLY(const vise_target_image_info_v1 *image);
 
 VISE calls it once, as soon as it has found the game in memory. That is seconds before
 `vise_plugin_init`, which still runs as usual. There is no host table yet, so the plugin
-cannot log or register anything, and it must keep what it needs until init. The game does
+cannot log or register anything, and it must keep what it needs until init. It can read VISE's folders,
+release and features through the core's `vise_core_get_host_info_v1` export (ABI 1.12, see Host API). The game does
 not wait for the call, so keep it short. `image` is valid during the call only. VISE skips
 it for plugins in package folders, for plugins that import `ViceHook.dll` (also through another DLL), and when
 `enable_plugin_watch` is on, because plugins then run from copies. An older VISE ignores the
@@ -154,7 +155,7 @@ ABI 1.12 appends `host_info` directly after `read_log` on `vise_host_api_v1` (`"
 | `mods_dir` | The loose runner mods folder (`mods/`) |
 | `features`, `feature_count` | The `features` list of the installed `vise-bundle.json` (such as `"packages"`); `features` is `NULL` when the count is `0` |
 
-Every view is UTF-8, not NUL-terminated, and stays valid for the life of the host session. Folders are absolute and have no trailing separator. A value the host does not know is an empty view. In C++, `vise::Host::host_info()` fills the size for you and `vise::Host::has_feature("packages")` checks the list (false on hosts older than 1.12).
+Every view is UTF-8, not NUL-terminated, and stays valid for the life of the host session. Folders are absolute and have no trailing separator. A value the host does not know is an empty view. `vise_plugin_start_early` has no host table, so the core also exports `vise_core_get_host_info_v1(vise_host_info_v1 *out_info)` (`core/include/vise/core_runtime.h`; find it with `GetProcAddress(GetModuleHandleW(L"vise_core.dll"), ...)`, or `dlsym` in `libvise_core.so`). It returns the same information from just before the early plugins start, and its views stay valid for the life of the process. In C++, `vise::Host::host_info()` fills the size for you and `vise::Host::has_feature("packages")` checks the list (false on hosts older than 1.12).
 
 Arguments and return values cross `invoke_native` and `invoke_interface` through the fixed-capacity, allocation-free `vise_native_ctx_v1` struct (`size`, `arg_count` up to `VISE_NATIVE_MAX_ARGS = 16`, `return_count` up to `VISE_NATIVE_MAX_RETURNS = 4`, `flags = 0`, `args[16]`, `returns[4]`). Each 64-bit slot matches an 8-byte RAGE script stack cell (16-byte entity handles and 3D vectors span 2 consecutive slots). Plugins must check `query_capability("natives")` before calling native APIs and may call `invoke_native` / `invoke_interface` only on the active script thread (`VISE_ERR_UNAVAILABLE` during init, overlay UI dispatch, and shutdown). See [docs/natives-abi-1.1.md](natives-abi-1.1.md) for slot encoding rules and error codes.
 

@@ -31,6 +31,7 @@ struct vise_early_hook_desc_v1 {
 
 using EarlyRegFn = int(VISE_CALL*)(const vise_early_hook_desc_v1*, uint32_t*);
 using EarlyUnregFn = int(VISE_CALL*)(uint32_t);
+using HostInfoFn = vise_status_t(VISE_CALL*)(vise_host_info_v1*);
 using TargetFn = int64_t(int64_t);
 
 constexpr uint64_t kEarlyFnARva = 0x1000u;
@@ -52,6 +53,27 @@ std::atomic<int> g_reg_b_status{-999};
 std::atomic<int> g_dup_status{-999};
 std::atomic<int> g_mismatch_status{-999};
 std::atomic<int> g_thunk_status{-999};
+// ABI 1.12: what start_early reads through vise_core_get_host_info_v1, and whether init's host_info agrees.
+std::atomic<int> g_early_info_status{-999};
+std::atomic<int> g_init_info_status{-999};
+std::atomic<int> g_init_info_same{0};
+vise_host_info_v1 g_early_info{};
+char g_early_root[1024]{};
+char g_early_plugins[1024]{};
+char g_early_version[64]{};
+
+void copy_view(vise_str_view_t view, char* out, std::size_t cap) noexcept
+{
+    const std::size_t n = view.data && view.len < cap ? view.len : 0u;
+    if (n > 0u)
+        std::memcpy(out, view.data, n);
+    out[n] = '\0';
+}
+
+bool same_view(vise_str_view_t a, vise_str_view_t b) noexcept
+{
+    return a.len == b.len && (a.len == 0u || std::memcmp(a.data, b.data, a.len) == 0);
+}
 
 int64_t early_detour_a(int64_t x)
 {
@@ -87,6 +109,12 @@ struct EarlyFixtureState {
     int thunk_status;
     int calls_a;
     int calls_b;
+    int early_info_status;
+    int init_info_status;
+    int init_info_same;
+    char early_root[1024];
+    char early_plugins[1024];
+    char early_version[64];
 };
 
 VISE_PLUGIN_START_EARLY(const vise_target_image_info_v1* image)
@@ -96,6 +124,19 @@ VISE_PLUGIN_START_EARLY(const vise_target_image_info_v1* image)
     if (!core || !image || image->base_address == 0u) {
         g_early_ran.store(true, std::memory_order_release);
         return;
+    }
+    if (const auto info_fn = reinterpret_cast<HostInfoFn>(
+            reinterpret_cast<void*>(GetProcAddress(core, "vise_core_get_host_info_v1")))) {
+        vise_host_info_v1 info{};
+        info.size = sizeof(info);
+        const vise_status_t status = info_fn(&info);
+        if (status == VISE_OK) {
+            g_early_info = info;
+            copy_view(info.runner_root, g_early_root, sizeof(g_early_root));
+            copy_view(info.plugins_dir, g_early_plugins, sizeof(g_early_plugins));
+            copy_view(info.version, g_early_version, sizeof(g_early_version));
+        }
+        g_early_info_status.store(status, std::memory_order_release);
     }
     const auto reg_fn = reinterpret_cast<EarlyRegFn>(
         reinterpret_cast<void*>(GetProcAddress(core, "vise_core_early_register_hook_v1")));
@@ -160,8 +201,23 @@ VISE_PLUGIN_START_EARLY(const vise_target_image_info_v1* image)
     g_early_ran.store(true, std::memory_order_release);
 }
 
-VISE_PLUGIN_ENTRY(const vise_host_api_v1* /*host*/, vise_plugin_info_v1* info)
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 {
+    vise_host_info_v1 host_info{};
+    const vise_status_t info_status = vise::Host(host).host_info(&host_info);
+    g_init_info_status.store(info_status, std::memory_order_release);
+    if (info_status == VISE_OK) {
+        const auto& early = g_early_info;
+        g_init_info_same.store(
+            same_view(host_info.version, early.version) && same_view(host_info.runner_root, early.runner_root) &&
+                    same_view(host_info.game_dir, early.game_dir) &&
+                    same_view(host_info.plugins_dir, early.plugins_dir) &&
+                    same_view(host_info.packages_dir, early.packages_dir) &&
+                    host_info.feature_count == early.feature_count
+                ? 1
+                : 0,
+            std::memory_order_release);
+    }
     g_init_ran.store(true, std::memory_order_release);
     return vise::fill_info(info, "early-hook-fixture", "1.0.0", "VISE");
 }
@@ -188,6 +244,12 @@ VISE_PLUGIN_EXPORT void VISE_CALL early_fixture_get_state(EarlyFixtureState* out
     out->thunk_status = g_thunk_status.load(std::memory_order_acquire);
     out->calls_a = g_calls_a.load(std::memory_order_relaxed);
     out->calls_b = g_calls_b.load(std::memory_order_relaxed);
+    out->early_info_status = g_early_info_status.load(std::memory_order_acquire);
+    out->init_info_status = g_init_info_status.load(std::memory_order_acquire);
+    out->init_info_same = g_init_info_same.load(std::memory_order_acquire);
+    std::memcpy(out->early_root, g_early_root, sizeof(out->early_root));
+    std::memcpy(out->early_plugins, g_early_plugins, sizeof(out->early_plugins));
+    std::memcpy(out->early_version, g_early_version, sizeof(out->early_version));
 }
 
 VISE_PLUGIN_EXPORT int VISE_CALL early_fixture_unregister_a(void)

@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -589,8 +590,7 @@ private:
     const vise::core::NativeRegistry* native_registry_ = nullptr;
     std::atomic<const vise::core::LogHistory*> log_history_{nullptr};
     std::atomic<std::size_t> plugin_objects_{0}; // Live Plugin objects; see set_log_history.
-    vise::core::HostInfo host_info_{};
-    std::vector<vise_str_view_t> host_feature_views_{};
+    std::unique_ptr<const vise::core::PublishedHostInfo> host_info_{};
     std::atomic<bool> has_host_info_{false};
     std::atomic<bool> overlay_enabled_{false};
     bool lifecycle_active_ = false;

@@ -777,6 +777,19 @@ vise::linux_preload::DeferredWorkerGate g_worker_gate{};
 void cache_libc_interpose_targets(bool allow_module_lookup) noexcept;
 #endif
 
+// What vise_core_get_host_info_v1 reports (ABI 1.12), set before the plugins load. Plugins keep views into
+// it, so a later bootstrap publishes a new one and the old one stays.
+std::atomic<const vise::core::PublishedHostInfo*> g_published_host_info{nullptr};
+
+void publish_host_info(vise::core::HostInfo info) noexcept
+{
+    try {
+        g_published_host_info.store(new vise::core::PublishedHostInfo(std::move(info)),
+                                    std::memory_order_release);
+    } catch (...) {
+    }
+}
+
 class LinuxCoreRuntime {
 public:
     LinuxCoreRuntime() = default;
@@ -1286,7 +1299,8 @@ private:
                 host_info.mods_dir = vise::core::host_folder_utf8(root_path / "mods");
                 host_info.profiles_dir =
                     vise::core::host_folder_utf8(root_path / utf8_to_path(config.profiles_dir));
-                (void)core.set_host_info(std::move(host_info)); // Before any plugin loads.
+                (void)core.set_host_info(host_info); // Before any plugin loads.
+                publish_host_info(std::move(host_info));
             }
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
@@ -2114,6 +2128,17 @@ VISE_INTERPOSE int pthread_create(pthread_t* thread,
     return real(thread, attr, start_routine, arg);
 }
 #endif
+
+VISE_CORE_API vise_status_t VISE_CALL vise_core_get_host_info_v1(vise_host_info_v1* out_info)
+{
+    if (!out_info || out_info->size < sizeof(vise_host_info_v1))
+        return VISE_ERR_INVALID_ARG;
+    const auto* published = g_published_host_info.load(std::memory_order_acquire);
+    if (!published)
+        return VISE_ERR_UNAVAILABLE;
+    vise::core::fill_host_info(*published, out_info);
+    return VISE_OK;
+}
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap_utf8(const char* root_dir)
 {

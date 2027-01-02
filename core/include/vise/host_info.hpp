@@ -3,6 +3,8 @@
 // What the host reports through host->host_info (ABI 1.12): its folders, its
 // version and the feature list of the installed vise-bundle.json.
 
+#include <vise.h>
+
 #include <cstddef>
 #include <cstdlib>
 #include <system_error>
@@ -11,6 +13,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vise::core {
@@ -27,6 +30,43 @@ struct HostInfo {
     std::string profiles_dir;
     std::vector<std::string> features;
 };
+
+// HostInfo with the views host_info hands out. Not copyable or movable: the views point into it.
+struct PublishedHostInfo {
+    explicit PublishedHostInfo(HostInfo from) : info(std::move(from))
+    {
+        feature_views.reserve(info.features.size());
+        for (const auto& feature : info.features)
+            feature_views.push_back({feature.data(), feature.size()});
+    }
+    PublishedHostInfo(const PublishedHostInfo&) = delete;
+    PublishedHostInfo& operator=(const PublishedHostInfo&) = delete;
+
+    const HostInfo info;
+    std::vector<vise_str_view_t> feature_views;
+};
+
+// Fills *out (size at least sizeof(vise_host_info_v1), checked by the caller) with views into published.
+inline void fill_host_info(const PublishedHostInfo& published, vise_host_info_v1* out) noexcept
+{
+    const auto view_of = [](const std::string& text) noexcept -> vise_str_view_t {
+        return {text.empty() ? nullptr : text.data(), text.size()};
+    };
+    const auto& info = published.info;
+    out->size = sizeof(vise_host_info_v1);
+    out->reserved = 0u;
+    out->version = view_of(info.version);
+    out->runner_root = view_of(info.runner_root);
+    out->game_dir = view_of(info.game_dir);
+    out->config_file = view_of(info.config_file);
+    out->plugins_dir = view_of(info.plugins_dir);
+    out->scripts_dir = view_of(info.scripts_dir);
+    out->packages_dir = view_of(info.packages_dir);
+    out->mods_dir = view_of(info.mods_dir);
+    out->profiles_dir = view_of(info.profiles_dir);
+    out->features = published.feature_views.empty() ? nullptr : published.feature_views.data();
+    out->feature_count = published.feature_views.size();
+}
 
 struct BundleManifest {
     std::string version;

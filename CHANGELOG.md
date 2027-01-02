@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **Host Folders, Version & Features for Plugins (`sdk/`, `core/`, `adapters/linux_preload/`, ABI 1.12):** appends `host_info` to `vise_host_api_v1` (`"host_info"` capability). It fills `vise_host_info_v1` with the runner root, the title's folder, `vise.ini`, the plugins, scripts, packages, mods and profiles folders VISE uses, the VISE release and the `features` list of the installed `vise-bundle.json`, so plugins no longer read `vise.ini`, guess the package root or search for the title's folder. `vise::Host::host_info()` and `vise::Host::has_feature()` wrap it. Older plugins are unaffected.
+- **Host Folders, Version & Features for Plugins (`sdk/`, `core/`, `adapters/linux_preload/`, ABI 1.12):** appends `host_info` to `vise_host_api_v1` (`"host_info"` capability). It fills `vise_host_info_v1` with the runner root, the title's folder, `vise.ini`, the plugins, scripts, packages, mods and profiles folders VISE uses, the VISE release and the `features` list of the installed `vise-bundle.json`, so plugins no longer read `vise.ini`, guess the package root or search for the title's folder. `vise::Host::host_info()` and `vise::Host::has_feature()` wrap it, and the core exports `vise_core_get_host_info_v1` for `vise_plugin_start_early`, which has no host table. Older plugins are unaffected.
 
 ## [1.3.0] - 2027-01-02
 

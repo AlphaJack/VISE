@@ -126,6 +126,12 @@ struct EarlyFixtureState {
     int thunk_status;
     int calls_a;
     int calls_b;
+    int early_info_status;
+    int init_info_status;
+    int init_info_same;
+    char early_root[1024];
+    char early_plugins[1024];
+    char early_version[64];
 };
 
 using EarlyRegFn = int(VISE_CALL*)(const vise_early_hook_desc_v1*, uint32_t*);
@@ -397,6 +403,26 @@ bool test_core_dll_early_hooks()
     CHECK(st.mismatch_status == VISE_ERR_NOT_FOUND);
     // The thunk is a canonical E9, so it chains. Shutdown removes it with the rest.
     CHECK(st.thunk_status == VISE_OK);
+
+    // ABI 1.12: start_early reads VISE's folders and release through the core export.
+    CHECK(st.early_info_status == VISE_OK);
+    {
+        const auto folder = [](const std::filesystem::path& path) {
+            const auto text = path.lexically_normal().u8string();
+            return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+        };
+        CHECK(std::string(st.early_root) == folder(root.path));
+        CHECK(std::string(st.early_plugins) == folder(root.path / "plugins"));
+        CHECK(std::string(st.early_version) == VISE_RELEASE_VERSION);
+    }
+    // When the plugin's init runs, its host_info gives the same.
+    for (const auto init_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+         st.init_ran == 0 && std::chrono::steady_clock::now() < init_deadline;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        get_state(&st);
+    }
+    if (st.init_ran != 0)
+        CHECK(st.init_info_status == VISE_OK && st.init_info_same == 1);
 
     // Early hooks are active immediately!
     CHECK(image.fn(kEarlyFnARva)(7) == 508);

@@ -6890,6 +6890,19 @@ private:
 
 EarlyHookRegistry g_early_hooks{};
 
+// What vise_core_get_host_info_v1 reports: set once the game image matched, before the early plugins
+// start. Early plugins keep views into it, so a later bootstrap publishes a new one and the old one stays.
+std::atomic<const vise::core::PublishedHostInfo*> g_published_host_info{nullptr};
+
+void publish_host_info(vise::core::HostInfo info) noexcept
+{
+    try {
+        g_published_host_info.store(new vise::core::PublishedHostInfo(std::move(info)),
+                                    std::memory_order_release);
+    } catch (...) {
+    }
+}
+
 struct EarlyHookImageGuard {
     EarlyHookImageGuard(uint64_t base, uint64_t size) noexcept
     {
@@ -9437,6 +9450,8 @@ private:
 
             EarlyHookImageGuard early_hook_guard(matched_base, match->identity.image_size);
 
+            // Early plugins may read it (vise_core_get_host_info_v1) from here on.
+            publish_host_info(make_host_info(root_path, config));
             // The normal load below finds the same modules. With the plugin watch
             // on, plugins run from copies, so there it isn't possible.
             if (!config.enable_plugin_watch)
@@ -11520,45 +11535,10 @@ private:
 
             vise::offline::Core core(&CoreRuntime::plugin_log_sink, this, config.enable_overlay);
             (void)core.set_log_history(&log_history_); // Before any plugin loads.
+            // The same as vise_core_get_host_info_v1 gives early plugins. Before any plugin loads.
             {
-                vise::core::HostInfo host_info;
-                {
-                    std::lock_guard<std::mutex> meta_lock(meta_mutex_);
-                    host_info.version = bundle_manifest_.version;
-                    host_info.features = bundle_manifest_.features;
-                }
-#ifdef VISE_RELEASE_VERSION
-                host_info.version = VISE_RELEASE_VERSION; // The release this core was built as.
-#endif
-                host_info.runner_root = vise::core::host_folder_utf8(root_path);
-                {
-                    // The title's folder as vise-vfs and vise-textures find it.
-                    wchar_t exe[MAX_PATH * 4u]{};
-                    const DWORD exe_len =
-                        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-                    const std::filesystem::path exe_dir =
-                        (exe_len == 0u || exe_len >= std::size(exe))
-                            ? std::filesystem::path{}
-                            : std::filesystem::path(exe).parent_path();
-                    std::string tried;
-                    const auto title_dir = vise::launcher::find_game_root(
-                        root_path, exe_dir,
-                        [](const std::filesystem::path& dir) { return vise::core::has_title_data(dir); },
-                        tried);
-                    if (vise::core::has_title_data(title_dir))
-                        host_info.game_dir = vise::core::host_folder_utf8(title_dir);
-                }
-                host_info.config_file = vise::core::host_folder_utf8(root_path / L"vise.ini");
-                host_info.plugins_dir =
-                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.plugins_dir));
-                host_info.scripts_dir =
-                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.scripts_dir));
-                host_info.packages_dir = vise::core::host_folder_utf8(
-                    vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir));
-                host_info.mods_dir = vise::core::host_folder_utf8(root_path / L"mods");
-                host_info.profiles_dir =
-                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.profiles_dir));
-                (void)core.set_host_info(std::move(host_info)); // Before any plugin loads.
+                const auto* published = g_published_host_info.load(std::memory_order_acquire);
+                (void)core.set_host_info(published ? published->info : make_host_info(root_path, config));
             }
             core.set_target_image(matched_base, match->identity.image_size,
                                   match->identity.coff_timestamp, matched_profile->build);
@@ -13725,6 +13705,50 @@ private:
 
     std::mutex lifecycle_mutex_;
     mutable std::mutex meta_mutex_;
+    // What host_info and vise_core_get_host_info_v1 report (ABI 1.12).
+    vise::core::HostInfo make_host_info(const std::filesystem::path& root_path,
+                                        const vise::core::CoreConfig& config)
+    {
+        vise::core::HostInfo host_info;
+        {
+            std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+            host_info.version = bundle_manifest_.version;
+            host_info.features = bundle_manifest_.features;
+        }
+#ifdef VISE_RELEASE_VERSION
+        host_info.version = VISE_RELEASE_VERSION; // The release this core was built as.
+#endif
+        host_info.runner_root = vise::core::host_folder_utf8(root_path);
+        {
+            // The title's folder as vise-vfs and vise-textures find it.
+            wchar_t exe[MAX_PATH * 4u]{};
+            const DWORD exe_len =
+                GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+            const std::filesystem::path exe_dir =
+                (exe_len == 0u || exe_len >= std::size(exe))
+                    ? std::filesystem::path{}
+                    : std::filesystem::path(exe).parent_path();
+            std::string tried;
+            const auto title_dir = vise::launcher::find_game_root(
+                root_path, exe_dir,
+                [](const std::filesystem::path& dir) { return vise::core::has_title_data(dir); },
+                tried);
+            if (vise::core::has_title_data(title_dir))
+                host_info.game_dir = vise::core::host_folder_utf8(title_dir);
+        }
+        host_info.config_file = vise::core::host_folder_utf8(root_path / L"vise.ini");
+        host_info.plugins_dir =
+            vise::core::host_folder_utf8(root_path / utf8_to_path(config.plugins_dir));
+        host_info.scripts_dir =
+            vise::core::host_folder_utf8(root_path / utf8_to_path(config.scripts_dir));
+        host_info.packages_dir = vise::core::host_folder_utf8(
+            vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir));
+        host_info.mods_dir = vise::core::host_folder_utf8(root_path / L"mods");
+        host_info.profiles_dir =
+            vise::core::host_folder_utf8(root_path / utf8_to_path(config.profiles_dir));
+        return host_info;
+    }
+
     std::string bundle_version_ = "0.7.1";
     vise::core::BundleManifest bundle_manifest_{};
     std::chrono::steady_clock::time_point start_time_ = std::chrono::steady_clock::now();
@@ -14300,6 +14324,17 @@ VISE_CORE_API void VISE_CALL vise_core_picture_gpu_ignore_creates_v1(int32_t ent
         vise::core::picture_gpu_ignore_creates_enter();
     else
         vise::core::picture_gpu_ignore_creates_leave();
+}
+
+VISE_CORE_API vise_status_t VISE_CALL vise_core_get_host_info_v1(vise_host_info_v1* out_info)
+{
+    if (!out_info || out_info->size < sizeof(vise_host_info_v1))
+        return VISE_ERR_INVALID_ARG;
+    const auto* published = g_published_host_info.load(std::memory_order_acquire);
+    if (!published)
+        return VISE_ERR_UNAVAILABLE;
+    vise::core::fill_host_info(*published, out_info);
+    return VISE_OK;
 }
 
 VISE_CORE_API int VISE_CALL vise_core_early_register_hook_v1(

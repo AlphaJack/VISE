@@ -413,15 +413,9 @@ bool Core::set_host_info(vise::core::HostInfo info)
         return false;
     has_host_info_.store(false, std::memory_order_release);
     try {
-        std::vector<vise_str_view_t> views;
-        views.reserve(info.features.size());
-        host_info_ = std::move(info);
-        for (const auto& feature : host_info_.features)
-            views.push_back({feature.data(), feature.size()});
-        host_feature_views_ = std::move(views);
+        host_info_ = std::make_unique<const vise::core::PublishedHostInfo>(std::move(info));
     } catch (...) {
-        host_info_ = {};
-        host_feature_views_.clear();
+        host_info_.reset();
         return false;
     }
     has_host_info_.store(true, std::memory_order_release);
@@ -2488,24 +2482,7 @@ vise_status_t VISE_CALL Core::Plugin::host_info(void* ctx, vise_host_info_v1* ou
     if (plugin.state_ == State::stopped || !plugin.core_.has_host_info())
         return VISE_ERR_UNAVAILABLE;
 
-    const auto& info = plugin.core_.host_info_;
-    const auto view_of = [](const std::string& text) noexcept -> vise_str_view_t {
-        return {text.empty() ? nullptr : text.data(), text.size()};
-    };
-    const auto& features = plugin.core_.host_feature_views_;
-    out_info->size = sizeof(vise_host_info_v1);
-    out_info->reserved = 0u;
-    out_info->version = view_of(info.version);
-    out_info->runner_root = view_of(info.runner_root);
-    out_info->game_dir = view_of(info.game_dir);
-    out_info->config_file = view_of(info.config_file);
-    out_info->plugins_dir = view_of(info.plugins_dir);
-    out_info->scripts_dir = view_of(info.scripts_dir);
-    out_info->packages_dir = view_of(info.packages_dir);
-    out_info->mods_dir = view_of(info.mods_dir);
-    out_info->profiles_dir = view_of(info.profiles_dir);
-    out_info->features = features.empty() ? nullptr : features.data();
-    out_info->feature_count = features.size();
+    vise::core::fill_host_info(*plugin.core_.host_info_, out_info);
     return VISE_OK;
 }
 
