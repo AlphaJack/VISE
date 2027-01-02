@@ -13730,7 +13730,9 @@ private:
                     : std::filesystem::path(exe).parent_path();
             // vise-vfs and vise-textures search from their own folder, or its parent when
             // that folder is named plugins (resolve_base_dir).
-            const std::filesystem::path plugins_path = root_path / utf8_to_path(config.plugins_dir);
+            std::filesystem::path plugins_path = (root_path / utf8_to_path(config.plugins_dir)).lexically_normal();
+            if (!plugins_path.has_filename() && plugins_path.has_parent_path())
+                plugins_path = plugins_path.parent_path(); // "plugins/" as the module's folder "plugins"
             const std::filesystem::path search_base =
                 _wcsicmp(plugins_path.filename().c_str(), L"plugins") == 0 && plugins_path.has_parent_path()
                     ? plugins_path.parent_path()
