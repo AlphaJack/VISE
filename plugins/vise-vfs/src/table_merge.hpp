@@ -3118,6 +3118,7 @@ struct BuiltEntry {
     std::string ext;
     Bytes bytes;
     std::string served;  // the table's TableInfo::served, or a stock entry's new name; empty: by its number
+    std::string like;    // a stock entry model's `<file>.like` sidecar text (its donor); empty: none
 
     // Where it goes, relative to its cache folder (`/` separated).
     [[nodiscard]] std::string file_name() const {
@@ -3804,9 +3805,51 @@ inline std::string StockRef::describe() const {
     return std::nullopt;
 }
 
+namespace detail {
+
+// Writes `bytes` to `final_path` (`name` in `out_dir`) through a sibling `.tmp`, then a
+// rename; a file that already holds them is left alone.
+[[nodiscard]] inline bool write_atomic(const std::filesystem::path& out_dir, const std::filesystem::path& final_path,
+                                     const std::string& name, const Bytes& bytes, std::string& error) {
+    Bytes existing;
+    std::string why;
+    if (read_plain(final_path, kMaxFileBytes, existing, why) && existing == bytes) {
+        return true;
+    }
+    const std::filesystem::path tmp = out_dir / utf8_path(name + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();  // what is still buffered fails here, not unseen in the destructor
+        if (!out) {
+            std::error_code rm;
+            std::filesystem::remove(tmp, rm);
+            error = "cannot write " + path_utf8(tmp);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, final_path, ec);
+    if (ec) {
+        std::error_code rm;
+        std::filesystem::remove(final_path, rm);
+        ec.clear();
+        std::filesystem::rename(tmp, final_path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, rm);
+            error = "cannot write " + path_utf8(final_path);
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace detail
+
 // Writes `built` to `out_dir` under their file_name() (through a sibling `.tmp`, then a
-// rename) and removes every other `0x<16 hex>.<ext>` file there and every table's served
-// name or path not written, so a Rescan that serves less leaves nothing stale. With
+// rename), with a `<file_name()>.like` sidecar next to each entry that has `like`, and
+// removes every other `0x<16 hex>.<ext>` file there and every table's served name or path
+// not written, so a Rescan that serves less leaves nothing stale. With
 // `own_folder` (the stock entries' folder, whose files are all built here), every other file
 // directly in `out_dir` is removed too: entries served by a name. With `root` (the cache
 // folder `out_dir` is in, such as mods/.vise_cache), every folder from it down to `out_dir`
@@ -3831,6 +3874,9 @@ inline std::string StockRef::describe() const {
     std::set<std::string> keep;
     for (const BuiltEntry& b : built) {
         keep.insert(b.file_name());
+        if (!b.like.empty()) {
+            keep.insert(b.file_name() + ".like");
+        }
     }
     // A folder between `out_dir` and `file` that is a link: nothing is written or removed
     // through it.
@@ -3907,32 +3953,13 @@ inline std::string StockRef::describe() const {
                 return false;
             }
         }
-        Bytes existing;
-        std::string why;
-        if (read_plain(final_path, kMaxFileBytes, existing, why) && existing == b.bytes) {
-            continue;
+        if (!write_atomic(out_dir, final_path, b.file_name(), b.bytes, error)) {
+            return false;
         }
-        const std::filesystem::path tmp = out_dir / utf8_path(b.file_name() + ".tmp");
-        {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            out.write(reinterpret_cast<const char*>(b.bytes.data()), static_cast<std::streamsize>(b.bytes.size()));
-            out.close();  // what is still buffered fails here, not unseen in the destructor
-            if (!out) {
-                std::error_code rm;
-                std::filesystem::remove(tmp, rm);
-                error = "cannot write " + path_utf8(tmp);
-                return false;
-            }
-        }
-        std::filesystem::rename(tmp, final_path, ec);
-        if (ec) {
-            std::error_code rm;
-            std::filesystem::remove(final_path, rm);
-            ec.clear();
-            std::filesystem::rename(tmp, final_path, ec);
-            if (ec) {
-                std::filesystem::remove(tmp, rm);
-                error = "cannot write " + path_utf8(final_path);
+        if (!b.like.empty()) {
+            const std::string sidecar = b.file_name() + ".like";
+            const Bytes text(b.like.begin(), b.like.end());
+            if (!write_atomic(out_dir, out_dir / utf8_path(sidecar), sidecar, text, error)) {
                 return false;
             }
         }

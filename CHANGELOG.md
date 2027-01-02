@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Texture List of Stock Models under New Keys (`plugins/vise-vfs/`):** a `.zft`, `.zdr` or `.zdd` in `entries/entries.json` is served with a `<file>.like` sidecar naming `from`, so it takes its donor's texture list as a new asset; an optional `like` names another donor (by name or `0x` key) or `false` for none.
+
 ## [1.3.0] - 2027-01-02
 
 [Full release notes](docs/releases/v1.3.0.md)
