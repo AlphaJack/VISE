@@ -347,8 +347,9 @@ inline void check_rebuild(const Rebuild& r, const Reader& stock,
     ensure(back.entries().size() == r.entries, "the rebuilt archive lists another number of entries");
     for (const auto& [name, contents] : replaced) {
         const Entry* got = back.find(name);
-        ensure(got != nullptr && back.read(nullptr, *got, contents.size()) == Bytes(contents.begin(), contents.end()),
-               "the rebuilt entry " + hex64(name) + " reads back different");
+        if (got == nullptr || back.read(nullptr, *got, contents.size()) != Bytes(contents.begin(), contents.end())) {
+            fail("the rebuilt entry " + hex64(name) + " reads back different");
+        }
     }
 }
 
