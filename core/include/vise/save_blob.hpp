@@ -55,6 +55,9 @@ inline constexpr std::array save_blob_native_modules{
 inline constexpr std::size_t save_blob_max_bytes = 4096u;
 inline constexpr std::size_t save_blob_max_names = 16u;
 inline constexpr std::size_t save_blob_max_name = 64u;
+inline constexpr std::size_t save_blob_max_loaded_callbacks = 64u;
+
+using SaveBlobLoadedCallback = void (*)(void* user, std::uint64_t generation);
 
 // How long install_save_blob waits for the title's imports to be bound.
 inline constexpr std::uint32_t save_blob_import_wait_ms = 15000u;
@@ -136,11 +139,25 @@ enum class SaveBlobStatus {
 // (its read failed, or it was first asked for while the title read a story
 // save): `present` and `data` say nothing then, and save_blob_set refuses the
 // name until the next load. Asks for the name from now on.
+// Thread-safe: save_blob_current and save_blob_set guard the store with a mutex
+// and touch no title thread-local state.
 SaveBlobStatus save_blob_current(std::string_view name, std::uint64_t& generation,
                                  std::string& data, bool& present, bool& known);
 
 SaveBlobStatus save_blob_set(std::string_view name, std::uint64_t generation, const void* data,
                              std::size_t size);
+
+// Registers a callback invoked synchronously right after a story save's blobs
+// are read into a new generation (not on duplicate reads of the same load).
+// Invoked with the blob store unlocked, so save_blob_current / save_blob_set
+// are safe inside the callback. Returns a non-zero registration id, or 0 if
+// `callback` is null or save_blob_max_loaded_callbacks are already registered.
+std::uint64_t save_blob_register_loaded_callback(SaveBlobLoadedCallback callback, void* user);
+
+// Unregisters a callback by id and waits for any in-flight load callbacks to
+// finish (unless called reentrantly from inside a load callback). Returns true
+// if `id` was registered.
+bool save_blob_unregister_loaded_callback(std::uint64_t id);
 
 enum class SaveBlobLateRead { found, absent, failed };
 
@@ -196,6 +213,8 @@ bool report_delete(std::uint64_t generation, const std::string& name, const std:
 std::uint64_t reset_for_new_game();
 
 void reset();
+
+void clear_loaded_callbacks();
 
 } // namespace save_blob_state
 

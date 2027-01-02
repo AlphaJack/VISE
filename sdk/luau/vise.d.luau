@@ -7174,6 +7174,7 @@ type ViseBuiltinNativeName =
     | "VISE::_WEAPON_INFO_RESET"
     | "VISE::_WEAPON_INFO_RESET_ALL"
     | "VISE::_GET_VEHICLE_HANDLING_F32"
+    | "VISE::_GET_VEHICLE_CURRENT_GEAR"
     | "VISE::_SET_VEHICLE_HANDLING_F32"
     | "VISE::_RESET_VEHICLE_HANDLING_FIELD"
     | "VISE::_RESET_VEHICLE_HANDLING"
@@ -8114,7 +8115,8 @@ type ViseGameUiApi = {
     save_set: (name: string, generation: number, payload: string) -> (boolean, string?),
     -- Drops the loaded playthrough's blobs and advances the generation. Does not write a save.
     -- Returns the generation now current, or false and why. Emits vise.save.new_game
-    -- with { generation = number } when it takes effect.
+    -- with { generation = number } when it takes effect. Story save reads emit
+    -- vise.save.loaded with { generation = number } on the next script tick.
     save_reset: () -> (number | boolean, string?),
     -- The UI kit's atlas of the game's own font and button icons, built once a session from the
     -- game's files: nil, "building" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).
@@ -8697,6 +8699,13 @@ type ViseVehicleDurabilityApi = {
 }
 
 type ViseVehicleApi = {
+    -- Returns the vehicle's current gear (0 = reverse, 1.. = forward gears) and
+    -- total available gear count, or nil when the vehicle has no gearbox or the
+    -- 1.0.2.1 gearbox bridge is unavailable. When any script listens to the
+    -- "vehicle.gear_changed" event on vise.events, VISE also emits
+    -- { vehicle = handle, from = number, to = number, gears = number } whenever
+    -- the player's current vehicle changes gear.
+    get_gear: (vehicle: ViseHandle | number) -> (number?, number?),
     -- Convenience alias for vise.vehicle.durability.is_available().
     durability_available: () -> boolean,
     durability: ViseVehicleDurabilityApi,

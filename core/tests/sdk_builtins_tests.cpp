@@ -117,6 +117,7 @@ static_assert(vise::vehicle::get_mod_kit_item_count_hash ==
               vise::core::get_vehicle_mod_kit_item_count_hash);
 static_assert(vise::vehicle::get_mod_kit_item_hash_hash ==
               vise::core::get_vehicle_mod_kit_item_hash_hash);
+static_assert(vise::vehicle::get_current_gear_hash == vise::core::get_vehicle_current_gear_hash);
 static_assert(vise::vehicle::set_plate_text_hash == vise::core::set_vehicle_plate_text_hash);
 static_assert(vise::vehicle::get_plate_text_hash == vise::core::get_vehicle_plate_text_hash);
 static_assert(vise::vehicle::get_paint_count_hash == vise::core::get_paint_count_hash);
@@ -254,7 +255,7 @@ struct BuiltinSpec {
     uint64_t hash;
 };
 
-constexpr std::array<BuiltinSpec, 173> kAllBuiltins{{
+constexpr std::array<BuiltinSpec, 174> kAllBuiltins{{
     // vise::subtitle (2)
     {"VISE::_SHOW_SUBTITLE", vise::subtitle::show_native_hash},
     {"VISE::_CLEAR_SUBTITLE", vise::subtitle::clear_native_hash},
@@ -300,6 +301,7 @@ constexpr std::array<BuiltinSpec, 173> kAllBuiltins{{
     {"VISE::_GET_VEHICLE_MOD_KIT_GROUP_COUNT", vise::vehicle::get_mod_kit_group_count_hash},
     {"VISE::_GET_VEHICLE_MOD_KIT_ITEM_COUNT", vise::vehicle::get_mod_kit_item_count_hash},
     {"VISE::_GET_VEHICLE_MOD_KIT_ITEM_HASH", vise::vehicle::get_mod_kit_item_hash_hash},
+    {"VISE::_GET_VEHICLE_CURRENT_GEAR", vise::vehicle::get_current_gear_hash},
     {"VISE::_SET_VEHICLE_PLATE_TEXT", vise::vehicle::set_plate_text_hash},
     {"VISE::_GET_VEHICLE_PLATE_TEXT", vise::vehicle::get_plate_text_hash},
     {"VISE::_GET_PAINT_COUNT", vise::vehicle::get_paint_count_hash},
@@ -949,6 +951,15 @@ vise_status_t mock_dispatch(void* user, vise::core::NativeCallContext& ctx) noex
         CHECK(ctx.arg_count == 3u && ctx.arg_u64(0) == 0xAABBCCDDu && ctx.arg_i32(1) == 1 &&
               ctx.arg_i32(2) == 2);
         ctx.set_return_u64(0x55667788u);
+    } else if constexpr (Hash == vise::vehicle::get_current_gear_hash) {
+        CHECK(ctx.arg_count == 2u && ctx.arg_u64(0) == 0x33u && ctx.arg_u64(1) == 0x44u);
+        if (mock->part_param_found) {
+            ctx.set_return_i32(4, 0u);
+            ctx.set_return_i32(7, 1u);
+        } else {
+            ctx.set_return_i32(-1, 0u);
+            ctx.set_return_i32(0, 1u);
+        }
     } else if constexpr (Hash == vise::vehicle::set_plate_text_hash) {
         CHECK(ctx.arg_count == 3u);
         const auto* txt = static_cast<const char*>(ctx.arg_ptr(2));
@@ -1215,6 +1226,15 @@ void run_wrapper_checks(vise::Host host)
     CHECK(vise::vehicle::get_mod_kit_group_count(host, 0xAABBCCDDu) == 5);
     CHECK(vise::vehicle::get_mod_kit_item_count(host, 0xAABBCCDDu, 1) == 7);
     CHECK(vise::vehicle::get_mod_kit_item_hash(host, 0xAABBCCDDu, 1, 2) == 0x55667788u);
+    g_mock->part_param_found = true;
+    {
+        const auto gi = vise::vehicle::get_gear_info(host, veh);
+        CHECK(gi.has_value() && gi->gear == 4 && gi->count == 7);
+        CHECK(vise::vehicle::get_current_gear(host, veh) == 4);
+    }
+    g_mock->part_param_found = false;
+    CHECK(vise::vehicle::get_gear_info(host, veh) == std::nullopt);
+    CHECK(vise::vehicle::get_current_gear(host, veh) == std::nullopt);
     CHECK(vise::vehicle::set_plate_text(host, veh, nullptr) == std::nullopt);
     CHECK(vise::vehicle::set_plate_text(host, veh, "VISE6") == true);
     {

@@ -289,6 +289,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534556484746",
         "signature": "h,u32->b,f32",
     },
+    "VISE::_GET_VEHICLE_CURRENT_GEAR": {
+        "name": "VISE::_GET_VEHICLE_CURRENT_GEAR",
+        "hash": "0x5649534556434752",
+        "signature": "h->i32,i32",
+    },
     "VISE::_SET_VEHICLE_HANDLING_F32": {
         "name": "VISE::_SET_VEHICLE_HANDLING_F32",
         "hash": "0x5649534556485346",

@@ -806,6 +806,44 @@ vise_status_t get_handling_f32_native(void* user, NativeCallContext& ctx) noexce
     return VISE_OK;
 }
 
+vise_status_t get_current_gear_native(void* user, NativeCallContext& ctx) noexcept
+{
+    ctx.set_return_i32(-1, 0u);
+    ctx.set_return_i32(0, 1u);
+    auto* const state = static_cast<VehicleHandlingNativesState*>(user);
+    if (!ready_for_call(state))
+        return VISE_ERR_UNAVAILABLE;
+
+    uint64_t veh_lo = 0u;
+    uint64_t veh_hi = 0u;
+    if (!valid_handle_args(ctx, veh_lo, veh_hi))
+        return VISE_OK;
+
+    const uintptr_t veh_ptr = resolve_vehicle_ptr(*state, veh_lo, veh_hi);
+    if (veh_ptr == 0u)
+        return VISE_OK;
+
+    const auto reader = effective_read(*state);
+    const uintptr_t c10 = resolve_vehicle_ecs_component(
+        veh_ptr, vehicle_ecs_comp_c10, state->ecs_components_per_entity_addr,
+        state->ecs_index_table_addr, state->ecs_pools_addr, reader);
+    if (c10 < kMinValidPtr)
+        return VISE_OK;
+
+    int32_t current_gear = -1;
+    int32_t gear_count = 0;
+    if (!read_val(reader, c10 + vehicle_c10_current_gear_offset, current_gear) ||
+        !read_val(reader, c10 + vehicle_c10_num_gears_offset, gear_count)) {
+        return VISE_OK;
+    }
+    if (gear_count < 1 || gear_count > 32 || current_gear < 0 || current_gear > gear_count)
+        return VISE_OK;
+
+    ctx.set_return_i32(current_gear, 0u);
+    ctx.set_return_i32(gear_count, 1u);
+    return VISE_OK;
+}
+
 vise_status_t set_handling_f32_native(void* user, NativeCallContext& ctx) noexcept
 {
     ctx.set_return_u64(0u);
@@ -1397,7 +1435,7 @@ vise_status_t register_vehicle_handling_natives(NativeRegistry& registry,
         NativeHandler fn;
         const char* name;
     };
-    const std::array<Entry, 11> entries{{
+    const std::array<Entry, 12> entries{{
         {get_vehicle_handling_f32_hash, &get_handling_f32_native, get_vehicle_handling_f32_name},
         {set_vehicle_handling_f32_hash, &set_handling_f32_native, set_vehicle_handling_f32_name},
         {reset_vehicle_handling_field_hash, &reset_handling_field_native,
@@ -1416,6 +1454,7 @@ vise_status_t register_vehicle_handling_natives(NativeRegistry& registry,
          get_vehicle_mod_kit_item_count_name},
         {get_vehicle_mod_kit_item_hash_hash, &get_mod_kit_item_hash_native,
          get_vehicle_mod_kit_item_hash_name},
+        {get_vehicle_current_gear_hash, &get_current_gear_native, get_vehicle_current_gear_name},
     }};
     for (const auto& entry : entries) {
         const vise_status_t st = registry.register_native(entry.hash, entry.fn, &state, entry.name);

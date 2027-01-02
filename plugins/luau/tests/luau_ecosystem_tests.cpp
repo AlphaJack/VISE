@@ -22345,6 +22345,144 @@ bool modshop_and_durability_tests()
         CHECK(dur_veh() == 0u);
     }
 
+    // Phase 5: vise.vehicle.get_gear, vehicle.gear_changed, and vise.save.loaded (#786, #804).
+    {
+        struct MockGearAndSaveState {
+            uint64_t ped_lo = 0x1001ull;
+            uint64_t ped_hi = 0x2002ull;
+            uint64_t veh_lo = 0xAA00112233445566ull;
+            uint64_t veh_hi = 0xBB778899AABBCCDDull;
+            bool in_vehicle = true;
+            int32_t gear = 1;
+            int32_t gear_count = 6;
+            vise_gameui_save_loaded_fn save_cb = nullptr;
+            void* save_user = nullptr;
+            uint64_t save_id = 0u;
+            int unreg_calls = 0;
+        } mock{};
+
+        vise::core::NativeRegistry reg;
+        CHECK(reg.register_native(
+                  0x6471F11FF69D8A77ull,
+                  [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+                      const auto& s = *static_cast<const MockGearAndSaveState*>(user);
+                      ctx.set_return_u64(s.ped_lo, 0u);
+                      ctx.set_return_u64(s.ped_hi, 1u);
+                      return VISE_OK;
+                  },
+                  &mock, "PLAYER::PLAYER_PED_ID") == VISE_OK);
+        CHECK(reg.register_native(
+                  0xE2DA35F466854298ull,
+                  [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+                      const auto& s = *static_cast<const MockGearAndSaveState*>(user);
+                      ctx.set_return_u64(s.in_vehicle ? 1u : 0u, 0u);
+                      return VISE_OK;
+                  },
+                  &mock, "PED::IS_PED_IN_ANY_VEHICLE") == VISE_OK);
+        CHECK(reg.register_native(
+                  0xE5D157829F6B52FEull,
+                  [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+                      const auto& s = *static_cast<const MockGearAndSaveState*>(user);
+                      ctx.set_return_u64(s.veh_lo, 0u);
+                      ctx.set_return_u64(s.veh_hi, 1u);
+                      return VISE_OK;
+                  },
+                  &mock, "PED::GET_VEHICLE_PED_IS_USING") == VISE_OK);
+        CHECK(reg.register_native(
+                  0x5649534556434752ull,
+                  [](void* user, vise::core::NativeCallContext& ctx) noexcept -> vise_status_t {
+                      const auto& s = *static_cast<const MockGearAndSaveState*>(user);
+                      if (ctx.arg_count >= 2u && ctx.args[0] == s.veh_lo && ctx.args[1] == s.veh_hi) {
+                          ctx.set_return_i32(s.gear, 0u);
+                          ctx.set_return_i32(s.gear_count, 1u);
+                      } else {
+                          ctx.set_return_i32(-1, 0u);
+                          ctx.set_return_i32(0, 1u);
+                      }
+                      return VISE_OK;
+                  },
+                  &mock, "VISE::_GET_VEHICLE_CURRENT_GEAR") == VISE_OK);
+
+        vise_gameui_api_v1 gui{};
+        gui.size = static_cast<uint32_t>(sizeof(gui));
+        gui.version = VISE_GAMEUI_API_VERSION;
+        gui.available = 1u;
+        gui.ctx = &mock;
+        gui.on_save_loaded = [](void* ctx, vise_gameui_save_loaded_fn cb, void* user,
+                                uint64_t* out_id) noexcept -> vise_status_t {
+            auto& s = *static_cast<MockGearAndSaveState*>(ctx);
+            s.save_cb = cb;
+            s.save_user = user;
+            s.save_id = 77u;
+            *out_id = s.save_id;
+            return VISE_OK;
+        };
+        gui.off_save_loaded = [](void* ctx, uint64_t id) noexcept -> vise_status_t {
+            auto& s = *static_cast<MockGearAndSaveState*>(ctx);
+            if (id != s.save_id)
+                return VISE_ERR_NOT_FOUND;
+            s.save_cb = nullptr;
+            s.save_user = nullptr;
+            ++s.unreg_calls;
+            return VISE_OK;
+        };
+
+        Host gear_host;
+        gear_host.core.set_native_registry(&reg);
+        CHECK(gear_host.start());
+        CHECK(gear_host.set_gameui_bridge(&gui) == VISE_OK);
+        CHECK(gear_host.queue(R"(
+            local shifts = 0
+            local loaded_gen = 0
+            vise.events.on("vehicle.gear_changed", function(ev)
+                shifts += 1
+                assert(type(ev.vehicle) == "string" and #ev.vehicle == 16)
+                assert(ev.from == 1 and ev.to == 2 and ev.gears == 6)
+                vise.log("gear_shift_ok")
+            end)
+            vise.events.on("vise.save.loaded", function(ev)
+                loaded_gen = ev.generation
+                assert(loaded_gen == 7)
+                vise.log("save_loaded_ok")
+            end)
+            vise.on_tick(function()
+                local ped = vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
+                local veh = vise.native.call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", ped, false)
+                local g, count = vise.vehicle.get_gear(veh)
+                assert(g == 1 or g == 2)
+                assert(count == 6)
+                local bad_g, bad_count = vise.vehicle.get_gear(0)
+                assert(bad_g == nil and bad_count == nil)
+                local missing_g = vise.vehicle.get_gear(9999)
+                assert(missing_g == nil)
+            end)
+        )") == VISE_OK);
+
+        const auto has_info = [&](std::string_view needle) {
+            return std::any_of(gear_host.logs.infos.begin(), gear_host.logs.infos.end(),
+                               [&](const std::string& line) {
+                                   return line.find(needle) != std::string::npos;
+                               });
+        };
+
+        // Tick 1: loads script, registers save-loaded callback, baselines gear at 1.
+        CHECK(gear_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(mock.save_cb != nullptr);
+        CHECK(!has_info("gear_shift_ok"));
+        CHECK(!has_info("save_loaded_ok"));
+
+        // Shift gear 1 -> 2 and fire save-loaded callback off the script tick.
+        mock.gear = 2;
+        mock.save_cb(mock.save_user, 7u);
+        CHECK(gear_host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info("gear_shift_ok"));
+        CHECK(has_info("save_loaded_ok"));
+        CHECK(gear_host.logs.tick_failures == 0 && gear_host.logs.event_failures == 0);
+
+        gear_host.plugin.stop();
+        CHECK(mock.unreg_calls == 1);
+    }
+
     return true;
 }
 

@@ -15,7 +15,8 @@
 //                                    +0x460 fTopSpeedModifierPct ([-99, +100])
 //   - CVehicleECS_C0C (0x0C):        +0xB8 fCheatPowerIncrease (+0xD9 u8 active)
 //   - CVehicleECS_C10 (0x10):        +0x18 CHandlingData* (+0x9C fInitialDriveMaxFlatVel),
-//                                    +0x8C fMaxSpeedScale
+//                                    +0x8C fMaxSpeedScale, +0xD4 i32 m_currentGear,
+//                                    +0xE4 i32 m_numAvailableGears (0x04AAEC10 / 0x04A9CD60->0x024E58A0)
 //   - CVehicleECS_C11 (0x11):        +0xCD0/+0xCD4/+0xCD8 fCustomSpeedMult0..2
 //                                    (+0x3078 bit 1 active)
 //   - CVehicleECS_C12 (0x12):        +0xA4 fNitrousLevel, +0xA8 fNitrousCapacity
@@ -84,6 +85,8 @@ inline constexpr std::size_t vehicle_c0c_cheat_power_active_offset = 0xD9u;
 
 inline constexpr std::size_t vehicle_c10_handling_data_offset = 0x18u;
 inline constexpr std::size_t vehicle_c10_max_speed_scale_offset = 0x8Cu;
+inline constexpr std::size_t vehicle_c10_current_gear_offset = 0xD4u;
+inline constexpr std::size_t vehicle_c10_num_gears_offset = 0xE4u;
 inline constexpr std::size_t vehicle_handling_max_flat_vel_offset = 0x9Cu;
 
 inline constexpr std::size_t vehicle_c11_custom_speed_mult0_offset = 0xCD0u;
@@ -151,6 +154,9 @@ inline constexpr const char* get_vehicle_mod_kit_item_count_name = "VISE::_GET_V
 
 inline constexpr uint64_t get_vehicle_mod_kit_item_hash_hash = 0x56495345564D4948ull; // "VISEVMIH"
 inline constexpr const char* get_vehicle_mod_kit_item_hash_name = "VISE::_GET_VEHICLE_MOD_KIT_ITEM_HASH";
+
+inline constexpr uint64_t get_vehicle_current_gear_hash = 0x5649534556434752ull; // "VISEVCGR"
+inline constexpr const char* get_vehicle_current_gear_name = "VISE::_GET_VEHICLE_CURRENT_GEAR";
 
 inline constexpr std::size_t kMaxTrackedHandlingVehicles = 512u;
 
@@ -253,7 +259,7 @@ struct VehicleHandlingNativesState {
 [[nodiscard]] bool default_vehicle_handling_write(uintptr_t addr, const void* src, std::size_t size) noexcept;
 [[nodiscard]] bool default_vehicle_handling_readable(const void* bytes, std::size_t size, void* user) noexcept;
 
-// Registers all 11 VISE::_* vehicle handling & mod-kit introspection natives into `registry`.
+// Registers all 12 VISE::_* vehicle handling, gearbox, and mod-kit introspection natives into `registry`.
 [[nodiscard]] vise_status_t register_vehicle_handling_natives(NativeRegistry& registry,
                                                               VehicleHandlingNativesState& state);
 

@@ -182,6 +182,19 @@ endif()
 add_test(NAME vise.core.vehicle_handling_natives COMMAND vise_vehicle_handling_natives_tests)
 set_tests_properties(vise.core.vehicle_handling_natives PROPERTIES TIMEOUT 15)
 
+add_executable(vise_save_blob_callback_tests
+    save_blob_callback_tests.cpp
+)
+target_link_libraries(vise_save_blob_callback_tests PRIVATE vise::offline_core)
+target_compile_features(vise_save_blob_callback_tests PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(vise_save_blob_callback_tests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(vise_save_blob_callback_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME vise.core.save_blob_callback COMMAND vise_save_blob_callback_tests)
+set_tests_properties(vise.core.save_blob_callback PROPERTIES TIMEOUT 15)
+
 add_executable(vise_vehicle_cosmetics_natives_tests
     vehicle_cosmetics_natives_tests.cpp
 )
@@ -652,6 +665,7 @@ add_custom_target(vise_core_tests DEPENDS
     vise_vehicle_shop_event_tests
     vise_pose_weapon_natives_tests
     vise_vehicle_handling_natives_tests
+    vise_save_blob_callback_tests
     vise_vehicle_cosmetics_natives_tests
     vise_entity_pools_tests
     vise_weather_wind_natives_tests

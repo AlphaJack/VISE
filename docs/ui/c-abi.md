@@ -124,8 +124,11 @@ The struct only grows at its end. The newest entries, after `picture_bind`, are 
 `texture_set_release` (the game's own texture sets and single UI pictures);
 [pictures.md](pictures.md) describes them.
 `mission_flag_get` follows `phone_app_poll` and reads the flag `MISC::SET_MISSION_FLAG` sets.
-`phone_app_add_clone` and `phone_app_lock` follow it. `save_data_get` and `save_data_set` expose
-script data in story saves. The phone label API adds `phone_label_watch`, `phone_label_show` and
+`phone_app_add_clone` and `phone_app_lock` follow it. `save_data_get`, `save_data_set` and
+`save_data_reset` expose script data in story saves and are safe to call from any thread (including
+worker threads and the title's save-load thread: the blob store is mutex-guarded and touches no
+title TLS; the first `save_data_get` for an unregistered name after a load may perform a synchronous
+late read through the save provider). The phone label API adds `phone_label_watch`, `phone_label_show` and
 `phone_label_rows`. See [phone.md](phone.md). `page_update_buttons` replaces page buttons in place
 (`0..5` buttons, matching `page_show`; `buttons` may be `NULL` when `button_count == 0`). `page_poll`
 is safe to call from any thread (including render/UI threads without title TLS).
@@ -139,7 +142,14 @@ After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`
 
 `raster_frame` and `sprite_budget` follow `settings_page_select_tab`. The table then appends
 `settings_page_row_set_visible_when`, `settings_choice_add`, `settings_row_set`,
-`settings_row_needs` and [`on_settings_page_closed`](pause-settings.md#closing-a-native-settings-page).
+`settings_row_needs`, [`on_settings_page_closed`](pause-settings.md#closing-a-native-settings-page),
+`on_save_loaded` and `off_save_loaded`.
+`on_save_loaded(ctx, callback, user, out_id)` and `off_save_loaded(ctx, id)` are safe to call from
+any thread. The callback runs synchronously on the title's save-load thread right after VISE reads
+the blobs of a story save into a new generation (not on duplicate reads of the same load), with the
+blob store unlocked so `save_data_get` and `save_data_set` are safe inside it. Pass `id` to
+`off_save_loaded` outside the callback before unloading or freeing `user`; it removes the
+registration and waits for any in-flight save-loaded callbacks to finish.
 Older tables whose `size` stops before `offsetof(vise_gameui_api_v1, raster_frame) + sizeof(raster_frame)`
 answer `VISE_ERR_NOT_SUPPORTED`. `raster_frame` composites a command buffer into one
 `picture_rgba` (at most 512×1024). An unchanged `(name, width, height, content hash)` skips

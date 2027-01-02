@@ -413,6 +413,7 @@ inline constexpr uint64_t get_mod_kit_hash_hash = 0x56495345564D4B48ull;        
 inline constexpr uint64_t get_mod_kit_group_count_hash = 0x56495345564D4743ull;   // "VISEVMGC"
 inline constexpr uint64_t get_mod_kit_item_count_hash = 0x56495345564D4943ull;    // "VISEVMIC"
 inline constexpr uint64_t get_mod_kit_item_hash_hash = 0x56495345564D4948ull;     // "VISEVMIH"
+inline constexpr uint64_t get_current_gear_hash = 0x5649534556434752ull;          // "VISEVCGR"
 
 inline constexpr uint64_t set_plate_text_hash = 0x5649534556504C53ull;            // "VISEVPLS"
 inline constexpr uint64_t get_plate_text_hash = 0x5649534556504C47ull;            // "VISEVPLG"
@@ -613,6 +614,35 @@ get_part_id_at(vise::Host host, vise::NativeHandle vehicle, int32_t index) noexc
         return std::nullopt;
     }
     return call.return_f32(1u);
+}
+
+struct VehicleGearInfo {
+    int32_t gear = 0;  // 0 = reverse, 1.. = forward gears
+    int32_t count = 0; // total available gears (CVehicleECS_C10 + 0xE4)
+};
+
+// VISE::_GET_VEHICLE_CURRENT_GEAR(vehicle) -> (gear, count) (nullopt if no gearbox/invalid).
+[[nodiscard]] inline std::optional<VehicleGearInfo> get_gear_info(vise::Host host,
+                                                                  vise::NativeHandle vehicle) noexcept
+{
+    vise::NativeCall call{};
+    if (!call.push_handle(vehicle))
+        return std::nullopt;
+    if (host.invoke_native(get_current_gear_hash, call) != VISE_OK || call.ctx.return_count < 1u)
+        return std::nullopt;
+    const int32_t gear = call.return_i32(0u);
+    if (gear < 0)
+        return std::nullopt;
+    const int32_t count = call.ctx.return_count >= 2u ? call.return_i32(1u) : 0;
+    return VehicleGearInfo{gear, count};
+}
+
+// VISE::_GET_VEHICLE_CURRENT_GEAR(vehicle) -> current gear (0 reverse, 1.. forward; nullopt if absent).
+[[nodiscard]] inline std::optional<int32_t> get_current_gear(vise::Host host,
+                                                             vise::NativeHandle vehicle) noexcept
+{
+    const auto info = get_gear_info(host, vehicle);
+    return info ? std::optional<int32_t>{info->gear} : std::nullopt;
 }
 
 // VISE::_SET_VEHICLE_HANDLING_F32(vehicle, field_hash, value) -> bool.

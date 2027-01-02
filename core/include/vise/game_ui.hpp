@@ -305,6 +305,7 @@ typedef struct vise_gameui_prompt_stack_v1 {
 } vise_gameui_prompt_stack_v1;
 
 typedef void (VISE_CALL* vise_gameui_settings_page_closed_fn)(void* user, uint32_t page_id);
+typedef void (VISE_CALL* vise_gameui_save_loaded_fn)(void* user, uint64_t generation);
 
 /* Row kinds for native Settings Pages (settings_page_row_add). */
 enum {
@@ -655,17 +656,20 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* phone_app_lock)(void* ctx, uint32_t id, int32_t locked);
     /* Script data in the title's story saves, one blob per name (1..64
      * printable ASCII characters, at most 16 names, 4096 bytes each).
-     * save_data_get copies the name's current payload, and from then on the
-     * name is read at every load. The generation starts at 0 and goes up each
-     * time the title loads a story save, whose blobs then become the payloads
-     * (present 0: the save had none of that name; -1: the name was not read
-     * at this load, first asked for after it began or its read failed, so
-     * the payload says nothing). save_data_set replaces the
-     * name's payload for the next save, only while `generation` is current,
-     * the name was read at its load or asked for before any, and no story
-     * save is being read (else NOT_FOUND). INVALID_ARG: a bad name; OUT_OF_MEMORY: too many names, or
-     * `capacity` too small; UNAVAILABLE when the game save API could not be
-     * wrapped. */
+     * Safe to call from any thread (including worker threads and the title's
+     * save-load thread): the blob store is mutex-guarded and touches no title
+     * TLS. save_data_get copies the name's current payload, and from then on
+     * the name is read at every load (a name first asked for after a load may
+     * perform a synchronous read through the save provider). The generation
+     * starts at 0 and goes up each time the title loads a story save, whose
+     * blobs then become the payloads (present 0: the save had none of that
+     * name; -1: the name was not read at this load, first asked for after it
+     * began or its read failed, so the payload says nothing). save_data_set
+     * replaces the name's payload for the next save, only while `generation`
+     * is current, the name was read at its load or asked for before any, and
+     * no story save is being read (else NOT_FOUND). INVALID_ARG: a bad name;
+     * OUT_OF_MEMORY: too many names, or `capacity` too small; UNAVAILABLE when
+     * the game save API could not be wrapped. */
     vise_status_t (VISE_CALL* save_data_get)(
         void* ctx,
         const char* name,
@@ -940,11 +944,11 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* prompt_stack_snapshot)(
         void* ctx, uint32_t window_ms, vise_gameui_prompt_stack_v1* out_stack);
 
-    /* Check size before use. Drops the blobs held for the loaded playthrough
-     * and advances the generation, without writing a save. *out_generation
-     * receives the generation now current. UNAVAILABLE when the game save API
-     * could not be wrapped. A pause-menu New Game does not read a save, so
-     * nothing else clears that state. */
+    /* Check size before use. Safe to call from any thread. Drops the blobs held
+     * for the loaded playthrough and advances the generation, without writing a
+     * save. *out_generation receives the generation now current. UNAVAILABLE
+     * when the game save API could not be wrapped. A pause-menu New Game does
+     * not read a save, so nothing else clears that state. */
     vise_status_t (VISE_CALL* save_data_reset)(void* ctx, uint64_t* out_generation);
 
     /* Check size before use. Set (1) or clear (0) the notification dot for
@@ -1137,6 +1141,20 @@ typedef struct vise_gameui_api_v1 {
      * unregister the last registered ID to wait even on VISE_ERR_NOT_FOUND. */
     vise_status_t (VISE_CALL* on_settings_page_closed)(
         void* ctx, uint32_t page_id, vise_gameui_settings_page_closed_fn callback, void* user);
+
+    /* Check size before use. Safe to call from any thread. Registers a
+     * callback invoked synchronously right after VISE reads the blobs of a
+     * story save into a new generation (not on duplicate reads of the same
+     * load). Runs on the game's save-load thread with the blob store unlocked,
+     * so save_data_get and save_data_set are safe inside the callback. Writes
+     * a non-zero registration id to *out_id (up to 64 active callbacks;
+     * OUT_OF_MEMORY past that; UNAVAILABLE when the game save API could not be
+     * wrapped). Before unloading or freeing `user`, pass `id` to
+     * off_save_loaded() outside the callback: it removes the registration and
+     * waits for all in-flight save-loaded callbacks to finish. */
+    vise_status_t (VISE_CALL* on_save_loaded)(
+        void* ctx, vise_gameui_save_loaded_fn callback, void* user, uint64_t* out_id);
+    vise_status_t (VISE_CALL* off_save_loaded)(void* ctx, uint64_t id);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

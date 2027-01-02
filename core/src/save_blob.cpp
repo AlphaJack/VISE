@@ -1,7 +1,9 @@
 #include <vise/save_blob.hpp>
+#include <vise/fault_guard.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <mutex>
 #include <optional>
@@ -29,8 +31,6 @@
 #  include <cstring>
 #  include <unordered_map>
 
-#  include <vise/fault_guard.hpp>
-
 #  include "hook_memory.hpp"
 #endif
 
@@ -52,6 +52,12 @@ struct Entry {
     bool known = false; // read for the current generation's load, or asked for before any
 };
 
+struct LoadedCallback {
+    std::uint64_t id = 0u;
+    SaveBlobLoadedCallback fn = nullptr;
+    void* user = nullptr;
+};
+
 struct State {
     std::mutex mutex;
     std::map<std::string, Entry, std::less<>> entries;
@@ -63,7 +69,13 @@ struct State {
     bool reading = false;
     SaveBlobLateReader late_reader = nullptr;
     SaveBlobLog log = nullptr;
+    std::vector<LoadedCallback> loaded_callbacks;
+    std::uint64_t next_callback_id = 1u;
+    std::size_t callbacks_in_flight = 0u;
+    std::condition_variable callbacks_cv;
 };
+
+thread_local int g_save_blob_cb_depth = 0;
 
 State& state()
 {
@@ -156,6 +168,39 @@ SaveBlobStatus save_blob_set(std::string_view name, std::uint64_t generation, co
     return SaveBlobStatus::ok;
 }
 
+std::uint64_t save_blob_register_loaded_callback(SaveBlobLoadedCallback callback, void* user)
+{
+    if (!callback)
+        return 0u;
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    if (s.loaded_callbacks.size() >= save_blob_max_loaded_callbacks)
+        return 0u;
+    const std::uint64_t id = s.next_callback_id++;
+    s.loaded_callbacks.push_back(LoadedCallback{id, callback, user});
+    return id;
+}
+
+bool save_blob_unregister_loaded_callback(std::uint64_t id)
+{
+    if (id == 0u)
+        return false;
+    State& s = state();
+    std::unique_lock lock(s.mutex);
+    bool removed = false;
+    for (auto it = s.loaded_callbacks.begin(); it != s.loaded_callbacks.end(); ++it) {
+        if (it->id == id) {
+            s.loaded_callbacks.erase(it);
+            removed = true;
+            break;
+        }
+    }
+    if (g_save_blob_cb_depth == 0) {
+        s.callbacks_cv.wait(lock, [&] { return s.callbacks_in_flight == 0u; });
+    }
+    return removed;
+}
+
 namespace save_blob_state {
 
 void set_late_reader(SaveBlobLateReader reader)
@@ -200,32 +245,71 @@ void read_aborted()
 bool loaded(const std::string& container, const SaveBlobRead& read, std::uint64_t now_ms)
 {
     State& s = state();
-    std::lock_guard lock(s.mutex);
-    s.reading = false;
-    bool same_load = s.read_once && !s.set_since_read && container == s.last_read_container &&
-                     now_ms - s.last_read_at < same_load_ms;
-    // Nothing was set since the last read, so a known entry still holds what
-    // that read gave. Names not known then are left out of the comparison.
-    for (auto it = read.begin(); same_load && it != read.end(); ++it) {
-        const auto entry = s.entries.find(it->first);
-        if (entry == s.entries.end() || !entry->second.known)
-            continue;
-        same_load = entry->second.present == it->second.has_value() &&
-                    (!it->second || entry->second.data == *it->second);
+    std::vector<LoadedCallback> callbacks;
+    std::uint64_t new_generation = 0u;
+    {
+        std::lock_guard lock(s.mutex);
+        s.reading = false;
+        bool same_load = s.read_once && !s.set_since_read && container == s.last_read_container &&
+                         now_ms - s.last_read_at < same_load_ms;
+        // Nothing was set since the last read, so a known entry still holds what
+        // that read gave. Names not known then are left out of the comparison.
+        for (auto it = read.begin(); same_load && it != read.end(); ++it) {
+            const auto entry = s.entries.find(it->first);
+            if (entry == s.entries.end() || !entry->second.known)
+                continue;
+            same_load = entry->second.present == it->second.has_value() &&
+                        (!it->second || entry->second.data == *it->second);
+        }
+        s.read_once = true;
+        s.last_read_container = container;
+        s.last_read_at = now_ms;
+        if (same_load)
+            return false;
+        ++s.generation;
+        new_generation = s.generation;
+        s.set_since_read = false;
+        for (auto& [name, entry] : s.entries) {
+            const auto it = read.find(name);
+            entry.reported_deletes.clear();
+            entry.known = it != read.end();
+            entry.present = entry.known && it->second.has_value();
+            entry.data = entry.present ? *it->second : std::string{};
+        }
+        if (!s.loaded_callbacks.empty()) {
+            callbacks = s.loaded_callbacks;
+            ++s.callbacks_in_flight;
+        }
     }
-    s.read_once = true;
-    s.last_read_container = container;
-    s.last_read_at = now_ms;
-    if (same_load)
-        return false;
-    ++s.generation;
-    s.set_since_read = false;
-    for (auto& [name, entry] : s.entries) {
-        const auto it = read.find(name);
-        entry.reported_deletes.clear();
-        entry.known = it != read.end();
-        entry.present = entry.known && it->second.has_value();
-        entry.data = entry.present ? *it->second : std::string{};
+    if (!callbacks.empty()) {
+        ++g_save_blob_cb_depth;
+        struct CallbackCall {
+            SaveBlobLoadedCallback fn = nullptr;
+            void* user = nullptr;
+            std::uint64_t generation = 0u;
+        };
+        for (const auto& cb : callbacks) {
+            if (!cb.fn)
+                continue;
+            CallbackCall call{cb.fn, cb.user, new_generation};
+            (void)invoke_guarded(
+                [](void* data) noexcept {
+                    const auto& c = *static_cast<const CallbackCall*>(data);
+                    try {
+                        c.fn(c.user, c.generation);
+                    } catch (...) {
+                    }
+                },
+                &call);
+        }
+        --g_save_blob_cb_depth;
+        {
+            std::lock_guard lock(s.mutex);
+            if (s.callbacks_in_flight > 0u)
+                --s.callbacks_in_flight;
+            if (s.callbacks_in_flight == 0u)
+                s.callbacks_cv.notify_all();
+        }
     }
     return true;
 }
@@ -292,6 +376,16 @@ void reset()
     s.last_read_at = 0u;
     s.set_since_read = false;
     s.reading = false;
+}
+
+void clear_loaded_callbacks()
+{
+    State& s = state();
+    std::unique_lock lock(s.mutex);
+    s.loaded_callbacks.clear();
+    if (g_save_blob_cb_depth == 0) {
+        s.callbacks_cv.wait(lock, [&] { return s.callbacks_in_flight == 0u; });
+    }
 }
 
 } // namespace save_blob_state

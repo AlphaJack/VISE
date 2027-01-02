@@ -15074,6 +15074,36 @@ vise_status_t VISE_CALL api_save_data_reset(void* ctx, uint64_t* out_generation)
     }
 }
 
+vise_status_t VISE_CALL api_on_save_loaded(void* ctx, vise_gameui_save_loaded_fn callback,
+                                           void* user, uint64_t* out_id) noexcept
+{
+    if (!ctx || !callback || !out_id)
+        return VISE_ERR_INVALID_ARG;
+    *out_id = 0u;
+    if (!save_blob_installed())
+        return VISE_ERR_UNAVAILABLE;
+    try {
+        const uint64_t id = save_blob_register_loaded_callback(callback, user);
+        if (id == 0u)
+            return VISE_ERR_OUT_OF_MEMORY;
+        *out_id = id;
+        return VISE_OK;
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+}
+
+vise_status_t VISE_CALL api_off_save_loaded(void* ctx, uint64_t id) noexcept
+{
+    if (!ctx || id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    try {
+        return save_blob_unregister_loaded_callback(id) ? VISE_OK : VISE_ERR_NOT_FOUND;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Table entry points. Unimplemented surfaces answer VISE_ERR_NOT_SUPPORTED
 // with their API shape in place, so a script can rely on the table existing.
@@ -28880,6 +28910,8 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.settings_row_set = &api_settings_row_set;
     api.settings_row_needs = &api_settings_row_needs;
     api.on_settings_page_closed = &api_on_settings_page_closed;
+    api.on_save_loaded = &api_on_save_loaded;
+    api.off_save_loaded = &api_off_save_loaded;
     api.settings_section_add = &api_settings_section_add;
     api.settings_section_remove = &api_settings_section_remove;
     api.settings_row_add = &api_settings_row_add;

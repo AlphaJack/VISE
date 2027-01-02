@@ -2891,6 +2891,7 @@ private:
     static int modshop_has_part(lua_State*);
     static int modshop_stats(lua_State*);
     static std::optional<vise_modshop_api_v1> modshop_api(lua_State* vm);
+    static int vehicle_get_gear(lua_State*);
     static int durability_is_available(lua_State*);
     static int durability_add_crumple_rule(lua_State*);
     static int durability_remove_crumple_rule(lua_State*);
@@ -4100,7 +4101,9 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "modshop");
 
-    lua_createtable(vm, 0, 2);
+    lua_createtable(vm, 0, 3);
+    lua_pushcfunction(vm, vehicle_get_gear, "vise.vehicle.get_gear");
+    lua_setfield(vm, -2, "get_gear");
     lua_pushcfunction(vm, durability_is_available, "vise.vehicle.durability_available");
     lua_setfield(vm, -2, "durability_available");
     lua_createtable(vm, 0, 8);
@@ -9222,6 +9225,8 @@ struct Runtime {
             host.log(VISE_LOG_ERROR, "Luau directory scan failed");
         }
         menus.tick_cmd_cache(dt);
+        poll_save_loaded_locked();
+        poll_vehicle_gear_locked();
         if (active && active->needs_tick())
             active->tick(dt);
         for (auto& entry : watched) {
@@ -9288,6 +9293,155 @@ struct Runtime {
             (void)host.unsubscribe_event(vehicle_shop_handle);
         }
         vehicle_shop_handle = {};
+    }
+
+    static void VISE_CALL on_save_loaded_trampoline(void* user, uint64_t generation) noexcept
+    {
+        if (!user || generation == 0u)
+            return;
+        static_cast<Runtime*>(user)->pending_save_loaded_gen.store(
+            generation, std::memory_order_release);
+    }
+
+    void detach_save_loaded_callback_locked() noexcept
+    {
+        if (save_loaded_cb_id != 0u && save_loaded_cb_bridge &&
+            save_loaded_cb_bridge->off_save_loaded) {
+            (void)save_loaded_cb_bridge->off_save_loaded(save_loaded_cb_bridge->ctx,
+                                                         save_loaded_cb_id);
+        }
+        save_loaded_cb_id = 0u;
+        save_loaded_cb_bridge = nullptr;
+        pending_save_loaded_gen.store(0u, std::memory_order_release);
+    }
+
+    void poll_save_loaded_locked() noexcept
+    {
+        const auto* bridge = gameui.load(std::memory_order_acquire);
+        if (bridge && save_loaded_cb_id == 0u &&
+            bridge->size >= offsetof(vise_gameui_api_v1, off_save_loaded) +
+                                sizeof(bridge->off_save_loaded) &&
+            bridge->on_save_loaded && bridge->off_save_loaded) {
+            uint64_t id = 0u;
+            if (bridge->on_save_loaded(bridge->ctx, &Runtime::on_save_loaded_trampoline, this,
+                                       &id) == VISE_OK &&
+                id != 0u) {
+                save_loaded_cb_id = id;
+                save_loaded_cb_bridge = bridge;
+            }
+        }
+        const uint64_t gen = pending_save_loaded_gen.exchange(0u, std::memory_order_acq_rel);
+        if (gen == 0u || !event_bus.has_active_listener("vise.save.loaded") ||
+            event_bus.emit_depth() >= max_event_emit_depth) {
+            return;
+        }
+        try {
+            vise::luau::DataObject body;
+            body.emplace("generation", vise::luau::DataValue(static_cast<double>(gen)));
+            const vise::luau::DataValue payload(std::move(body));
+            (void)event_bus.emit(nullptr, "vise.save.loaded", payload, true, false, false);
+        } catch (...) {
+        }
+    }
+
+    void reset_gear_tracking_locked() noexcept
+    {
+        gear_track_veh_lo = 0u;
+        gear_track_veh_hi = 0u;
+        gear_track_last = -1;
+    }
+
+    void poll_vehicle_gear_locked() noexcept
+    {
+        constexpr std::string_view event = "vehicle.gear_changed";
+        if (!event_bus.has_active_listener(event) || !host.has_natives()) {
+            reset_gear_tracking_locked();
+            return;
+        }
+        constexpr uint64_t kPlayerPedId = 0x6471F11FF69D8A77ull;
+        constexpr uint64_t kIsPedInAnyVehicle = 0xE2DA35F466854298ull;
+        constexpr uint64_t kGetVehiclePedIsUsing = 0xE5D157829F6B52FEull;
+        constexpr uint64_t kGetVehicleCurrentGear = 0x5649534556434752ull;
+
+        vise::NativeCall ped_call{};
+        if (host.invoke_native(kPlayerPedId, ped_call) != VISE_OK ||
+            ped_call.ctx.return_count < 2u) {
+            reset_gear_tracking_locked();
+            return;
+        }
+        const uint64_t ped_lo = ped_call.ctx.returns[0];
+        const uint64_t ped_hi = ped_call.ctx.returns[1];
+        if (ped_lo == 0u && ped_hi == 0u) {
+            reset_gear_tracking_locked();
+            return;
+        }
+
+        vise::NativeCall in_veh_call{};
+        in_veh_call.ctx.args[0] = ped_lo;
+        in_veh_call.ctx.args[1] = ped_hi;
+        in_veh_call.ctx.args[2] = 0u;
+        in_veh_call.ctx.arg_count = 3u;
+        if (host.invoke_native(kIsPedInAnyVehicle, in_veh_call) != VISE_OK ||
+            in_veh_call.ctx.return_count < 1u || in_veh_call.ctx.returns[0] == 0u) {
+            reset_gear_tracking_locked();
+            return;
+        }
+
+        vise::NativeCall veh_call{};
+        veh_call.ctx.args[0] = ped_lo;
+        veh_call.ctx.args[1] = ped_hi;
+        veh_call.ctx.args[2] = 0u;
+        veh_call.ctx.arg_count = 3u;
+        if (host.invoke_native(kGetVehiclePedIsUsing, veh_call) != VISE_OK ||
+            veh_call.ctx.return_count < 2u) {
+            reset_gear_tracking_locked();
+            return;
+        }
+        const uint64_t veh_lo = veh_call.ctx.returns[0];
+        const uint64_t veh_hi = veh_call.ctx.returns[1];
+        if (veh_lo == 0u && veh_hi == 0u) {
+            reset_gear_tracking_locked();
+            return;
+        }
+
+        vise::NativeCall gear_call{};
+        gear_call.ctx.args[0] = veh_lo;
+        gear_call.ctx.args[1] = veh_hi;
+        gear_call.ctx.arg_count = 2u;
+        if (host.invoke_native(kGetVehicleCurrentGear, gear_call) != VISE_OK ||
+            gear_call.ctx.return_count < 1u) {
+            reset_gear_tracking_locked();
+            return;
+        }
+        const int32_t gear = gear_call.return_i32(0u);
+        if (gear < 0) {
+            reset_gear_tracking_locked();
+            return;
+        }
+        const int32_t gear_count =
+            gear_call.ctx.return_count >= 2u ? gear_call.return_i32(1u) : 0;
+
+        if (veh_lo == gear_track_veh_lo && veh_hi == gear_track_veh_hi &&
+            gear_track_last >= 0 && gear != gear_track_last &&
+            event_bus.emit_depth() < max_event_emit_depth) {
+            try {
+                std::string handle_bytes(16u, '\0');
+                std::memcpy(handle_bytes.data(), &veh_lo, sizeof(veh_lo));
+                std::memcpy(handle_bytes.data() + sizeof(veh_lo), &veh_hi, sizeof(veh_hi));
+                vise::luau::DataObject body;
+                body.emplace("vehicle", vise::luau::DataValue(std::move(handle_bytes)));
+                body.emplace("from", vise::luau::DataValue(static_cast<double>(gear_track_last)));
+                body.emplace("to", vise::luau::DataValue(static_cast<double>(gear)));
+                if (gear_count > 0)
+                    body.emplace("gears", vise::luau::DataValue(static_cast<double>(gear_count)));
+                const vise::luau::DataValue payload(std::move(body));
+                (void)event_bus.emit(nullptr, event, payload, true, false, false);
+            } catch (...) {
+            }
+        }
+        gear_track_veh_lo = veh_lo;
+        gear_track_veh_hi = veh_hi;
+        gear_track_last = gear;
     }
 
     void dispatch_ui_locked(bool overlay_open) noexcept
@@ -10149,6 +10303,7 @@ struct Runtime {
 
     void release_gameui_resources() noexcept
     {
+        detach_save_loaded_callback_locked();
         if (active)
             active->detach_gameui();
         for (auto& entry : watched) {
@@ -10419,6 +10574,12 @@ struct Runtime {
     std::optional<vise_luau_ui_bridge_v1> ui_bridge;
     std::atomic<const vise_gameui_api_v1*> gameui{nullptr};
     uint32_t gameui_generation = 0u; // serialized with dispatch by runtime_mutex
+    uint64_t save_loaded_cb_id = 0u;
+    const vise_gameui_api_v1* save_loaded_cb_bridge = nullptr;
+    std::atomic<uint64_t> pending_save_loaded_gen{0u};
+    uint64_t gear_track_veh_lo = 0u;
+    uint64_t gear_track_veh_hi = 0u;
+    int32_t gear_track_last = -1;
     std::atomic<const vise_spawn_intercept_api_v1*> spawn_bridge{nullptr};
     std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
     std::atomic<const vise_shop_catalog_api_v1*> shop_api{nullptr};
@@ -17767,6 +17928,45 @@ int Script::durability_clear_crumple_rules(lua_State* vm)
     (void)api->clear_owner_rules(api->ctx, self.durability_owner_id_);
     self.owned_crumple_rules_.clear();
     lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::vehicle_get_gear(lua_State* vm)
+{
+    auto& self = script(vm);
+    if (!self.host_.has_natives()) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    uint64_t veh_lo = 0u;
+    uint64_t veh_hi = 0u;
+    if (!read_durability_vehicle_handle(vm, 1, veh_lo, veh_hi)) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    constexpr uint64_t kGetVehicleCurrentGear = 0x5649534556434752ull;
+    vise::NativeCall call{};
+    call.ctx.args[0] = veh_lo;
+    call.ctx.args[1] = veh_hi;
+    call.ctx.arg_count = 2u;
+    if (self.host_.invoke_native(kGetVehicleCurrentGear, call) != VISE_OK ||
+        call.ctx.return_count < 1u) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const int32_t gear = call.return_i32(0u);
+    if (gear < 0) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(gear));
+    if (call.ctx.return_count >= 2u) {
+        const int32_t count = call.return_i32(1u);
+        if (count > 0) {
+            lua_pushnumber(vm, static_cast<double>(count));
+            return 2;
+        }
+    }
     return 1;
 }
 

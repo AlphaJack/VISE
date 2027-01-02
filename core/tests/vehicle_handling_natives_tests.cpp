@@ -204,6 +204,9 @@ struct FakeWorld {
             write_ptr(comp_ptr(pool_c10, 0x100u, d) + vise::core::vehicle_c10_handling_data_offset,
                       shared_handling.data());
             write_f32(comp_ptr(pool_c10, 0x100u, d) + vise::core::vehicle_c10_max_speed_scale_offset, 1.0f);
+            write_u32(comp_ptr(pool_c10, 0x100u, d) + vise::core::vehicle_c10_current_gear_offset,
+                      d == 0u ? 3u : 0u);
+            write_u32(comp_ptr(pool_c10, 0x100u, d) + vise::core::vehicle_c10_num_gears_offset, 7u);
             write_f32(comp_ptr(pool_c01, 0x600u, d) + vise::core::vehicle_c01_deform_scale_offset, 1.0f);
             write_f32(comp_ptr(pool_c01, 0x600u, d) + vise::core::vehicle_c01_gravity_offset, 9.8f);
             write_f32(comp_ptr(pool_c01, 0x600u, d) + vise::core::vehicle_c01_top_speed_pct_offset, 0.0f);
@@ -858,7 +861,7 @@ void test_thread_guard_and_disabled()
     wire_state(world, registry, state);
     CHECK(vise::core::register_vehicle_handling_natives(registry, state) == VISE_OK);
 
-    const std::array<uint64_t, 11> hashes = {{
+    const std::array<uint64_t, 12> hashes = {{
         vise::core::get_vehicle_handling_f32_hash,
         vise::core::set_vehicle_handling_f32_hash,
         vise::core::reset_vehicle_handling_field_hash,
@@ -870,6 +873,7 @@ void test_thread_guard_and_disabled()
         vise::core::get_vehicle_mod_kit_group_count_hash,
         vise::core::get_vehicle_mod_kit_item_count_hash,
         vise::core::get_vehicle_mod_kit_item_hash_hash,
+        vise::core::get_vehicle_current_gear_hash,
     }};
 
     g_thread_ok = false;
@@ -928,6 +932,98 @@ void test_default_memory_accessors_safety()
 #endif
 }
 
+void test_vehicle_current_gear_native()
+{
+    FakeWorld world{};
+    world.init();
+    g_world = &world;
+
+    vise::core::NativeRegistry registry;
+    vise::core::VehicleHandlingNativesState state{};
+    wire_state(world, registry, state);
+    CHECK(vise::core::register_vehicle_handling_natives(registry, state) == VISE_OK);
+    CHECK(registry.find_hash_by_name(vise::core::get_vehicle_current_gear_name) ==
+          vise::core::get_vehicle_current_gear_hash);
+
+    // Forward gear (3) and gear count (7) on veh1.
+    {
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(world.veh1_lo);
+        ctx.push_u64(world.veh1_hi);
+        CHECK(registry.invoke(vise::core::get_vehicle_current_gear_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_i32(0u) == 3);
+        CHECK(ctx.return_i32(1u) == 7);
+    }
+
+    // Reverse gear (0) on veh2.
+    {
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(world.veh2_lo);
+        ctx.push_u64(world.veh2_hi);
+        CHECK(registry.invoke(vise::core::get_vehicle_current_gear_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_i32(0u) == 0);
+        CHECK(ctx.return_i32(1u) == 7);
+    }
+
+    // Live gear change updates readback.
+    write_u32(world.comp_ptr(world.pool_c10, 0x100u, 0u) + vise::core::vehicle_c10_current_gear_offset, 5u);
+    {
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(world.veh1_lo);
+        ctx.push_u64(world.veh1_hi);
+        CHECK(registry.invoke(vise::core::get_vehicle_current_gear_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_i32(0u) == 5);
+        CHECK(ctx.return_i32(1u) == 7);
+    }
+
+    // Garbage / out-of-range values are rejected cleanly as (-1, 0).
+    write_u32(world.comp_ptr(world.pool_c10, 0x100u, 0u) + vise::core::vehicle_c10_current_gear_offset, 99u);
+    {
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(world.veh1_lo);
+        ctx.push_u64(world.veh1_hi);
+        CHECK(registry.invoke(vise::core::get_vehicle_current_gear_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_i32(0u) == -1);
+        CHECK(ctx.return_i32(1u) == 0);
+    }
+
+    // Zero gear count rejected cleanly.
+    write_u32(world.comp_ptr(world.pool_c10, 0x100u, 0u) + vise::core::vehicle_c10_current_gear_offset, 1u);
+    write_u32(world.comp_ptr(world.pool_c10, 0x100u, 0u) + vise::core::vehicle_c10_num_gears_offset, 0u);
+    {
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(world.veh1_lo);
+        ctx.push_u64(world.veh1_hi);
+        CHECK(registry.invoke(vise::core::get_vehicle_current_gear_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_i32(0u) == -1);
+        CHECK(ctx.return_i32(1u) == 0);
+    }
+
+    // Absent C10 component (e.g. bicycle/boat without gearbox) returns (-1, 0).
+    world.index_table[2u * FakeWorld::kCompsPerEntity + vise::core::vehicle_ecs_comp_c10] =
+        vise::core::vehicle_ecs_absent_index;
+    {
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(world.veh2_lo);
+        ctx.push_u64(world.veh2_hi);
+        CHECK(registry.invoke(vise::core::get_vehicle_current_gear_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_i32(0u) == -1);
+        CHECK(ctx.return_i32(1u) == 0);
+    }
+
+    // Invalid handle returns (-1, 0).
+    {
+        vise::core::NativeCallContext ctx{};
+        ctx.push_u64(0u);
+        ctx.push_u64(0u);
+        CHECK(registry.invoke(vise::core::get_vehicle_current_gear_hash, ctx) == VISE_OK);
+        CHECK(ctx.return_i32(0u) == -1);
+        CHECK(ctx.return_i32(1u) == 0);
+    }
+
+    g_world = nullptr;
+}
+
 } // namespace
 
 int main()
@@ -936,6 +1032,7 @@ int main()
     test_ecs_resolver_and_introspection();
     test_handling_get_set_reset_and_bounds();
     test_mod_kit_introspection_natives();
+    test_vehicle_current_gear_native();
     test_thread_guard_and_disabled();
     test_default_memory_accessors_safety();
     if (g_failures != 0) {
