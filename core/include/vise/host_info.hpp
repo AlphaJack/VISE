@@ -1,0 +1,175 @@
+#pragma once
+
+// What the host reports through host->host_info (ABI 1.12): its folders, its
+// version and the feature list of the installed vise-bundle.json.
+
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace vise::core {
+
+struct HostInfo {
+    std::string version;
+    std::string runner_root;
+    std::string config_file;
+    std::string plugins_dir;
+    std::string scripts_dir;
+    std::string packages_dir;
+    std::string mods_dir;
+    std::string profiles_dir;
+    std::vector<std::string> features;
+};
+
+struct BundleManifest {
+    std::string version;
+    std::vector<std::string> features;
+};
+
+inline constexpr std::size_t bundle_manifest_max_bytes = 64u * 1024u;
+inline constexpr std::size_t bundle_value_max_bytes = 64u;
+inline constexpr std::size_t bundle_max_features = 64u;
+
+namespace detail {
+
+inline std::size_t skip_json_space(std::string_view raw, std::size_t pos) noexcept
+{
+    while (pos < raw.size() &&
+           (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n'))
+        ++pos;
+    return pos;
+}
+
+// Reads a JSON string without escapes at pos (the opening quote). Returns the
+// position after the closing quote, or npos when there is no such string.
+inline std::size_t read_plain_json_string(std::string_view raw, std::size_t pos,
+                                          std::string_view& out) noexcept
+{
+    if (pos >= raw.size() || raw[pos] != '"')
+        return std::string_view::npos;
+    const std::size_t end = raw.find('"', pos + 1u);
+    if (end == std::string_view::npos)
+        return std::string_view::npos;
+    out = raw.substr(pos + 1u, end - pos - 1u);
+    return end + 1u;
+}
+
+// Position of the value of the top-level key name, or npos.
+inline std::size_t find_json_value(std::string_view raw, std::string_view name) noexcept
+{
+    int depth = 0;
+    bool in_string = false;
+    std::size_t string_start = 0;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (in_string) {
+            if (c == '\\') {
+                ++i;
+            } else if (c == '"') {
+                in_string = false;
+                if (depth != 1)
+                    continue;
+                const std::string_view key = raw.substr(string_start, i - string_start);
+                const std::size_t colon = skip_json_space(raw, i + 1u);
+                if (key == name && colon < raw.size() && raw[colon] == ':')
+                    return skip_json_space(raw, colon + 1u);
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            string_start = i + 1u;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        }
+    }
+    return std::string_view::npos;
+}
+
+inline bool plain_bundle_value(std::string_view value) noexcept
+{
+    if (value.empty() || value.size() > bundle_value_max_bytes)
+        return false;
+    for (const char c : value) {
+        if (static_cast<unsigned char>(c) < 0x20u || c == '\\')
+            return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Reads "version" and "features" from vise-bundle.json. Values with escapes,
+// control characters or more than bundle_value_max_bytes bytes are left out.
+inline BundleManifest parse_bundle_manifest(std::string_view raw)
+{
+    BundleManifest manifest;
+    if (raw.size() > bundle_manifest_max_bytes)
+        return manifest;
+
+    std::string_view value;
+    std::size_t pos = detail::find_json_value(raw, "version");
+    if (pos != std::string_view::npos &&
+        detail::read_plain_json_string(raw, pos, value) != std::string_view::npos &&
+        detail::plain_bundle_value(value)) {
+        manifest.version.assign(value);
+    }
+
+    pos = detail::find_json_value(raw, "features");
+    if (pos == std::string_view::npos || raw[pos] != '[')
+        return manifest;
+    pos = detail::skip_json_space(raw, pos + 1u);
+    while (pos < raw.size() && raw[pos] != ']') {
+        const std::size_t next = detail::read_plain_json_string(raw, pos, value);
+        if (next == std::string_view::npos)
+            break;
+        if (detail::plain_bundle_value(value) &&
+            manifest.features.size() < bundle_max_features) {
+            bool seen = false;
+            for (const auto& feature : manifest.features)
+                seen = seen || feature == value;
+            if (!seen)
+                manifest.features.emplace_back(value);
+        }
+        pos = detail::skip_json_space(raw, next);
+        if (pos < raw.size() && raw[pos] == ',')
+            pos = detail::skip_json_space(raw, pos + 1u);
+    }
+    return manifest;
+}
+
+// A missing or unreadable file gives an empty manifest.
+inline BundleManifest read_bundle_manifest(const std::filesystem::path& file)
+{
+    std::ifstream in(file, std::ios::binary);
+    if (!in)
+        return {};
+    std::string raw;
+    raw.reserve(4096u);
+    char buffer[4096];
+    while (in && raw.size() <= bundle_manifest_max_bytes) {
+        in.read(buffer, sizeof(buffer));
+        raw.append(buffer, static_cast<std::size_t>(in.gcount()));
+    }
+    return parse_bundle_manifest(raw);
+}
+
+// UTF-8 form of an absolute folder without a trailing separator.
+inline std::string host_folder_utf8(const std::filesystem::path& folder)
+{
+    if (folder.empty())
+        return {};
+    std::filesystem::path normal = folder.lexically_normal();
+    if (!normal.has_filename() && normal.has_parent_path() && normal != normal.root_path())
+        normal = normal.parent_path();
+    const auto text = normal.u8string();
+    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+} // namespace vise::core

@@ -11,6 +11,7 @@
 #include <vise/core_config.hpp>
 #include <vise/core_runtime.h>
 #include <vise/fault_guard.hpp>
+#include <vise/host_info.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/mod_package.hpp>
 #include <vise/offline_core.hpp>
@@ -1265,6 +1266,24 @@ private:
             auto worker_core = std::make_unique<vise::offline::Core>(
                 &LinuxCoreRuntime::plugin_log_sink, this, false);
             auto& core = *worker_core;
+            {
+                auto manifest = vise::core::read_bundle_manifest(root_path / "vise-bundle.json");
+                vise::core::HostInfo host_info;
+                host_info.version = std::move(manifest.version);
+                host_info.features = std::move(manifest.features);
+                host_info.runner_root = vise::core::host_folder_utf8(root_path);
+                host_info.config_file = vise::core::host_folder_utf8(root_path / "vise.ini");
+                host_info.plugins_dir =
+                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.plugins_dir));
+                host_info.scripts_dir =
+                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.scripts_dir));
+                host_info.packages_dir = vise::core::host_folder_utf8(
+                    root_path / utf8_to_path(vise::mod_package::packages_directory_name));
+                host_info.mods_dir = vise::core::host_folder_utf8(root_path / "mods");
+                host_info.profiles_dir =
+                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.profiles_dir));
+                (void)core.set_host_info(std::move(host_info)); // Before any plugin loads.
+            }
             if (native_registry.count() > 0u) {
                 core.set_native_registry(&native_registry);
                 log(VISE_LOG_INFO,

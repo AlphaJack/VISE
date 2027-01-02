@@ -551,6 +551,36 @@ public:
         return api_->read_log(api_->ctx, after_sequence, fn, user, out_last_sequence);
     }
 
+    /* ABI 1.12: VISE's folders, version and feature list. VISE_ERR_NOT_SUPPORTED
+     * on hosts older than 1.12. */
+    vise_status_t host_info(vise_host_info_v1 *out_info) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, host_info), sizeof(api_->host_info)) ||
+            !api_->host_info)
+            return VISE_ERR_NOT_SUPPORTED;
+        if (!out_info)
+            return VISE_ERR_INVALID_ARG;
+        if (out_info->size == 0u)
+            out_info->size = sizeof(*out_info);
+        return api_->host_info(api_->ctx, out_info);
+    }
+
+    /* Whether the host lists name in its feature list (ABI 1.12). False on
+     * older hosts and when the host has no feature list. */
+    [[nodiscard]] bool has_feature(std::string_view name) const noexcept
+    {
+        vise_host_info_v1 info{};
+        if (host_info(&info) != VISE_OK || !info.features)
+            return false;
+        for (std::size_t i = 0; i < info.feature_count; ++i) {
+            const vise_str_view_t item = info.features[i];
+            if (item.len == name.size() &&
+                (item.len == 0u || std::memcmp(item.data, name.data(), item.len) == 0))
+                return true;
+        }
+        return false;
+    }
+
 private:
     [[nodiscard]] bool has_slot(std::size_t offset, std::size_t slot_size) const noexcept
     {

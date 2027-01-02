@@ -3,6 +3,7 @@
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
 #include <vise/core_language.hpp>
+#include <vise/host_info.hpp>
 #include <vise/update_reminder.hpp>
 #include <vise/overlay_boot_gate.hpp>
 #include <vise/bink_skip.hpp>
@@ -8574,22 +8575,10 @@ public:
             active_log_path_ = opened_log;
         }
 
-        std::string bundle_version = "0.7.1";
-        {
-            std::ifstream bundle_in(root_path / L"vise-bundle.json", std::ios::binary);
-            if (bundle_in) {
-                std::string raw((std::istreambuf_iterator<char>(bundle_in)),
-                                std::istreambuf_iterator<char>());
-                const std::size_t key_pos = raw.find("\"version\"");
-                if (key_pos != std::string::npos) {
-                    const std::size_t colon = raw.find(':', key_pos + 9u);
-                    const std::size_t q1 = colon != std::string::npos ? raw.find('"', colon + 1u) : std::string::npos;
-                    const std::size_t q2 = q1 != std::string::npos ? raw.find('"', q1 + 1u) : std::string::npos;
-                    if (q2 != std::string::npos && q2 > q1 + 1u && (q2 - q1 - 1u) <= 64u)
-                        bundle_version = raw.substr(q1 + 1u, q2 - q1 - 1u);
-                }
-            }
-        }
+        const auto bundle_manifest =
+            vise::core::read_bundle_manifest(root_path / L"vise-bundle.json");
+        const std::string bundle_version =
+            bundle_manifest.version.empty() ? std::string("0.7.1") : bundle_manifest.version;
         log(VISE_LOG_INFO,
             "vise_core bootstrap started; version=" + bundle_version + "; root=" + path_to_utf8(root_path));
         if (!log_opened) {
@@ -8604,6 +8593,7 @@ public:
         {
             std::lock_guard<std::mutex> meta_lock(meta_mutex_);
             bundle_version_ = bundle_version;
+            bundle_manifest_ = bundle_manifest;
             start_time_ = std::chrono::steady_clock::now();
         }
 
@@ -11529,6 +11519,26 @@ private:
 
             vise::offline::Core core(&CoreRuntime::plugin_log_sink, this, config.enable_overlay);
             (void)core.set_log_history(&log_history_); // Before any plugin loads.
+            {
+                vise::core::HostInfo host_info;
+                {
+                    std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+                    host_info.version = bundle_manifest_.version;
+                    host_info.features = bundle_manifest_.features;
+                }
+                host_info.runner_root = vise::core::host_folder_utf8(root_path);
+                host_info.config_file = vise::core::host_folder_utf8(root_path / L"vise.ini");
+                host_info.plugins_dir =
+                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.plugins_dir));
+                host_info.scripts_dir =
+                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.scripts_dir));
+                host_info.packages_dir = vise::core::host_folder_utf8(
+                    vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir));
+                host_info.mods_dir = vise::core::host_folder_utf8(root_path / L"mods");
+                host_info.profiles_dir =
+                    vise::core::host_folder_utf8(root_path / utf8_to_path(config.profiles_dir));
+                (void)core.set_host_info(std::move(host_info)); // Before any plugin loads.
+            }
             core.set_target_image(matched_base, match->identity.image_size,
                                   match->identity.coff_timestamp, matched_profile->build);
             // This core runs inside the game it matched, so plugins may hook it.
@@ -13695,6 +13705,7 @@ private:
     std::mutex lifecycle_mutex_;
     mutable std::mutex meta_mutex_;
     std::string bundle_version_ = "0.7.1";
+    vise::core::BundleManifest bundle_manifest_{};
     std::chrono::steady_clock::time_point start_time_ = std::chrono::steady_clock::now();
     vise::core::LogHistory log_history_;
     mutable std::mutex log_ts_mutex_;

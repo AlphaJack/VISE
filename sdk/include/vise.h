@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 11
+#define VISE_ABI_MINOR 12
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -403,6 +403,29 @@ typedef struct vise_target_image_info_v1 {
     vise_str_view_t build;  /* Borrowed view valid for the life of the host session */
 } vise_target_image_info_v1;
 
+/* Where this VISE keeps its files, its version and its feature list
+ * (ABI 1.12, "host_info" capability), as the host itself uses them.
+ *
+ * Every view is UTF-8, not NUL-terminated, and stays valid for the life of
+ * the host session. Folder views are absolute paths without a trailing
+ * separator. A view the host does not know is empty (data NULL, len 0).
+ * features points at feature_count views, the "features" of the installed
+ * vise-bundle.json (such as "packages"); it is NULL when the count is 0. */
+typedef struct vise_host_info_v1 {
+    uint32_t size;                  /* Caller sets sizeof(vise_host_info_v1) */
+    uint32_t reserved;              /* Must be 0 */
+    vise_str_view_t version;        /* VISE release, such as "1.3.0" */
+    vise_str_view_t runner_root;    /* Folder with vise.ini and vise.log */
+    vise_str_view_t config_file;    /* vise.ini the host read its settings from */
+    vise_str_view_t plugins_dir;    /* Native plugins (plugins_dir in vise.ini) */
+    vise_str_view_t scripts_dir;    /* Luau scripts (scripts_dir in vise.ini) */
+    vise_str_view_t packages_dir;   /* Package root (packages/<id>/) */
+    vise_str_view_t mods_dir;       /* Loose runner mods (mods/) */
+    vise_str_view_t profiles_dir;   /* Build profiles (profiles_dir in vise.ini) */
+    const vise_str_view_t *features;
+    size_t feature_count;
+} vise_host_info_v1;
+
 /*
  * Size-tagged host vtable. Always check size, abi_major, and abi_minor
  * before calling anything. ctx is an opaque host pointer; pass it back
@@ -637,6 +660,19 @@ typedef struct vise_host_api_v1 {
         vise_log_line_fn fn,
         void *user,
         uint64_t *out_last_sequence);
+
+    /* --- Appended in ABI 1.12 --- */
+
+    /* Fill *out_info with VISE's folders, version and feature list ("host_info"
+     * capability). out_info->size must be at least sizeof(vise_host_info_v1);
+     * the host writes no more than out_info->size bytes and sets size to what
+     * it wrote. Safe from any thread, including vise_plugin_init.
+     * VISE_ERR_INVALID_ARG: null or too small out_info.
+     * VISE_ERR_UNAVAILABLE: the host has no such information, or the plugin
+     * stopped. */
+    vise_status_t (VISE_CALL *host_info)(
+        void *ctx,
+        vise_host_info_v1 *out_info);
 } vise_host_api_v1;
 
 /* Pose FK override service (not a vise_host_api_v1 slot). The Luau plugin
