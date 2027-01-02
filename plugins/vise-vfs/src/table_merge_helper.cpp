@@ -252,7 +252,7 @@ constexpr std::array<RebuiltArchive, 2> kRebuiltArchives{{
 
 // Where a rebuilt archive goes: common.rpf is run.tints_archive, the others are beside it.
 std::filesystem::path rebuilt_path(const Run& run, std::string_view name) {
-    return run.tints_archive.parent_path() / std::string(name);
+    return name == "common.rpf" ? run.tints_archive : run.tints_archive.parent_path() / std::string(name);
 }
 
 // The stamp of a rebuilt archive, in mods/.vise_cache/archive-stamps/ (outside the folder
@@ -275,9 +275,13 @@ bool archives_linked(const Run& run) {
            vise::mod_package::is_link_or_reparse_point(stamps_dir(run));
 }
 
-// Removes a rebuilt archive that is no longer written, and its stamp.
+// Removes a rebuilt archive that is no longer written, a partial copy of it left by an
+// interrupted write, and its stamp.
 void remove_rebuilt(const Run& run, std::string_view name) {
     std::error_code ec;
+    std::filesystem::path tmp = rebuilt_path(run, name);
+    tmp += ".tmp";
+    std::filesystem::remove(tmp, ec);
     std::filesystem::remove(rebuilt_path(run, name), ec);
     std::filesystem::remove(stamp_path(run, name), ec);
 }

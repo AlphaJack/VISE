@@ -1469,18 +1469,20 @@ void serve_tints_archive(VfsRuntime& rt, const char* label, bool initial, bool b
     }
     for (const RebuiltArchive& a : kRebuiltArchives) {
         const std::filesystem::path file = archives_dir(rt) / "g" / a.name;
-        const auto remove_file = [&] {
-            if (!linked) {
-                std::filesystem::remove(file, ec);
-            }
-        };
+        // A rebuilt archive that is not served but was written now stays on disk: its stamp
+        // lets the next start keep it instead of copying the whole archive again.
         const auto not_served = [&](const std::string& why) {
             log_msg(rt.host, VISE_LOG_WARN, rebuilt_tag(a, label) + why + "; " + rebuilt_not_served(a));
-            remove_file();
         };
         if ((written & a.bit) == 0) {
-            // The helper logged why when it could not write it.
-            remove_file();
+            // The helper logged why when it could not write it. An older copy, or a partial
+            // one an interrupted write left, goes.
+            if (!linked) {
+                std::filesystem::path tmp = file;
+                tmp += ".tmp";
+                std::filesystem::remove(tmp, ec);
+                std::filesystem::remove(file, ec);
+            }
             continue;
         }
         // A loose mods/g/<name> (a file, not a link: the scan skips links) comes first in
@@ -1496,9 +1498,21 @@ void serve_tints_archive(VfsRuntime& rt, const char* label, bool initial, bool b
         not_served("the archive signature check is switched off on Windows only");
 #endif
     }
-    if (rt.archives_served != 0) {
-        rt.archive_root = archives_dir(rt);
+    if (rt.archives_served == 0) {
+        return;
     }
+    // The folder is served whole: an archive the helper did not write now (one that could
+    // not be removed) would be served with it, stale, so then none is.
+    for (const RebuiltArchive& a : kRebuiltArchives) {
+        if ((written & a.bit) == 0 && std::filesystem::exists(archives_dir(rt) / "g" / a.name, ec)) {
+            log_msg(rt.host, VISE_LOG_WARN,
+                    tag + "mods/.vise_cache/archives/g/" + a.name +
+                        " is left from an earlier start and cannot be removed; the rebuilt archives are not served");
+            rt.archives_served = 0;
+            return;
+        }
+    }
+    rt.archive_root = archives_dir(rt);
 }
 
 // Merges the packages' shared-table contributions into copies of the stock entries,
@@ -2686,14 +2700,13 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
 // After the initial scan: each rebuilt archive is served only when the scan indexed it as
 // g:/<name> (the VFS on, max_files not reached) and the archive signature check is then off.
 // One the scan did not index is dropped, with one line; when the check cannot be switched
-// off, the root is dropped. Returns true when an archive the scan had indexed is dropped,
+// off, the root is dropped. The files stay, for the helper's stamps to keep them next start. Returns true when an archive the scan had indexed is dropped,
 // so the caller scans again without it.
 bool confirm_tints_archive(VfsRuntime& rt, const char* label) {
     if (rt.archive_root.empty()) {
         return false;
     }
     std::error_code ec;
-    const bool linked = archives_linked(rt);
     int32_t indexed = 0;
     for (const RebuiltArchive& a : kRebuiltArchives) {
         if ((rt.archives_served & a.bit) == 0) {
@@ -2710,9 +2723,6 @@ bool confirm_tints_archive(VfsRuntime& rt, const char* label) {
                 rebuilt_tag(a, label) + "the scan did not index it as " + mount +
                     " (the VFS is off or max_files was reached); " + rebuilt_not_served(a));
         rt.archives_served &= ~a.bit;
-        if (!linked) {
-            std::filesystem::remove(file, ec);
-        }
     }
     std::string why;
     if (indexed != 0) {
@@ -2735,9 +2745,6 @@ bool confirm_tints_archive(VfsRuntime& rt, const char* label) {
         for (const RebuiltArchive& a : kRebuiltArchives) {
             if ((indexed & a.bit) != 0) {
                 log_msg(rt.host, VISE_LOG_WARN, rebuilt_tag(a, label) + why + "; " + rebuilt_not_served(a));
-                if (!linked) {
-                    std::filesystem::remove(rt.archive_root / "g" / a.name, ec);
-                }
             }
         }
     }
