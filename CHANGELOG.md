@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **Texture List of Stock Models under New Keys (`plugins/vise-vfs/`):** a `.zft`, `.zdr` or `.zdd` in `entries/entries.json` is served with a `<file>.like` sidecar naming `from`, so it takes its donor's texture list as a new asset; an optional `like` names another donor (by name or `0x` key) or `false` for none.
+- **Own Body for Register Clones (`plugins/vise-vfs/`):** a `register` clone in `tables.json` takes `body` (`omit`, `clear_slots`, `clear_visuals`): the donor's body visual and body part are copied under the new vehicle, listed attachments taken off, one appearance kept and the presets that choose the body rewritten, with cleared choices set to nothing.
 
 ## [1.3.0] - 2027-01-02
 

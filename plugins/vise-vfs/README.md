@@ -268,12 +268,38 @@ A vehicle that has the rows of a stock vehicle, apart from its name and a few fi
 | `from`, `as` | The stock vehicle and the new one: model names, 1 to 15 lowercase letters, digits or `_`, not the same. One `as` per table and manifest. |
 | `set` | Register and handling. Fields by the table's own field names (case as in the table, or `0x` and 8 hex digits), at most 64. A name is a field, or a path into inline structures (`inner.field`), after an optional row (`<row>/`). An enum field takes an entry name, a 32-bit whole number field a whole number, a 32-bit float field a number, a colour field `[red, green, blue]`, a 32-bit key field a name (joaat of it lowercased) or `0x` and 8 hex digits, a 64-bit key field (register) a name (mm3 of it lowercased) or `0x` and 16 hex digits. A name that fits no field fails the clone, as does a field the clone writes itself (row keys, family links, the name, the handling id with `sheets`). Register: a name without a row is set on the copied appearances and model where they have the field; `appearance/`, `preset/` or `model/` sets it on those rows only (the presets only this way). Handling: see below. |
 | `sheets` | Register only. The donor's sheets (`vehicleinfostr`, `hullinfo`, `handlinginfo`) the new vehicle has its own of: the model then names `<as>_<sheet>` instead of `<from>/<sheet>`, and with `handlinginfo` its rows name the handling id `as`. A sheet not named stays the donor's. The sheets themselves go in `stream/` or in `entries/` by `name` (`<as>_<sheet>`). |
+| `body` | Register only. The vehicle gets a body of its own (see [own body](#own-body-body)): `{ "omit": [...], "clear_slots": [...], "clear_visuals": [...] }`, each optional. |
 | `note` | Optional text, ignored. |
 
 - **Register.** The copy is the donor's group, the appearances and presets of its family and its model, with its name and its dependency keys. The copies get new keys: joaat of `<as>_<8 hex digits of the donor key>`, then with `_1`, `_2`... while the key is taken in the register or by another clone. The group, presets and model name `as`. Whatever else the rows point at stays shared with the donor. The copy is built from the stock register with the diffs applied, as a register fragment, and is merged as the packages' fragments are, in package order (a package's clones after its own `register`). The register's layout (row sizes, field types at the offsets used) is checked first: a register of another game version fails the clone alone. A donor with more than one group or model row, or a name the register or a package's own `register` has already, fails it too; the new keys avoid those of the packages' own fragments as well.
 - **Walk.** The donor's entry under the name `as`, merged as a `walk` part.
 - **Handling.** The donor's item of the handling list (named joaat of `from`) under the name joaat of `as`, the handling id `sheets: ["handlinginfo"]` gives the register's rows. The item keeps the donor's parent, and gets copies of the donor's records (one per record type, each holding what differs from the parent's); what the records point at stays shared with the donor. A `set` name is `<record type>/<path>` or `<path>`, the record type by its structure's name: the field is looked for in the donor's records, then in the nearest parent's, whose record is then copied for the clone too. A field in two record types of the same item needs the record type. The layout (the list, an item's name, parent and records) is read from the file's own structures (`LSCH`) and checked first; a table laid out otherwise fails the clone alone. Handling clones are merged with the `handling` parts in package order; a name the list has already (stock, a part, or an earlier clone) fails the clone. Not checked in the game yet.
 - A name cloned by two packages: the earlier package keeps it, the later clone is skipped (`'mycar' is cloned by aaa already`).
+
+##### Own body (`body`)
+
+A register clone shares the donor's body: its model's body visual (the row that draws the donor's model) and the body part made of it stay the donor's, so the new vehicle draws the donor's body with the donor's attachments, whatever its own `.zft` holds. With `body`, the clone gets its own:
+
+```json
+{ "table": "register", "from": "akane", "as": "mycar",
+  "set": { "paint": [200, 30, 30] },
+  "body": { "omit": ["akane_spoiler_a"], "clear_slots": ["plate"], "clear_visuals": ["akane_roof"] } }
+```
+
+| Key | Meaning |
+| :--- | :--- |
+| `omit` | Visuals taken off the copied body part (attachments the new body does not have): a visual's model name, or `0x` and 16 hex digits. Each must be on the donor's body part once. |
+| `clear_slots` | Slots (by name, or `0x` and 8 hex digits) the new vehicle chooses nothing in: their choices in the kept presets point at the register's `{ null, 100 }` weighted part, and their parts are taken off the kept appearance. |
+| `clear_visuals` | Visuals (as in `omit`) whose parts are taken off the kept appearance: a part made only of such visuals, and a preset choice of only such parts becomes nothing. |
+
+At most 64 names in each list.
+
+- **Body visual.** The donor's one visual whose model is `from` is copied with a new key and `as` as its model. A donor with none, or more than one, fails the clone.
+- **Body part.** The one part made of that visual is copied with a new key, the new visual in place of the donor's and the `omit` visuals left out. The group's parts name it in place of the donor's.
+- **Appearance.** One appearance is kept: of the donor's appearances with the body part once, the one whose other parts draw the fewest visuals (then the one with the fewest parts, then the first). Its parts name the new body part, without the cleared parts (the parts of `clear_slots`, the parts chosen in them, and the parts of only `clear_visuals`). `set` applies to it as to any appearance.
+- **Presets.** The presets that choose the donor's body part are kept, and the presets they name as their parents (and so on up); the others are left out. In every kept preset the body part becomes the new one, and a choice in a `clear_slots` slot or of only cleared parts chooses nothing; a preset none of whose choices changes keeps the donor's. A donor none of whose presets chooses its body part fails the clone, as does a cleared slot that chooses the body part, or a choice to clear in a register with no `{ null, 100 }` weighted part.
+- Whatever else the rows point at (the other parts, their visuals, the choices of other slots) stays shared with the donor, and the donor's rows are unchanged. The rows are checked first (row sizes and the fields used, in the register's own schema): a register laid out otherwise fails the clone alone.
+- Not checked in the game yet.
 
 ### Stock entries under new keys (`packages/<id>/entries/`)
 

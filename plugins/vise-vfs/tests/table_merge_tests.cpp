@@ -761,6 +761,443 @@ tmg::SetValue named(std::string v) {
 }
 
 // `set` on floats, 64-bit keys, fields of an inline structure and the preset rows.
+// ---- own body ----
+
+struct TField {
+    std::uint32_t name, offset, type, extra;
+};
+struct TSchema {
+    std::uint32_t type, size;
+    std::vector<TField> fields;
+};
+
+// A 64 KiB register of `blocks` (the first the root, the second its record list), laid out
+// from 0x60 with the block table after them and the schemas at 0x8000.
+Bytes build_register(const std::vector<std::pair<std::uint32_t, Bytes>>& blocks, const std::vector<TSchema>& schemas) {
+    Bytes d(65536u, 0u);
+    std::size_t at = 0x60u;
+    std::vector<std::size_t> addrs;
+    for (const auto& [type, data] : blocks) {
+        addrs.push_back(at);
+        std::copy(data.begin(), data.end(), d.begin() + static_cast<std::ptrdiff_t>(at));
+        at += (data.size() + 15u) / 16u * 16u;
+    }
+    const std::size_t table = at;
+    for (std::size_t k = 0; k < blocks.size(); ++k) {
+        put32(d, table + 16u * k, blocks[k].first);
+        put32(d, table + 16u * k + 4u, static_cast<std::uint32_t>(blocks[k].second.size()));
+        put64(d, table + 16u * k + 8u, B + addrs[k]);
+    }
+    put64(d, 8u, B + addrs[0]);
+    put64(d, 0x28u, B + 0x8000u);
+    put64(d, 0x38u, B + table);
+    put16(d, 0x48u, static_cast<std::uint16_t>(schemas.size()));
+    put16(d, 0x4cu, static_cast<std::uint16_t>(blocks.size()));
+    std::size_t fields = 0x8000u + 32u * schemas.size();
+    for (std::size_t k = 0; k < schemas.size(); ++k) {
+        const std::size_t row = 0x8000u + 32u * k;
+        put32(d, row, schemas[k].type);
+        put64(d, row + 16u, B + fields);
+        put32(d, row + 24u, schemas[k].size);
+        put32(d, row + 28u, static_cast<std::uint32_t>(schemas[k].fields.size()) << 16u);
+        for (const TField& f : schemas[k].fields) {
+            put32(d, fields, f.name);
+            put32(d, fields + 4u, f.offset);
+            put32(d, fields + 8u, f.type);
+            put32(d, fields + 12u, f.extra);
+            fields += 16u;
+        }
+    }
+    return d;
+}
+
+std::uint32_t fx(std::string_view s) {
+    return tmg::detail::joaat_exact(s);
+}
+
+void put_array(Bytes& row, std::size_t at, std::uint32_t n, std::uint64_t ref) {
+    put32(row, at, n);
+    put32(row, at + 4u, n);
+    put64(row, at + 8u, ref);
+}
+
+// Visual, part and preset keys of the body register.
+constexpr std::uint32_t kV1 = 0xC0000001u;  // akane's body
+constexpr std::uint32_t kV2 = 0xC0000002u;  // akane_spoiler, on the body part
+constexpr std::uint32_t kV3 = 0xC0000003u;  // akane_roof
+constexpr std::uint32_t kV4 = 0xC0000004u;  // akane_plate
+constexpr std::uint32_t kV5 = 0xC0000005u;  // other's body
+constexpr std::uint32_t kP1 = 0xD0000001u;  // body part: V1, V2
+constexpr std::uint32_t kP2 = 0xD0000002u;  // roof: V3
+constexpr std::uint32_t kP3 = 0xD0000003u;  // plate: V4
+constexpr std::uint32_t kP4 = 0xD0000004u;  // other's body part: V5
+
+// Two vehicles with body visuals, parts and preset choices. akane: appearances A1 (P1, P3)
+// and A2 (P1, P2, P3); presets B1 (chooses P1, roof P2 or nothing, plate P3), B2 (roof P2
+// only), B3 (chooses P1, parent B2), B5 (roof only, its own parent). other: P4, one preset
+// with no choices. The weighted parts hold { null, 100 } first.
+Bytes make_body_register(bool with_null = true) {
+    const std::uint32_t body = jo("body");
+    const std::uint32_t roof = jo("roof");
+    const std::uint32_t plate = jo("plate");
+    const std::uint32_t null = jo("null");
+    const std::uint32_t full = f32_bits(100.0f);
+    const std::uint32_t half = f32_bits(50.0f);
+    // blocks: 1 root, 2 records, 3 groups, 4 appearances, 5 presets, 6 models, 7 names,
+    // 8 keys, 9 visuals, 10 parts, 11 choices, 12 weights
+    Bytes keys;
+    for (const std::uint32_t k : {jo("akane/vehicleinfostr"), jo("akane/hullinfo"), jo("other/vehicleinfostr"),
+                                  kV1, kV2, kV3, kV4, kV5, kP1, kP2, kP3, kP4, kP1, kP3, kP1, kP2, kP3, kP4}) {
+        put32(keys, keys.size(), k);
+    }
+    // key offsets: 0 akane deps (2), 8 other deps, 12 P1 (2), 20 P2, 24 P3, 28 P4, 32 group akane (3),
+    // 44 group other, 48 A1 (2), 56 A2 (3), 68 A3
+    Bytes weights;
+    for (const auto& [k, w] : std::vector<std::pair<std::uint32_t, std::uint32_t>>{
+             {with_null ? null : 0x12345678u, full}, {kP1, full}, {kP2, half}, {null, half}, {kP3, full}, {kP2, full},
+             {kP1, full}}) {
+        const std::size_t at = weights.size();
+        put32(weights, at, k);
+        put32(weights, at + 4u, w);
+    }
+    // weight offsets: 0 nothing, 8 P1, 16 P2 or nothing (2), 32 P3, 40 P2, 48 P1
+    Bytes choices(320u, 0u);
+    const std::pair<std::uint32_t, std::pair<std::uint32_t, std::size_t>> picks[5] = {
+        {body, {1u, 8u}}, {roof, {2u, 16u}}, {plate, {1u, 32u}}, {roof, {1u, 40u}}, {body, {1u, 48u}}};
+    for (std::size_t j = 0; j < 5u; ++j) {
+        put32(choices, 64u * j, picks[j].first);
+        put_array(choices, 64u * j + 8u, picks[j].second.first, ref1(12u, picks[j].second.second));
+    }
+    // choice offsets: 0 B1 (3), 192 B2, 256 B3
+    Bytes visuals(240u, 0u);
+    const std::pair<std::uint32_t, const char*> vis[5] = {
+        {kV1, "akane"}, {kV2, "akane_spoiler"}, {kV3, "akane_roof"}, {kV4, "akane_plate"}, {kV5, "other"}};
+    for (std::size_t k = 0; k < 5u; ++k) {
+        put32(visuals, 48u * k + 8u, vis[k].first);
+        put64(visuals, 48u * k + 32u, key64(vis[k].second));
+    }
+    Bytes parts(288u, 0u);
+    const std::uint32_t part_keys[4] = {kP1, kP2, kP3, kP4};
+    const std::uint32_t part_slots[4] = {body, roof, plate, body};
+    const std::pair<std::uint32_t, std::size_t> part_elements[4] = {{2u, 12u}, {1u, 20u}, {1u, 24u}, {1u, 28u}};
+    for (std::size_t k = 0; k < 4u; ++k) {
+        put32(parts, 72u * k + 8u, part_keys[k]);
+        put32(parts, 72u * k + 12u, part_slots[k]);
+        put_array(parts, 72u * k + 32u, part_elements[k].first, ref1(8u, part_elements[k].second));
+    }
+    Bytes groups(416u, 0u);
+    put32(groups, 8u, 0xF0000001u);
+    put64(groups, 24u, key64("akane"));
+    put_array(groups, 40u, 3u, ref1(8u, 32u));
+    put32(groups, 208u + 8u, 0xF0000002u);
+    put64(groups, 208u + 24u, key64("other"));
+    put_array(groups, 208u + 40u, 1u, ref1(8u, 44u));
+    Bytes apps(432u, 0u);
+    const std::uint32_t app_keys[3] = {0xA0000001u, 0xA0000002u, 0xA0000003u};
+    const std::uint32_t app_families[3] = {0xF0000001u, 0xF0000001u, 0xF0000002u};
+    const std::pair<std::uint32_t, std::size_t> installed[3] = {{2u, 48u}, {3u, 56u}, {1u, 68u}};
+    for (std::size_t k = 0; k < 3u; ++k) {
+        put32(apps, 144u * k + 8u, app_keys[k]);
+        put32(apps, 144u * k + 16u, app_families[k]);
+        put32(apps, 144u * k + 20u, k < 2u ? jo("akane") : jo("other"));
+        put_array(apps, 144u * k + 32u, installed[k].first, ref1(8u, installed[k].second));
+    }
+    Bytes presets(1200u, 0u);
+    struct P {
+        std::uint32_t key, family, parent, n;
+        std::size_t at;
+        const char* model;
+    };
+    const P ps[5] = {{0xB0000001u, 0xF0000001u, 0xB0000001u, 3u, 0u, "akane"},
+                     {0xB0000002u, 0xF0000001u, 0xB0000002u, 1u, 192u, "akane"},
+                     {0xB0000003u, 0xF0000001u, 0xB0000002u, 1u, 256u, "akane"},
+                     {0xB0000005u, 0xF0000001u, 0xB0000005u, 1u, 192u, "akane"},
+                     {0xB0000004u, 0xF0000002u, 0xB0000004u, 0u, 0u, "other"}};
+    for (std::size_t k = 0; k < 5u; ++k) {
+        const std::size_t o = 240u * k;
+        put32(presets, o + 8u, ps[k].key);
+        put32(presets, o + 12u, ps[k].family);
+        put32(presets, o + 16u, jo(ps[k].model));
+        put64(presets, o + 24u, key64(ps[k].model));
+        put32(presets, o + 124u, ps[k].parent);
+        if (ps[k].n != 0u) {
+            put_array(presets, o + 48u, ps[k].n, ref1(11u, ps[k].at));
+        }
+    }
+    Bytes models(2304u, 0u);
+    put64(models, 8u, ref1(7u, 0u));
+    put_array(models, 64u, 2u, ref1(8u, 0u));
+    put32(models, 172u, jo("akane"));
+    put64(models, 1152u + 8u, ref1(7u, 6u));
+    put_array(models, 1152u + 64u, 1u, ref1(8u, 8u));
+    put32(models, 1152u + 172u, jo("other"));
+    const Bytes names = text(std::string_view("akane\0other\0", 12u));
+    // records: 2 groups, 3 appearances, 5 presets, 2 models, 5 visuals, 4 parts
+    Bytes records;
+    const auto record = [&records](std::size_t block, std::size_t count, std::size_t size) {
+        for (std::size_t k = 0; k < count; ++k) {
+            put64(records, records.size(), ref1(block, size * k));
+        }
+    };
+    record(3u, 2u, 208u);
+    record(4u, 3u, 144u);
+    record(5u, 5u, 240u);
+    record(6u, 2u, 1152u);
+    record(9u, 5u, 48u);
+    record(10u, 4u, 72u);
+    Bytes root(0x40u, 0u);
+    put_array(root, 0x28u, static_cast<std::uint32_t>(records.size() / 8u), 2u);
+    const std::uint32_t el = 0x100u;
+    const std::vector<TSchema> schemas{
+        {tmg::reg::ROOT, 0x40u, {{0x1111u, 0x28u, 0x5cu, 0u}}},
+        {tmg::reg::kGroup, 208u, {{el, 0u, 0x4au, 0u}, {fx("key"), 8u, 0x4au, 0u}, {fx("model"), 24u, 0x54fu, 0u},
+                                  {fx("parts"), 40u, 0x5cu, 0u}}},
+        {tmg::reg::kAppearance, 144u, {{el, 0u, 0x4au, 0u}, {fx("key"), 8u, 0x4au, 0u}, {fx("family"), 16u, 0x4au, 0u},
+                                       {fx("handling"), 20u, 0x4au, 0u}, {fx("paint"), 24u, 0x15u, 0u},
+                                       {fx("parts"), 32u, 0x5cu, 0u}}},
+        {tmg::reg::kPreset, 240u, {{el, 0u, 0x05u, tmg::reg::kChoice}, {fx("key"), 8u, 0x4au, 0u},
+                                   {fx("family"), 12u, 0x4au, 0u}, {fx("handling"), 16u, 0x4au, 0u},
+                                   {fx("model"), 24u, 0x54fu, 0u}, {fx("choices"), 48u, 0x5cu, 0u},
+                                   {fx("parent"), 124u, 0x4au, 0u}}},
+        {tmg::reg::kModel, 1152u, {{el, 0u, 0x4au, 0u}, {fx("name"), 8u, 0x42u, 0u}, {fx("d1"), 64u, 0x5cu, 0u},
+                                   {fx("d2"), 80u, 0x5cu, 0u}, {fx("d3"), 96u, 0x5cu, 0u},
+                                   {fx("inner"), 120u, 0x05u, kInner}, {fx("handling"), 172u, 0x4au, 0u}}},
+        {kInner, 40u, {{el, 0u, 0x4au, 0u}, {fx("d4"), 8u, 0x5cu, 0u}, {fx("d5"), 24u, 0x5cu, 0u}}},
+        {tmg::reg::kVisual, 48u, {{fx("key"), 8u, 0x4au, 0u}, {fx("model"), 32u, 0x54fu, 0u}}},
+        {tmg::reg::kPart, 72u, {{el, 0u, 0x4au, 0u}, {fx("key"), 8u, 0x4au, 0u}, {fx("slot"), 12u, 0x4au, 0u},
+                                {fx("elements"), 32u, 0x5cu, 0u}}},
+        {tmg::reg::kChoice, 64u, {{el, 0u, 0x05u, tmg::reg::kWeight}, {fx("slot"), 0u, 0x4au, 0u},
+                                  {fx("weights"), 8u, 0x5cu, 0u}}},
+        {tmg::reg::kWeight, 8u, {{fx("part"), 0u, 0x4au, 0u}, {fx("weight"), 4u, 0x21u, 0u}}}};
+    return build_register({{tmg::reg::ROOT, root},
+                           {7u, records},
+                           {tmg::reg::kGroup, groups},
+                           {tmg::reg::kAppearance, apps},
+                           {tmg::reg::kPreset, presets},
+                           {tmg::reg::kModel, models},
+                           {tmg::reg::kStrings, names},
+                           {tmg::reg::kKeys, keys},
+                           {tmg::reg::kVisual, visuals},
+                           {tmg::reg::kPart, parts},
+                           {tmg::reg::kChoice, choices},
+                           {tmg::reg::kWeight, weights}},
+                          schemas);
+}
+
+// The keys of the key array at `at` in `d`.
+std::vector<std::uint32_t> keys_at(const Bytes& d, std::size_t at) {
+    std::vector<std::uint32_t> out;
+    const std::uint32_t n = get32(d, at + 4u);
+    if (n == 0u) {
+        return out;
+    }
+    const std::size_t a = loc(d, get64(d, at + 8u));
+    for (std::uint32_t k = 0; k < n; ++k) {
+        out.push_back(get32(d, a + 4u * k));
+    }
+    return out;
+}
+
+// The weighted parts (part, weight bits) of choice `j` of the preset at `p`.
+std::vector<std::pair<std::uint32_t, std::uint32_t>> weights_of(const Bytes& d, std::size_t p, std::size_t j) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+    const std::size_t c = loc(d, get64(d, p + 56u)) + 64u * j;
+    const std::uint32_t n = get32(d, c + 12u);
+    const std::size_t w = n == 0u ? 0u : loc(d, get64(d, c + 16u));
+    for (std::uint32_t k = 0; k < n; ++k) {
+        out.emplace_back(get32(d, w + 8u * k), get32(d, w + 8u * k + 4u));
+    }
+    return out;
+}
+
+void test_register_clone_body() {
+    const Bytes reg = make_body_register();
+    tmg::CloneSpec spec;
+    spec.from = "akane";
+    spec.as = "mycar";
+    spec.body = tmg::BodySpec{{"akane_spoiler"}, {"plate"}, {"akane_roof"}};
+    tmg::SetValue paint;
+    paint.type = tmg::SetValue::Type::Rgb;
+    paint.rgb = {1u, 2u, 3u};
+    spec.set = {{"paint", paint}};
+    std::set<std::uint32_t> reserved;
+    Bytes merged;
+    try {
+        const Bytes frag = tmg::reg::clone_fragment(reg, spec, reserved);
+        tmg::reg::check_fragment(reg, frag);
+        merged = tmg::reg::merge(reg, {frag});
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "  body clone: %s\n", ex.what());
+    }
+    check(merged.size() == 65536u, "a clone with its own body merges into the register");
+    if (merged.size() != 65536u) {
+        return;
+    }
+    check(tmg::reg::count(merged) == 29u,
+          "eight records added: a group, one appearance, three presets, a model, a body visual, a body part");
+    check(reserved.size() == 7u, "seven new keys: family, appearance, three presets, visual, part");
+    const std::uint32_t null = jo("null");
+    const std::uint32_t full = f32_bits(100.0f);
+
+    std::optional<std::uint32_t> visual;
+    for (const std::size_t v : rows_of(merged, tmg::reg::kVisual, 48u)) {
+        if (get64(merged, v + 32u) == key64("mycar")) {
+            check(!visual.has_value(), "one body visual of mycar");
+            visual = get32(merged, v + 8u);
+        }
+    }
+    check(visual.has_value() && reserved.count(*visual) == 1u, "a body visual drawing mycar, with a new key");
+    std::optional<std::uint32_t> part;
+    for (const std::size_t p : rows_of(merged, tmg::reg::kPart, 72u)) {
+        if (visual && keys_at(merged, p + 32u) == std::vector<std::uint32_t>{*visual}) {
+            part = get32(merged, p + 8u);
+            check(get32(merged, p + 12u) == jo("body"), "the body part keeps its slot");
+        }
+    }
+    check(part.has_value() && reserved.count(*part) == 1u, "a body part of the new visual alone (the spoiler omitted)");
+    if (!visual || !part) {
+        return;
+    }
+    std::optional<std::uint32_t> family;
+    for (const std::size_t g : rows_of(merged, tmg::reg::kGroup, 208u)) {
+        if (get64(merged, g + 24u) == key64("mycar")) {
+            family = get32(merged, g + 8u);
+            check(keys_at(merged, g + 40u) == std::vector<std::uint32_t>{*part, kP2, kP3},
+                  "the group's parts name the new body part");
+        }
+    }
+    check(family.has_value(), "a group of mycar");
+    if (!family) {
+        return;
+    }
+    std::size_t apps = 0u;
+    for (const std::size_t a : rows_of(merged, tmg::reg::kAppearance, 144u)) {
+        if (get32(merged, a + 16u) == *family) {
+            ++apps;
+            check(keys_at(merged, a + 32u) == std::vector<std::uint32_t>{*part} && merged[a + 24u] == 1u &&
+                      merged[a + 26u] == 3u,
+                  "the appearance with the fewest other parts: the new body part, the plate cleared, painted");
+        }
+    }
+    check(apps == 1u, "one appearance kept");
+    std::map<std::uint32_t, std::size_t> presets;  // new key -> row
+    for (const std::size_t p : rows_of(merged, tmg::reg::kPreset, 240u)) {
+        if (get32(merged, p + 12u) == *family) {
+            presets[get32(merged, p + 8u)] = p;
+        }
+    }
+    check(presets.size() == 3u, "three presets kept: the two that choose the body, the parent of one");
+    const auto pick = [](std::uint32_t part_key, std::uint32_t weight) {
+        return std::vector<std::pair<std::uint32_t, std::uint32_t>>{{part_key, weight}};
+    };
+    // The copies of B1 (three choices), B3 (the body only) and B2 (the roof only, cleared).
+    std::optional<std::uint32_t> b1;
+    std::optional<std::uint32_t> b2;
+    std::optional<std::uint32_t> b3;
+    for (const auto& [k, p] : presets) {
+        if (get32(merged, p + 52u) == 3u) {
+            b1 = k;
+        } else if (weights_of(merged, p, 0u) == pick(*part, full)) {
+            b3 = k;
+        } else if (weights_of(merged, p, 0u) == pick(null, full)) {
+            b2 = k;
+        }
+    }
+    check(b1 && b2 && b3, "the copies of B1, B2 (kept as B3's parent, its roof choice cleared) and B3");
+    if (!b1 || !b2 || !b3) {
+        return;
+    }
+    const std::size_t p1 = presets[*b1];
+    check(get32(merged, p1 + 124u) == *b1, "B1's copy is its own parent");
+    check(weights_of(merged, p1, 0u) == pick(*part, full), "B1's body choice names the new part");
+    check(weights_of(merged, p1, 1u) == pick(null, full), "B1's roof choice (only cleared parts) is nothing");
+    check(weights_of(merged, p1, 2u) == pick(null, full), "B1's plate choice (a cleared slot) is nothing");
+    check(get32(merged, presets[*b3] + 124u) == *b2, "B3's copy names B2's copy as its parent");
+    check(get32(merged, presets[*b2] + 124u) == *b2, "B2's copy is its own parent");
+    // The donor is left as it was: each of its rows once, as it was.
+    const auto once = [&merged](std::uint32_t type, std::size_t size, std::uint32_t key) -> std::optional<std::size_t> {
+        std::vector<std::size_t> found;
+        for (const std::size_t row : rows_of(merged, type, size)) {
+            if (get32(merged, row + 8u) == key) {
+                found.push_back(row);
+            }
+        }
+        check(found.size() == 1u, "a donor row is there once");
+        return found.size() == 1u ? std::optional<std::size_t>(found.front()) : std::nullopt;
+    };
+    const auto donor_parent = once(tmg::reg::kPreset, 240u, 0xB0000002u);
+    check(donor_parent && weights_of(merged, *donor_parent, 0u) == pick(kP2, full),
+          "the donor's B2 still chooses its roof");
+    const auto donor_preset = once(tmg::reg::kPreset, 240u, 0xB0000001u);
+    check(donor_preset && weights_of(merged, *donor_preset, 0u) == pick(kP1, full) &&
+              weights_of(merged, *donor_preset, 2u) == pick(kP3, full),
+          "the donor's preset still chooses its own body part and plate");
+    const auto donor_app = once(tmg::reg::kAppearance, 144u, 0xA0000001u);
+    check(donor_app && keys_at(merged, *donor_app + 32u) == std::vector<std::uint32_t>{kP1, kP3},
+          "the donor's appearance unchanged");
+    const auto donor_part = once(tmg::reg::kPart, 72u, kP1);
+    check(donor_part && keys_at(merged, *donor_part + 32u) == std::vector<std::uint32_t>{kV1, kV2},
+          "the donor's body part unchanged");
+    const auto donor_visual = once(tmg::reg::kVisual, 48u, kV1);
+    check(donor_visual && get64(merged, *donor_visual + 32u) == key64("akane"), "the donor's body visual unchanged");
+
+    // Refusals.
+    const auto refused = [](const Bytes& d, const tmg::CloneSpec& s, const char* msg) {
+        std::set<std::uint32_t> r;
+        check(throws([&] { (void)tmg::reg::clone_fragment(d, s, r); }) && r.empty(), msg);
+    };
+    tmg::CloneSpec bad = spec;
+    bad.body = tmg::BodySpec{{"akane_roof"}, {}, {}};
+    refused(reg, bad, "omit: a visual not on the body part");
+    bad.body = tmg::BodySpec{{"nope"}, {}, {}};
+    refused(reg, bad, "omit: a visual the register lacks");
+    bad.body = tmg::BodySpec{{"akane"}, {}, {}};
+    refused(reg, bad, "omit: the body visual itself");
+    bad.body = tmg::BodySpec{{}, {}, {"nope"}};
+    refused(reg, bad, "clear_visuals: a visual the register lacks");
+    bad.body = tmg::BodySpec{{}, {"body"}, {}};
+    refused(reg, bad, "clear_slots: the body part's slot");
+    bad.body = tmg::BodySpec{};
+    bad.from = "other";
+    refused(reg, bad, "a donor with no preset that chooses its body part");
+    bad = spec;
+    refused(make_body_register(false), bad, "a choice to clear with no weighted part {null, 100}");
+    bad.body = tmg::BodySpec{};
+    std::set<std::uint32_t> r;
+    check(!throws([&] { (void)tmg::reg::clone_fragment(make_body_register(false), bad, r); }),
+          "nothing to clear needs no {null, 100}");
+    tmg::CloneSpec plain = spec;
+    plain.body.reset();
+    r.clear();
+    Bytes plain_frag;
+    check(!throws([&] { plain_frag = tmg::reg::clone_fragment(reg, plain, r); }) &&
+              tmg::reg::fragment(plain_frag).types.size() == 6u,
+          "a clone without a body adds no body rows");
+    // A package's own fragment with a visual drawing mycar: the name is taken.
+    Bytes visual_frag = text("S21REG01");
+    put32(visual_frag, 8u, 1u);   // blocks
+    put32(visual_frag, 12u, 1u);  // records
+    put32(visual_frag, 16u, 0u);  // fixups
+    put32(visual_frag, 20u, 0u);
+    put32(visual_frag, 24u, tmg::reg::kVisual);
+    put32(visual_frag, 28u, 48u);
+    Bytes visual_row(48u, 0u);
+    put32(visual_row, 8u, 0xC00000FFu);
+    put64(visual_row, 32u, key64("mycar"));
+    visual_frag.insert(visual_frag.end(), visual_row.begin(), visual_row.end());
+    put64(visual_frag, visual_frag.size(), 0u);  // record: block 0, offset 0
+    Bytes with_visual;
+    check(!throws([&] { with_visual = tmg::reg::merge(reg, {visual_frag}); }), "a fragment with a visual merges");
+    r.clear();
+    check(throws([&] { (void)tmg::reg::clone_fragment(reg, spec, r, with_visual); }) && r.empty(),
+          "a body visual of that name in a package's own fragment is refused");
+    Bytes old = make_vehicle_register();
+    r.clear();
+    const tmg::CloneSpec on_old{"akane", "mycar", {}, {}, tmg::BodySpec{}};
+    check(throws([&] { (void)tmg::reg::clone_fragment(old, on_old, r); }),
+          "a register without the body rows refuses a body");
+}
+
 void test_register_clone_typed_set() {
     const Bytes reg = make_vehicle_register();
     tmg::CloneSpec spec;
@@ -1463,6 +1900,37 @@ void test_manifest() {
     rejects(R"("clone":[{"table":"register","from":"akane","as":"a","sheets":["hullinfo","hullinfo"]}])",
             "a sheet twice");
     rejects(R"("clone":[{"table":"register","from":"akane","as":"a","extra":1}])", "an unknown clone key");
+
+    // An own body.
+    const auto body = tmg::parse_manifest(R"({"schema":"vise.table_merge.v1","clone":[
+        {"table":"register","from":"akane","as":"a","body":{"omit":["akane_spoiler","0x00000000000000AB"],
+         "clear_slots":["plate","0xa239ac32"],"clear_visuals":["akane_roof"]}},
+        {"table":"register","from":"akane","as":"b","body":{}},
+        {"table":"register","from":"akane","as":"c"}]})");
+    check(body.ok && body.manifest.clones.size() == 3u, "clones with a body parse");
+    if (body.ok && body.manifest.clones.size() == 3u) {
+        const auto& b = body.manifest.clones[0].spec.body;
+        check(b.has_value() && b->omit == std::vector<std::string>{"akane_spoiler", "0x00000000000000AB"} &&
+                  b->clear_slots == std::vector<std::string>{"plate", "0xa239ac32"} &&
+                  b->clear_visuals == std::vector<std::string>{"akane_roof"},
+              "body: omit, clear_slots, clear_visuals");
+        check(body.manifest.clones[1].spec.body.has_value() && body.manifest.clones[1].spec.body->omit.empty() &&
+                  !body.manifest.clones[2].spec.body.has_value(),
+              "an empty body, and none");
+    }
+    rejects(R"("clone":[{"table":"walk","from":"akane","as":"a","body":{}}])", "a body on the walk list");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":true}])", "a body that is not an object");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":{"wheels":[]}}])", "an unknown body key");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":{"omit":"akane_spoiler"}}])",
+            "omit not an array");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":{"omit":["x","x"]}}])", "a visual twice");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":{"omit":["a b"]}}])", "a name with a space");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":{"omit":[""]}}])", "an empty name");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":{"omit":[1]}}])", "a number");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":{"omit":["0xa239ac32"]}}])",
+            "a visual by 8 hex digits");
+    rejects(R"("clone":[{"table":"register","from":"akane","as":"a","body":{"clear_slots":["0x00000000000000ab"]}}])",
+            "a slot by 16 hex digits");
 }
 
 
@@ -2302,6 +2770,7 @@ int main() {
     test_loose_rsc8();
     test_register_clone();
     test_register_clone_typed_set();
+    test_register_clone_body();
     test_handling_clone();
     test_walk_clone();
     test_manifest();
